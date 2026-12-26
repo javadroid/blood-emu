@@ -68,8 +68,59 @@ priv fn build_pci_device(
     }
 }
 
+priv fn write_vndr_cap(
+    mut cfg: Vec<u8>,
+    cap_off: u64,
+    next_ptr: u8,
+    cap_len: u8,
+    cfg_type: u8,
+    bar_idx: u8,
+    bar_off: u32,
+    bar_len: u32,
+    notify_mult: u32
+) {
+    cfg[cap_off + 0] = 0x09 // PCI_CAP_ID_VNDR
+    cfg[cap_off + 1] = next_ptr
+    cfg[cap_off + 2] = cap_len
+    cfg[cap_off + 3] = cfg_type
+    cfg[cap_off + 4] = bar_idx
+    write_cfg32(mut cfg, cap_off + 8, bar_off)
+    write_cfg32(mut cfg, cap_off + 12, bar_len)
+    if cap_len >= 20 {
+        write_cfg32(mut cfg, cap_off + 16, notify_mult)
+    }
+}
+
+priv fn build_modern_virtio_pci_device(
+    vendor: u16,
+    device: u16,
+    subsys_vendor: u16,
+    subsys_id: u16,
+    class_code: u8,
+    subclass: u8,
+    prog_if: u8,
+    bar0_base: u32,
+    bar0_size: u32,
+    irq_line: u8
+) -> PciDevice {
+    let dev = build_pci_device(
+        vendor, device, subsys_vendor, subsys_id,
+        class_code, subclass, prog_if,
+        bar0_base, bar0_size, false, irq_line
+    )
+    // Mark as VirtIO 1.0 modern device (rev 1, PCI_STATUS_CAP_LIST, CapPtr = 0x40)
+    write_cfg16(mut dev.config, 0x06, 0x0010)
+    dev.config[0x08] = 0x01
+    dev.config[0x34] = 0x40
+    write_vndr_cap(mut dev.config, 0x40, 0x50, 16, 1, 0, 0x0000, 0x1000, 0) // COMMON_CFG
+    write_vndr_cap(mut dev.config, 0x50, 0x64, 20, 2, 0, 0x1000, 0x1000, 4) // NOTIFY_CFG
+    write_vndr_cap(mut dev.config, 0x64, 0x74, 16, 3, 0, 0x2000, 0x1000, 0) // ISR_CFG
+    write_vndr_cap(mut dev.config, 0x74, 0x00, 16, 4, 0, 0x3000, 0x1000, 0) // DEVICE_CFG
+    dev
+}
+
 /// PCI Configuration Mechanism #1 (ports `0xCF8`..`0xCFF`) exposing Intel 440FX host bridge
-/// plus VirtIO-PCI Legacy I/O devices matching Android 14 `fstab.ranchu`:
+/// plus VirtIO-PCI Legacy I/O & Modern 1.0 MMIO devices matching Android 14 `fstab.ranchu`:
 ///   00:00.0 Host Bridge (8086:1237)
 ///   00:01.0 virtio-blk  vda (system.img)        IO  0xC000 IRQ 16
 ///   00:02.0 virtio-blk  vdb (vendor.img)        IO  0xC100 IRQ 17
@@ -77,9 +128,10 @@ priv fn build_pci_device(
 ///   00:04.0 virtio-console hvc0                 IO  0xC300 IRQ 19
 ///   00:05.0 virtio-rng                          IO  0xC400 IRQ 20
 ///   00:06.0 virtio-blk  vdd (encryptionkey/meta) IO 0xC500 IRQ 21
-///   00:07.0 virtio-gpu                          MEM 0xD000_3000 IRQ 22
+///   00:07.0 virtio-gpu (Modern 1.0)             MEM 0xD000_8000 (16 KiB) IRQ 22
 ///   00:08.0 virtio-net                          IO  0xC600 IRQ 23
 ///   00:09.0 goldfish_pipe                       MEM 0xD000_5000 IRQ 11
+///   00:0A.0 virtio-input (Modern 1.0)           MEM 0xD000_C000 (16 KiB) IRQ 10
 pub struct PciBus {
     pub config_addr: u32 = 0
     pub devices: Vec<PciDevice>
@@ -94,9 +146,10 @@ pub fn PciBus.new() -> PciBus {
     devs.push(build_pci_device(0x1AF4, 0x1003, 0x1AF4, 0x0003, 0x07, 0x80, 0x00, 0xC300, 0x100, true, 19))
     devs.push(build_pci_device(0x1AF4, 0x1005, 0x1AF4, 0x0004, 0x00, 0xFF, 0x00, 0xC400, 0x100, true, 20))
     devs.push(build_pci_device(0x1AF4, 0x1001, 0x1AF4, 0x0002, 0x01, 0x00, 0x00, 0xC500, 0x100, true, 21))
-    devs.push(build_pci_device(0x1AF4, 0x1050, 0x1AF4, 0x0010, 0x03, 0x00, 0x00, 0xD000_3000, 0x1000, false, 22))
+    devs.push(build_modern_virtio_pci_device(0x1AF4, 0x1050, 0x1AF4, 0x1050, 0x03, 0x00, 0x00, 0xD000_8000, 0x4000, 22))
     devs.push(build_pci_device(0x1AF4, 0x1000, 0x1AF4, 0x0001, 0x02, 0x00, 0x00, 0xC600, 0x100, true, 23))
     devs.push(build_pci_device(0x1AF4, 0x1110, 0x1AF4, 0x1110, 0x00, 0xFF, 0x00, 0xD000_5000, 0x1000, false, 11))
+    devs.push(build_modern_virtio_pci_device(0x1AF4, 0x1052, 0x1AF4, 0x1052, 0x09, 0x80, 0x00, 0xD000_C000, 0x4000, 10))
     PciBus { config_addr: 0, devices: devs }
 }
 

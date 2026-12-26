@@ -1,0 +1,546 @@
+namespace virtio
+
+// VirtIO 1.0 Modern PCI BAR0 region layout (16 KiB):
+//   0x0000..0x0FFF: COMMON_CFG
+//   0x1000..0x1FFF: NOTIFY_CFG (notify_off_multiplier = 4)
+//   0x2000..0x2FFF: ISR_CFG
+//   0x3000..0x3FFF: DEVICE_CFG
+pub const MPCI_COMMON_BASE: u64 = 0x0000
+pub const MPCI_NOTIFY_BASE: u64 = 0x1000
+pub const MPCI_ISR_BASE: u64 = 0x2000
+pub const MPCI_DEVICE_BASE: u64 = 0x3000
+
+// VirtIO-GPU pixel formats (DRM / VirtIO 1.2 §5.7.6.8).
+pub const GPU_FMT_B8G8R8A8_UNORM: u32 = 1
+pub const GPU_FMT_B8G8R8X8_UNORM: u32 = 2
+pub const GPU_FMT_R8G8B8A8_UNORM: u32 = 67
+pub const GPU_FMT_R8G8B8X8_UNORM: u32 = 68
+
+// VirtIO-Input config select codes (VirtIO 1.2 §5.8.2).
+pub const VINPUT_CFG_UNSET: u8 = 0x00
+pub const VINPUT_CFG_ID_NAME: u8 = 0x01
+pub const VINPUT_CFG_ID_SERIAL: u8 = 0x02
+pub const VINPUT_CFG_ID_DEVIDS: u8 = 0x03
+pub const VINPUT_CFG_EV_BITS: u8 = 0x11
+pub const VINPUT_CFG_ABS_INFO: u8 = 0x12
+
+/// Single VirtIO 1.0 Modern split virtqueue with 64-bit descriptor/driver/device ring addresses.
+@derive(Copy)
+pub struct ModernQueue {
+    pub size: u16
+    pub desc_addr: u64 = 0
+    pub avail_addr: u64 = 0
+    pub used_addr: u64 = 0
+    pub enabled: u16 = 0
+    pub last_avail_idx: u16 = 0
+}
+
+/// VirtIO 1.0 Modern PCI transport register block (supports 1, 2, 4, and 8-byte MMIO).
+pub struct ModernPciTransport {
+    pub dev_features_lo: u32
+    pub dev_features_hi: u32 // bit 0 = VIRTIO_F_VERSION_1 (always advertised)
+    pub dev_feature_sel: u32 = 0
+    pub drv_feature_sel: u32 = 0
+    pub drv_features_lo: u32 = 0
+    pub drv_features_hi: u32 = 0
+    pub status: u8 = 0
+    pub config_gen: u8 = 0
+    pub queue_sel: u16 = 0
+    pub isr: u8 = 0
+    pub notify_pending: Option<u16> = .None
+    pub queues: Vec<ModernQueue>
+    pub config: Vec<u8>
+    pub config_dirty: bool = false
+}
+
+pub fn ModernPciTransport.new(
+    dev_features_lo: u32,
+    num_queues: u32,
+    qsize: u16,
+    config_size: u64
+) -> ModernPciTransport {
+    let qs: Vec<ModernQueue> = []
+    for _i in 0..num_queues {
+        qs.push(ModernQueue { size: qsize })
+    }
+    ModernPciTransport {
+        dev_features_lo
+        dev_features_hi: 0x0000_0001 // VIRTIO_F_VERSION_1
+        queues: qs
+        config: Vec.filled<u8>(config_size, 0)
+    }
+}
+
+priv fn read_common_u32(t: ModernPciTransport, off: u64) -> u32 {
+    if off == 0x00 { return t.dev_feature_sel }
+    if off == 0x04 {
+        return if t.dev_feature_sel == 0 { t.dev_features_lo }
+               else if t.dev_feature_sel == 1 { t.dev_features_hi }
+               else { 0 }
+    }
+    if off == 0x08 { return t.drv_feature_sel }
+    if off == 0x0C {
+        return if t.drv_feature_sel == 0 { t.drv_features_lo }
+               else if t.drv_feature_sel == 1 { t.drv_features_hi }
+               else { 0 }
+    }
+    if off == 0x10 { return 0xFFFF | (t.queues.len().to_u32() << 16) } // msix_config=NO_VECTOR, num_queues
+    if off == 0x12 { return t.queues.len().to_u32() }
+    if off == 0x14 { return t.status.to_u32() | (t.config_gen.to_u32() << 8) | (t.queue_sel.to_u32() << 16) }
+    if off == 0x15 { return t.config_gen.to_u32() }
+    if off == 0x16 { return t.queue_sel.to_u32() }
+    let qs = t.queue_sel.to_u64()
+    if qs >= t.queues.len() { return 0 }
+    let q = t.queues[qs]
+    if off == 0x18 { return q.size.to_u32() | (0xFFFFu32 << 16) }
+    if off == 0x1A { return 0xFFFF }
+    if off == 0x1C { return q.enabled.to_u32() | (qs.to_u32() << 16) }
+    if off == 0x1E { return qs.to_u32() }
+    if off == 0x20 { return (q.desc_addr & 0xFFFF_FFFF).to_u32() }
+    if off == 0x24 { return (q.desc_addr >> 32).to_u32() }
+    if off == 0x28 { return (q.avail_addr & 0xFFFF_FFFF).to_u32() }
+    if off == 0x2C { return (q.avail_addr >> 32).to_u32() }
+    if off == 0x30 { return (q.used_addr & 0xFFFF_FFFF).to_u32() }
+    if off == 0x34 { return (q.used_addr >> 32).to_u32() }
+    0
+}
+
+priv fn write_common_u32(mut t: ModernPciTransport, off: u64, size: u32, val: u32) {
+    if off == 0x00 { t.dev_feature_sel = val; return }
+    if off == 0x08 { t.drv_feature_sel = val; return }
+    if off == 0x0C {
+        if t.drv_feature_sel == 0 { t.drv_features_lo = val }
+        else if t.drv_feature_sel == 1 { t.drv_features_hi = val }
+        return
+    }
+    if off == 0x14 {
+        let st = (val & 0xFF).to_u8()
+        t.status = st
+        if st == 0 {
+            t.isr = 0
+            t.notify_pending = .None
+            for q in mut t.queues {
+                q.desc_addr = 0
+                q.avail_addr = 0
+                q.used_addr = 0
+                q.enabled = 0
+                q.last_avail_idx = 0
+            }
+        }
+        if size == 4 {
+            t.queue_sel = ((val >> 16) & 0xFFFF).to_u16()
+        }
+        return
+    }
+    if off == 0x16 { t.queue_sel = (val & 0xFFFF).to_u16(); return }
+    let qs = t.queue_sel.to_u64()
+    if qs >= t.queues.len() { return }
+    if off == 0x18 {
+        let nsz = (val & 0xFFFF).to_u16()
+        if nsz > 0 && nsz <= 256 { t.queues[qs].size = nsz }
+        return
+    }
+    if off == 0x1C { t.queues[qs].enabled = (val & 0xFFFF).to_u16(); return }
+    if off == 0x20 { t.queues[qs].desc_addr = (t.queues[qs].desc_addr & 0xFFFF_FFFF_0000_0000) | val.to_u64(); return }
+    if off == 0x24 { t.queues[qs].desc_addr = (t.queues[qs].desc_addr & 0x0000_0000_FFFF_FFFF) | (val.to_u64() << 32); return }
+    if off == 0x28 { t.queues[qs].avail_addr = (t.queues[qs].avail_addr & 0xFFFF_FFFF_0000_0000) | val.to_u64(); return }
+    if off == 0x2C { t.queues[qs].avail_addr = (t.queues[qs].avail_addr & 0x0000_0000_FFFF_FFFF) | (val.to_u64() << 32); return }
+    if off == 0x30 { t.queues[qs].used_addr = (t.queues[qs].used_addr & 0xFFFF_FFFF_0000_0000) | val.to_u64(); return }
+    if off == 0x34 { t.queues[qs].used_addr = (t.queues[qs].used_addr & 0x0000_0000_FFFF_FFFF) | (val.to_u64() << 32); return }
+}
+
+pub fn ModernPciTransport.read_mmio(mut t: ModernPciTransport, off: u64, size: u32) -> u64 {
+    if off < MPCI_NOTIFY_BASE {
+        if size == 8 {
+            let lo = read_common_u32(t, off).to_u64()
+            let hi = read_common_u32(t, off + 4).to_u64()
+            return lo | (hi << 32)
+        }
+        let v = read_common_u32(t, off)
+        if size == 1 { return (v & 0xFF).to_u64() }
+        if size == 2 { return (v & 0xFFFF).to_u64() }
+        return v.to_u64()
+    }
+    if off >= MPCI_ISR_BASE && off < MPCI_DEVICE_BASE {
+        let cur = t.isr.to_u64()
+        t.isr = 0
+        return cur
+    }
+    if off >= MPCI_DEVICE_BASE && off < MPCI_DEVICE_BASE + 0x1000 {
+        let coff = off - MPCI_DEVICE_BASE
+        let nbytes: u64 = if size == 1 || size == 2 || size == 4 || size == 8 { size.to_u64() } else { 1 }
+        let out: u64 = 0
+        for i in 0..nbytes {
+            if coff + i < t.config.len() {
+                out |= t.config[coff + i].to_u64() << (i * 8)
+            }
+        }
+        return out
+    }
+    0
+}
+
+pub fn ModernPciTransport.write_mmio(mut t: ModernPciTransport, off: u64, size: u32, val: u64) {
+    if off < MPCI_NOTIFY_BASE {
+        if size == 8 {
+            write_common_u32(mut t, off, 4, (val & 0xFFFF_FFFF).to_u32())
+            write_common_u32(mut t, off + 4, 4, (val >> 32).to_u32())
+            return
+        }
+        write_common_u32(mut t, off, size, (val & 0xFFFF_FFFF).to_u32())
+        return
+    }
+    if off >= MPCI_NOTIFY_BASE && off < MPCI_ISR_BASE {
+        let qidx = (val & 0xFFFF).to_u16()
+        t.notify_pending = .Some(qidx)
+        return
+    }
+    if off >= MPCI_DEVICE_BASE && off < MPCI_DEVICE_BASE + 0x1000 {
+        let coff = off - MPCI_DEVICE_BASE
+        let nbytes: u64 = if size == 1 || size == 2 || size == 4 || size == 8 { size.to_u64() } else { 1 }
+        for i in 0..nbytes {
+            if coff + i < t.config.len() {
+                t.config[coff + i] = ((val >> (i * 8)) & 0xFF).to_u8()
+            }
+        }
+        t.config_dirty = true
+    }
+}
+
+priv fn read_modern_chain_host(mem: vmm.GuestMemory, q: ModernQueue, head: u16) -> Vec<VringDesc> needs { vmm.WhpxSys } fails { arch.VmmError } {
+    let chain: Vec<VringDesc> = []
+    let cur = head
+    let qn = q.size.to_u32()
+    let steps: u32 = 0
+    loop {
+        if steps >= qn || qn == 0 || cur.to_u32() >= qn { break }
+        let off = q.desc_addr + cur.to_u64() * 16
+        let addr = mem.read_u64(off)?
+        let len = mem.read_u32(off + 8)?
+        let flags = mem.read_u16(off + 12)?
+        let next = mem.read_u16(off + 14)?
+        chain.push(VringDesc { addr, len, flags, next })
+        if (flags & VRING_DESC_F_NEXT) == 0 { break }
+        cur = next
+        steps += 1
+    }
+    chain
+}
+
+@overflow(wrap)
+priv fn pop_modern_avail_host(mem: vmm.GuestMemory, mut q: ModernQueue) -> Option<u16> needs { vmm.WhpxSys } fails { arch.VmmError } {
+    if q.enabled == 0 || q.size == 0 || q.avail_addr == 0 { return .None }
+    let avail_idx = mem.read_u16(q.avail_addr + 2)?
+    if avail_idx == q.last_avail_idx { return .None }
+    let slot = (q.last_avail_idx.to_u32() % q.size.to_u32()).to_u64()
+    let head = mem.read_u16(q.avail_addr + 4 + slot * 2)?
+    q.last_avail_idx += 1
+    .Some(head)
+}
+
+@overflow(wrap)
+priv fn push_modern_used_host(mut mem: vmm.GuestMemory, q: ModernQueue, head: u16, written: u32) needs { vmm.WhpxSys } fails { arch.VmmError } {
+    if q.enabled == 0 || q.size == 0 || q.used_addr == 0 { return }
+    let used_idx = mem.read_u16(q.used_addr + 2)?
+    let slot = (used_idx.to_u32() % q.size.to_u32()).to_u64()
+    let elem = q.used_addr + 4 + slot * 8
+    mem.write_u32(elem, head.to_u32())?
+    mem.write_u32(elem + 4, written)?
+    mem.write_u16(q.used_addr + 2, used_idx + 1)?
+}
+
+/// Guest 2D GPU resource with scatter-gather guest backing pages.
+pub struct GpuRes2dHost {
+    pub id: u32
+    pub format: u32
+    pub width: u32
+    pub height: u32
+    pub backing_addrs: Vec<u64> = []
+    pub backing_lens: Vec<u32> = []
+    pub pixels: Vec<u8>
+}
+
+/// VirtIO-PCI Modern 1.0 2D GPU device (`00:07.0`, BAR0 `0xD000_8000`, IRQ 22)
+/// blitting Android `SurfaceFlinger` / `hwcomposer-3` scanouts into `display.Framebuffer`.
+pub struct VirtioPciGpu {
+    pub transport: ModernPciTransport
+    pub resources: Map<u32, GpuRes2dHost>
+    pub scanout_res_id: u32 = 0
+    pub width: u32
+    pub height: u32
+    pub irq_gsi: u32
+    pub flush_count: u64 = 0
+    pub cmd_count: u64 = 0
+}
+
+pub fn VirtioPciGpu.new(width: u32, height: u32, irq_gsi: u32) -> VirtioPciGpu {
+    let t = ModernPciTransport.new(0, 2, 64, 16)
+    // config.num_scanouts = 1 at offset 8
+    t.config[8] = 1
+    VirtioPciGpu {
+        transport: t
+        resources: Map.new()
+        width
+        height
+        irq_gsi
+    }
+}
+
+priv fn blit_gpu_resource_to_fb(res: view GpuRes2dHost, mut fb: display.Framebuffer) {
+    let copy_w = if res.width < fb.width { res.width } else { fb.width }
+    let copy_h = if res.height < fb.height { res.height } else { fb.height }
+    let is_bgra = res.format == GPU_FMT_B8G8R8A8_UNORM || res.format == GPU_FMT_B8G8R8X8_UNORM
+    for y in 0..copy_h {
+        for x in 0..copy_w {
+            let src_i = (y.to_u64() * res.width.to_u64() + x.to_u64()) * 4
+            if src_i + 3 >= res.pixels.len() { break }
+            let r: u32 = if is_bgra { res.pixels[src_i + 2].to_u32() } else { res.pixels[src_i + 0].to_u32() }
+            let g: u32 = res.pixels[src_i + 1].to_u32()
+            let b: u32 = if is_bgra { res.pixels[src_i + 0].to_u32() } else { res.pixels[src_i + 2].to_u32() }
+            let argb: u32 = 0xFF00_0000 | (r << 16) | (g << 8) | b
+            fb.set_pixel(x.to_i32(), y.to_i32(), argb)
+        }
+    }
+    fb.frame_count += 1
+}
+
+pub fn VirtioPciGpu.process_ctrl_host(
+    mut gpu: VirtioPciGpu,
+    mut mem: vmm.GuestMemory,
+    mut fb: display.Framebuffer
+) -> bool needs { vmm.WhpxSys } {
+    let fired = false
+    gpu.transport.notify_pending = .None
+    if gpu.transport.queues.is_empty() { return false }
+
+    // Process controlq (queue 0)
+    loop {
+        let q = gpu.transport.queues[0]
+        let head_opt = pop_modern_avail_host(mem, mut q) catch { arch.VmmError { .. } => return fired }
+        gpu.transport.queues[0] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_modern_chain_host(mem, gpu.transport.queues[0], head) catch { arch.VmmError { .. } => break }
+        let written: u32 = 24
+        if chain.len() >= 2 {
+            let cmd_addr = chain[0].addr
+            let resp_desc = chain[chain.len() - 1]
+            let cmd_type = mem.read_u32(cmd_addr) catch { arch.VmmError { .. } => 0 }
+            let resp_type: u32 = GPU_RESP_OK_NODATA
+            gpu.cmd_count += 1
+
+            if cmd_type == GPU_CMD_GET_DISPLAY_INFO {
+                resp_type = GPU_RESP_OK_DISPLAY_INFO
+                if resp_desc.len >= 48 {
+                    let _ = mem.zero_range(resp_desc.addr, resp_desc.len.to_u64()) catch { arch.VmmError { .. } => () }
+                    let _ = mem.write_u32(resp_desc.addr + 24, 0) catch { arch.VmmError { .. } => () }
+                    let _ = mem.write_u32(resp_desc.addr + 28, 0) catch { arch.VmmError { .. } => () }
+                    let _ = mem.write_u32(resp_desc.addr + 32, gpu.width) catch { arch.VmmError { .. } => () }
+                    let _ = mem.write_u32(resp_desc.addr + 36, gpu.height) catch { arch.VmmError { .. } => () }
+                    let _ = mem.write_u32(resp_desc.addr + 40, 1) catch { arch.VmmError { .. } => () }
+                    written = if resp_desc.len < 408 { resp_desc.len } else { 408 }
+                }
+            } else if cmd_type == GPU_CMD_RESOURCE_CREATE_2D {
+                let res_id = mem.read_u32(cmd_addr + 24) catch { arch.VmmError { .. } => 0 }
+                let fmt = mem.read_u32(cmd_addr + 28) catch { arch.VmmError { .. } => GPU_FMT_B8G8R8X8_UNORM }
+                let w = mem.read_u32(cmd_addr + 32) catch { arch.VmmError { .. } => 0 }
+                let h = mem.read_u32(cmd_addr + 36) catch { arch.VmmError { .. } => 0 }
+                let cap = w.to_u64() * h.to_u64() * 4
+                let safe_cap = if cap > 32 * 1024 * 1024 { 0u64 } else { cap }
+                gpu.resources.insert(res_id, GpuRes2dHost {
+                    id: res_id, format: fmt, width: w, height: h, pixels: Vec.filled<u8>(safe_cap, 0)
+                })
+            } else if cmd_type == GPU_CMD_RESOURCE_UNREF {
+                let res_id = mem.read_u32(cmd_addr + 24) catch { arch.VmmError { .. } => 0 }
+                let _ = gpu.resources.remove(res_id)
+            } else if cmd_type == GPU_CMD_RESOURCE_ATTACH_BACKING {
+                let res_id = mem.read_u32(cmd_addr + 24) catch { arch.VmmError { .. } => 0 }
+                let nr = mem.read_u32(cmd_addr + 28) catch { arch.VmmError { .. } => 0 }
+                if gpu.resources.remove(res_id) is .Some(r) {
+                    r.backing_addrs.clear()
+                    r.backing_lens.clear()
+                    let entries_addr: u64 = if chain[0].len >= 32 + nr * 16 {
+                        cmd_addr + 32
+                    } else if chain.len() >= 3 {
+                        chain[1].addr
+                    } else {
+                        0
+                    }
+                    if entries_addr != 0 {
+                        let max_nr = if nr > 4096 { 4096u32 } else { nr }
+                        for i in 0..max_nr {
+                            let ea = entries_addr + i.to_u64() * 16
+                            let paddr = mem.read_u64(ea) catch { arch.VmmError { .. } => break }
+                            let plen = mem.read_u32(ea + 8) catch { arch.VmmError { .. } => break }
+                            r.backing_addrs.push(paddr)
+                            r.backing_lens.push(plen)
+                        }
+                    }
+                    gpu.resources.insert(res_id, move r)
+                }
+            } else if cmd_type == GPU_CMD_RESOURCE_DETACH_BACKING {
+                let res_id = mem.read_u32(cmd_addr + 24) catch { arch.VmmError { .. } => 0 }
+                if gpu.resources.remove(res_id) is .Some(r) {
+                    r.backing_addrs.clear()
+                    r.backing_lens.clear()
+                    gpu.resources.insert(res_id, move r)
+                }
+            } else if cmd_type == GPU_CMD_TRANSFER_TO_HOST_2D {
+                let offset = mem.read_u64(cmd_addr + 40) catch { arch.VmmError { .. } => 0 }
+                let res_id = mem.read_u32(cmd_addr + 48) catch { arch.VmmError { .. } => 0 }
+                if gpu.resources.remove(res_id) is .Some(r) {
+                    let dst_off: u64 = offset
+                    let sg_skip = dst_off
+                    for i in 0..r.backing_addrs.len() {
+                        if dst_off >= r.pixels.len() { break }
+                        let seg_len = r.backing_lens[i].to_u64()
+                        if sg_skip >= seg_len {
+                            sg_skip -= seg_len
+                            continue
+                        }
+                        let src_addr = r.backing_addrs[i] + sg_skip
+                        let avail = seg_len - sg_skip
+                        sg_skip = 0
+                        let rem = r.pixels.len() - dst_off
+                        let take = if avail < rem { avail } else { rem }
+                        let chunk = mem.read_vec(src_addr, take) catch { arch.VmmError { .. } => break }
+                        for k in 0..chunk.len() {
+                            r.pixels[dst_off + k] = chunk[k]
+                        }
+                        dst_off += chunk.len()
+                    }
+                    gpu.resources.insert(res_id, move r)
+                }
+            } else if cmd_type == GPU_CMD_SET_SCANOUT {
+                let res_id = mem.read_u32(cmd_addr + 44) catch { arch.VmmError { .. } => 0 }
+                gpu.scanout_res_id = res_id
+            } else if cmd_type == GPU_CMD_RESOURCE_FLUSH {
+                let res_id = mem.read_u32(cmd_addr + 40) catch { arch.VmmError { .. } => 0 }
+                if gpu.resources.get_view(res_id) is .Some(r) {
+                    blit_gpu_resource_to_fb(r, mut fb)
+                    gpu.flush_count += 1
+                }
+            } else {
+                resp_type = GPU_RESP_ERR_UNSPEC
+            }
+            let _ = mem.write_u32(resp_desc.addr, resp_type) catch { arch.VmmError { .. } => () }
+        }
+        let _ = push_modern_used_host(mut mem, gpu.transport.queues[0], head, written) catch { arch.VmmError { .. } => () }
+        gpu.transport.isr |= 1
+        fired = true
+    }
+
+    // Drain cursorq (queue 1) cleanly so cursor updates never block
+    if gpu.transport.queues.len() >= 2 {
+        loop {
+            let q = gpu.transport.queues[1]
+            let head_opt = pop_modern_avail_host(mem, mut q) catch { arch.VmmError { .. } => break }
+            gpu.transport.queues[1] = q
+            let .Some(head) = head_opt else { break }
+            let _ = push_modern_used_host(mut mem, gpu.transport.queues[1], head, 0) catch { arch.VmmError { .. } => () }
+            gpu.transport.isr |= 1
+            fired = true
+        }
+    }
+    fired
+}
+
+/// VirtIO-PCI Modern 1.0 Input (Touch + Keys) device (`00:0A.0`, BAR0 `0xD000_C000`, IRQ 10).
+pub struct VirtioPciInput {
+    pub transport: ModernPciTransport
+    pub width: u32
+    pub height: u32
+    pub irq_gsi: u32
+    pub events_sent: u64 = 0
+}
+
+pub fn VirtioPciInput.new(width: u32, height: u32, irq_gsi: u32) -> VirtioPciInput {
+    VirtioPciInput {
+        transport: ModernPciTransport.new(0, 2, 64, 136)
+        width
+        height
+        irq_gsi
+    }
+}
+
+priv fn put_cfg_u32(mut cfg: Vec<u8>, off: u64, v: u32) {
+    cfg[off + 0] = (v & 0xFF).to_u8()
+    cfg[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    cfg[off + 2] = ((v >> 16) & 0xFF).to_u8()
+    cfg[off + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+/// Refresh dynamic VirtIO-Input config bytes when the guest writes `select`/`subsel`.
+pub fn VirtioPciInput.sync_config(mut inp: VirtioPciInput) {
+    if !inp.transport.config_dirty { return }
+    inp.transport.config_dirty = false
+    let sel = inp.transport.config[0]
+    let sub = inp.transport.config[1]
+    for i in 2..inp.transport.config.len() { inp.transport.config[i] = 0 }
+
+    if sel == VINPUT_CFG_ID_NAME {
+        let nb = std.bytes.of_str("Blood VirtIO Touch")
+        inp.transport.config[2] = nb.len().to_u8()
+        for i in 0..nb.len() { inp.transport.config[8 + i] = nb[i] }
+    } else if sel == VINPUT_CFG_ID_SERIAL {
+        let sb = std.bytes.of_str("blood-touch-0")
+        inp.transport.config[2] = sb.len().to_u8()
+        for i in 0..sb.len() { inp.transport.config[8 + i] = sb[i] }
+    } else if sel == VINPUT_CFG_ID_DEVIDS {
+        inp.transport.config[2] = 8
+        inp.transport.config[8] = 0x06 // BUS_VIRTUAL
+        inp.transport.config[10] = 0xF4; inp.transport.config[11] = 0x1A // vendor 0x1AF4
+        inp.transport.config[12] = 0x52; inp.transport.config[13] = 0x10 // product 0x1052
+        inp.transport.config[14] = 1
+    } else if sel == VINPUT_CFG_EV_BITS {
+        if sub == 1 { // EV_KEY
+            // BTN_TOUCH = 330 (41, bit 2), KEY_POWER = 116 (14, bit 4), KEY_HOME = 102 (12, bit 6), KEY_BACK = 158 (19, bit 6)
+            inp.transport.config[8 + 41] = inp.transport.config[8 + 41] | 0x04u8
+            inp.transport.config[8 + 14] = inp.transport.config[8 + 14] | 0x10u8
+            inp.transport.config[8 + 12] = inp.transport.config[8 + 12] | 0x40u8
+            inp.transport.config[8 + 19] = inp.transport.config[8 + 19] | 0x40u8
+            inp.transport.config[2] = 48
+        } else if sub == 3 { // EV_ABS
+            inp.transport.config[8] = 0x03 // ABS_X (0) | ABS_Y (1)
+            inp.transport.config[2] = 1
+        }
+    } else if sel == VINPUT_CFG_ABS_INFO {
+        if sub == 0 { // ABS_X
+            inp.transport.config[2] = 20
+            put_cfg_u32(mut inp.transport.config, 8, 0)
+            put_cfg_u32(mut inp.transport.config, 12, inp.width - 1)
+        } else if sub == 1 { // ABS_Y
+            inp.transport.config[2] = 20
+            put_cfg_u32(mut inp.transport.config, 8, 0)
+            put_cfg_u32(mut inp.transport.config, 12, inp.height - 1)
+        }
+    }
+}
+
+/// Push a single 8-byte `virtio_input_event` into the guest `eventq` (queue 0).
+pub fn VirtioPciInput.push_event_host(
+    mut inp: VirtioPciInput,
+    mut mem: vmm.GuestMemory,
+    ev_type: u16,
+    code: u16,
+    value: u32
+) -> bool needs { vmm.WhpxSys } {
+    if inp.transport.queues.is_empty() { return false }
+    let q = inp.transport.queues[0]
+    let head_opt = pop_modern_avail_host(mem, mut q) catch { arch.VmmError { .. } => return false }
+    inp.transport.queues[0] = q
+    let .Some(head) = head_opt else { return false }
+
+    let chain = read_modern_chain_host(mem, inp.transport.queues[0], head) catch { arch.VmmError { .. } => return false }
+    if chain.len() >= 1 && chain[0].len >= 8 {
+        let addr = chain[0].addr
+        let _ = mem.write_u16(addr, ev_type) catch { arch.VmmError { .. } => return false }
+        let _ = mem.write_u16(addr + 2, code) catch { arch.VmmError { .. } => return false }
+        let _ = mem.write_u32(addr + 4, value) catch { arch.VmmError { .. } => return false }
+        let _ = push_modern_used_host(mut mem, inp.transport.queues[0], head, 8) catch { arch.VmmError { .. } => () }
+        inp.transport.isr |= 1
+        inp.events_sent += 1
+        return true
+    }
+    false
+}

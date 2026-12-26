@@ -18,7 +18,8 @@ test "PciBus exposes Intel 440FX, VirtIO-PCI legacy devices, and Goldfish Pipe" 
     assert pci_read_dev_u32(mut pci, 7, 0) == 0x1050_1AF4 // gpu
     assert pci_read_dev_u32(mut pci, 8, 0) == 0x1000_1AF4 // net
     assert pci_read_dev_u32(mut pci, 9, 0) == 0x1110_1AF4 // goldfish_pipe
-    assert pci_read_dev_u32(mut pci, 10, 0) == 0xFFFF_FFFF
+    assert pci_read_dev_u32(mut pci, 10, 0) == 0x1052_1AF4 // virtio-input (modern)
+    assert pci_read_dev_u32(mut pci, 11, 0) == 0xFFFF_FFFF
 }
 
 test "PciBus supports I/O and MMIO BAR0 size probing" {
@@ -32,12 +33,14 @@ test "PciBus supports I/O and MMIO BAR0 size probing" {
     pci.write_port(PCI_DATA_PORT, 4, 0x0000_C001)
     assert pci.read_port(PCI_DATA_PORT, 4) == 0x0000_C001
 
-    // Slot 7 (virtio-gpu): MMIO BAR0 0xD000_3000, size 0x1000
+    // Slot 7 (virtio-gpu Modern 1.0): MMIO BAR0 0xD000_8000, size 0x4000, CapPtr 0x40
     let gpu_bar0 = 0x8000_0000 | (7u32 << 11) | 0x10
     pci.write_port(PCI_ADDR_PORT, 4, gpu_bar0)
-    assert pci.read_port(PCI_DATA_PORT, 4) == 0xD000_3000
+    assert pci.read_port(PCI_DATA_PORT, 4) == 0xD000_8000
     pci.write_port(PCI_DATA_PORT, 4, 0xFFFF_FFFF)
-    assert pci.read_port(PCI_DATA_PORT, 4) == 0xFFFF_F000
+    assert pci.read_port(PCI_DATA_PORT, 4) == 0xFFFF_C000
+    assert (pci_read_dev_u32(mut pci, 7, 0x34) & 0xFF) == 0x40
+    assert (pci_read_dev_u32(mut pci, 7, 0x40) & 0xFF) == 0x09 // PCI_CAP_ID_VNDR
 }
 
 test "PciBus assigns dedicated non-ISA IRQs and IOAPIC decodes logical/level bits" {
@@ -47,6 +50,7 @@ test "PciBus assigns dedicated non-ISA IRQs and IOAPIC decodes logical/level bit
         assert irq == 15 + dev
     }
     assert (pci_read_dev_u32(mut pci, 9, 0x3C) & 0xFF) == 11
+    assert (pci_read_dev_u32(mut pci, 10, 0x3C) & 0xFF) == 10
 
     let plat = PlatformDevices.new()
     // Redir entry 16 (sel 0x30 lo, 0x31 hi): vec=0x32, logical (0x0800), level (0x8000), dest=0x01

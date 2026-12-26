@@ -1,0 +1,44 @@
+namespace virtio
+
+test "ModernPciTransport advertises VIRTIO_F_VERSION_1 and handles 64-bit queue addresses" {
+    let t = ModernPciTransport.new(0x0000, 2, 64, 16)
+    // feature word 1 must have bit 0 (VIRTIO_F_VERSION_1) set
+    t.write_mmio(0x00, 4, 1)
+    assert t.read_mmio(0x04, 4) == 1
+
+    // num_queues == 2 at offset 0x12
+    assert t.read_mmio(0x12, 2) == 2
+
+    // 64-bit write to queue_desc at 0x20
+    t.write_mmio(0x20, 8, 0x0000_0001_2345_6000)
+    assert t.read_mmio(0x20, 8) == 0x0000_0001_2345_6000
+    assert t.queues[0].desc_addr == 0x0000_0001_2345_6000
+
+    // notify sets pending queue index and ISR clears on read
+    t.write_mmio(MPCI_NOTIFY_BASE, 2, 0)
+    assert t.notify_pending is .Some(0)
+    t.isr = 1
+    assert t.read_mmio(MPCI_ISR_BASE, 1) == 1
+    assert t.read_mmio(MPCI_ISR_BASE, 1) == 0
+}
+
+test "VirtioPciInput reports touch device name, EV_ABS bits, and screen bounds" {
+    let inp = VirtioPciInput.new(412, 915, 10)
+    inp.transport.write_mmio(MPCI_DEVICE_BASE + 0, 1, VINPUT_CFG_ID_NAME.to_u64())
+    inp.transport.write_mmio(MPCI_DEVICE_BASE + 1, 1, 0)
+    inp.sync_config()
+    assert inp.transport.config[2] == 18 // "Blood VirtIO Touch"
+    assert inp.transport.config[8] == 'B' && inp.transport.config[14] == 'V'
+
+    inp.transport.write_mmio(MPCI_DEVICE_BASE + 0, 1, VINPUT_CFG_ABS_INFO.to_u64())
+    inp.transport.write_mmio(MPCI_DEVICE_BASE + 1, 1, 0) // ABS_X
+    inp.sync_config()
+    let max_x = inp.transport.config[12].to_u32() | (inp.transport.config[13].to_u32() << 8)
+    assert max_x == 411
+}
+
+test "VirtioPciGpu initializes 1 scanout with 2 modern queues" {
+    let gpu = VirtioPciGpu.new(412, 915, 22)
+    assert gpu.transport.queues.len() == 2
+    assert gpu.transport.read_mmio(MPCI_DEVICE_BASE + 8, 1) == 1 // num_scanouts
+}

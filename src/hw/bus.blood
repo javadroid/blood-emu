@@ -15,6 +15,8 @@ pub struct IoBus {
     pub pci_rng: virtio.VirtioPciRng     // 00:05.0 IO 0xC400 rng
     pub pci_blk3: virtio.VirtioPciBlk    // 00:06.0 IO 0xC500 metadata/encryptionkey (vdd)
     pub pci_net: virtio.VirtioPciNet     // 00:08.0 IO 0xC600 eth0
+    pub pci_gpu: virtio.VirtioPciGpu     // 00:07.0 MEM 0xD000_8000 (Modern 1.0)
+    pub pci_input: virtio.VirtioPciInput // 00:0A.0 MEM 0xD000_C000 (Modern 1.0)
     pub blk: virtio.VirtioBlk
     pub input: virtio.VirtioInput
     pub console: virtio.VirtioConsole
@@ -42,6 +44,8 @@ pub fn IoBus.new(fb_width: u32, fb_height: u32, move system_store: img.CowBlockS
         pci_rng: virtio.VirtioPciRng.new(20)
         pci_blk3: virtio.VirtioPciBlk.new(img.FileCowDisk.empty(0, "blood-vdd"), 21)
         pci_net: virtio.VirtioPciNet.new(23)
+        pci_gpu: virtio.VirtioPciGpu.new(fb_width, fb_height, 22)
+        pci_input: virtio.VirtioPciInput.new(fb_width, fb_height, 10)
         blk: virtio.VirtioBlk.new(move system_store, "blood-system")
         input: virtio.VirtioInput.new()
         console: virtio.VirtioConsole.new()
@@ -73,6 +77,8 @@ pub fn IoBus.new_with_disks(
         pci_rng: virtio.VirtioPciRng.new(20)
         pci_blk3: virtio.VirtioPciBlk.new(move vdd, 21)
         pci_net: virtio.VirtioPciNet.new(23)
+        pci_gpu: virtio.VirtioPciGpu.new(fb_width, fb_height, 22)
+        pci_input: virtio.VirtioPciInput.new(fb_width, fb_height, 10)
         blk: virtio.VirtioBlk.new(move empty_store, "blood-system")
         input: virtio.VirtioInput.new()
         console: virtio.VirtioConsole.new()
@@ -186,10 +192,46 @@ pub fn IoBus.service_virtio_pci(
     }
 }
 
-pub fn IoBus.mmio_read(mut bus: IoBus, gpa: u64, _size: u32) -> u64 {
+/// Service notified VirtIO-PCI Modern 1.0 devices (`virtio-gpu` & `virtio-input`).
+pub fn IoBus.service_virtio_modern(
+    mut bus: IoBus,
+    mut mem: vmm.GuestMemory,
+    part: u64
+) needs { vmm.WhpxSys } {
+    if bus.pci_gpu.transport.notify_pending is .Some(_) {
+        if bus.pci_gpu.process_ctrl_host(mut mem, mut bus.fb) {
+            inject_gsi(mut bus, part, bus.pci_gpu.irq_gsi)
+        }
+    }
+    if bus.pci_input.transport.notify_pending is .Some(_) {
+        bus.pci_input.transport.notify_pending = .None
+    }
+}
+
+pub fn IoBus.push_touch_event(
+    mut bus: IoBus,
+    mut mem: vmm.GuestMemory,
+    part: u64,
+    ev_type: u16,
+    code: u16,
+    value: u32
+) needs { vmm.WhpxSys } {
+    if bus.pci_input.push_event_host(mut mem, ev_type, code, value) {
+        inject_gsi(mut bus, part, bus.pci_input.irq_gsi)
+    }
+}
+
+pub fn IoBus.mmio_read(mut bus: IoBus, gpa: u64, size: u32) -> u64 {
     bus.mmio_read_count += 1
     if gpa >= vmm.IOAPIC_ADDR && gpa < vmm.IOAPIC_ADDR + 0x1000 {
         return bus.platform.ioapic_read(gpa - vmm.IOAPIC_ADDR).to_u64()
+    }
+    if gpa >= 0xD000_8000 && gpa < 0xD000_C000 {
+        return bus.pci_gpu.transport.read_mmio(gpa - 0xD000_8000, size)
+    }
+    if gpa >= 0xD000_C000 && gpa < 0xD001_0000 {
+        bus.pci_input.sync_config()
+        return bus.pci_input.transport.read_mmio(gpa - 0xD000_C000, size)
     }
     if gpa >= vmm.VIRTIO_MMIO_BASE && gpa < vmm.VIRTIO_MMIO_BASE + vmm.VIRTIO_MMIO_STRIDE * 6 {
         let rel = gpa - vmm.VIRTIO_MMIO_BASE
@@ -205,11 +247,20 @@ pub fn IoBus.mmio_read(mut bus: IoBus, gpa: u64, _size: u32) -> u64 {
     0
 }
 
-pub fn IoBus.mmio_write(mut bus: IoBus, gpa: u64, _size: u32, val: u64) {
+pub fn IoBus.mmio_write(mut bus: IoBus, gpa: u64, size: u32, val: u64) {
     bus.mmio_write_count += 1
     let v32 = (val & 0xFFFF_FFFF).to_u32()
     if gpa >= vmm.IOAPIC_ADDR && gpa < vmm.IOAPIC_ADDR + 0x1000 {
         bus.platform.ioapic_write(gpa - vmm.IOAPIC_ADDR, v32)
+        return
+    }
+    if gpa >= 0xD000_8000 && gpa < 0xD000_C000 {
+        bus.pci_gpu.transport.write_mmio(gpa - 0xD000_8000, size, val)
+        return
+    }
+    if gpa >= 0xD000_C000 && gpa < 0xD001_0000 {
+        bus.pci_input.transport.write_mmio(gpa - 0xD000_C000, size, val)
+        bus.pci_input.sync_config()
         return
     }
     if gpa >= vmm.VIRTIO_MMIO_BASE && gpa < vmm.VIRTIO_MMIO_BASE + vmm.VIRTIO_MMIO_STRIDE * 6 {

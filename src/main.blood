@@ -339,6 +339,7 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, img.DiskSys, std
         8000
     }
     let extra_cmd = flag_value(args, "--cmdline") ?? ""
+    let dump_fb = flag_value(args, "--dump-fb") ?? ""
 
     println("Booting Android kernel-ranchu via Blood WHPX VMM...")
     println("  image_dir    : ${dir}")
@@ -346,7 +347,7 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, img.DiskSys, std
     println("  timeout_ms   : ${timeout_ms}")
     println("--- SERIAL CONSOLE (COM1 0x3F8) BEGIN ---")
 
-    let stats = vmm.boot_android_kernel(dir, ram_mb, timeout_ms, extra_cmd) catch {
+    let stats = vmm.boot_android_kernel(dir, ram_mb, timeout_ms, extra_cmd, dump_fb) catch {
         arch.VmmError { msg } => {
             println("ERROR: ${msg}")
             return 1
@@ -360,6 +361,7 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, img.DiskSys, std
     println("  serial_bytes : ${stats.serial_bytes}")
     println("  blk_io       : read=${stats.blk_read_sectors} write=${stats.blk_write_sectors} sectors")
     println("  net_io       : tx=${stats.net_tx_frames} rx=${stats.net_rx_frames} frames")
+    println("  gpu_flushes  : ${stats.gpu_flushes}")
     println("  rng_hvc_irq  : rng=${stats.rng_bytes}B hvc=${stats.hvc_bytes}B irqs=${stats.irqs_injected}")
     println("  elapsed_ms   : ${stats.elapsed_ms}")
     println("  last_rip     : ${stats.last_rip}")
@@ -680,7 +682,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     println("  blood-android-emu build-image [--out-dir <dir>]")
     println("  blood-android-emu boot-guest [--guest <path>] [--timeout-ms 5000]")
     println("  blood-android-emu inspect-image [--image-dir <path>]")
-    println("  blood-android-emu boot-kernel [--image-dir <path>] [--ram-mb 512] [--timeout-ms 8000]")
+    println("  blood-android-emu boot-kernel [--image-dir <path>] [--ram-mb 512] [--timeout-ms 8000] [--dump-fb <out.ppm>]")
     println("  blood-android-emu run-emu [--demo | --dex <file> | --apk <file>] [--window | --headless <out.ppm>]")
 }
 

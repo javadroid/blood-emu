@@ -15,6 +15,7 @@ pub struct BootRunStats {
     pub hvc_bytes: u64 = 0
     pub net_tx_frames: u64 = 0
     pub net_rx_frames: u64 = 0
+    pub gpu_flushes: u64 = 0
     pub irqs_injected: u64 = 0
     pub elapsed_ms: u64 = 0
     pub stop_reason: str = "unknown"
@@ -159,6 +160,9 @@ priv fn run_vcpu_loop(
                 stats.last_gpa = gpa
                 let step_len = if inst_len > 0 { inst_len.to_u64() } else { 4 }
                 bus.mmio_write(gpa, size, value)
+                if gpa >= 0xD000_8000 && gpa < 0xD001_0000 {
+                    bus.service_virtio_modern(mut mem, part)
+                }
                 let _ = WhpxSys.vcpu_advance_rip(part, 0, rip + step_len)
             }
             .Cpuid { leaf, rip, inst_len, def_eax, def_ebx, def_ecx, def_edx, .. } => {
@@ -228,6 +232,7 @@ priv fn run_vcpu_loop(
     stats.hvc_bytes = bus.pci_con.tx_bytes
     stats.net_tx_frames = bus.pci_net.tx_frames
     stats.net_rx_frames = bus.pci_net.rx_frames_sent
+    stats.gpu_flushes = bus.pci_gpu.flush_count
     stats.irqs_injected = bus.irqs_injected
     stats
 }
@@ -311,7 +316,8 @@ pub fn boot_android_kernel(
     image_dir: str,
     ram_mb: u64,
     timeout_ms: u64,
-    extra_cmdline: str
+    extra_cmdline: str,
+    dump_fb_path: str
 ) -> BootRunStats needs { WhpxSys, img.DiskSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
     if WhpxSys.is_present() == 0 {
         fail arch.VmmError.new("WHPX hypervisor is not present on this host")
@@ -359,7 +365,7 @@ pub fn boot_android_kernel(
         }
     }
 
-    let base_cmd = "console=ttyS0,115200 earlyprintk=serial,0x3f8,115200 keep_bootcon printk.devkmsg=on loglevel=7 nokaslr no_timer_check acpi=noirq kfence.sample_interval=0 lpj=1000000 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.console=ttyS0 androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:06.0${vb_suffix}"
+    let base_cmd = "console=ttyS0,115200 earlyprintk=serial,0x3f8,115200 keep_bootcon printk.devkmsg=on loglevel=7 nokaslr no_timer_check acpi=noirq kfence.sample_interval=0 lpj=1000000 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.console=ttyS0 androidboot.hardwareegl=angle androidboot.opengles.version=196610 androidboot.qemu.cpuvulkan.version=4202496 androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:06.0${vb_suffix}"
     let cmdline = if extra_cmdline.is_empty() { base_cmd } else { "${base_cmd} ${extra_cmdline}" }
 
     let mem = GuestMemory.from_host(ram.raw_ptr(), ram_size)
@@ -376,7 +382,13 @@ pub fn boot_android_kernel(
 
     let bus = hw.IoBus.new_with_disks(412, 915, move vda, move vdb, move vdc, move vdd)
     defer bus.close_disks()
-    run_vcpu_loop(part.raw(), mut mem, mut bus, 2_000_000, timeout_ms, true, false)
+    bus.fb.draw_text(28, 36, "BLOOD-EMU ANDROID 14", 0xFF3D_DC84, 2)
+    bus.fb.draw_text(28, 64, "WAITING FOR VIRTIO-GPU", 0xFFE6_EDF3, 2)
+    let stats = run_vcpu_loop(part.raw(), mut mem, mut bus, 2_000_000, timeout_ms, true, false)
+    if !dump_fb_path.is_empty() {
+        bus.fb.write_ppm(dump_fb_path) catch { std.sys.IoError { .. } => () }
+    }
+    stats
 }
 
 pub fn boot_guest_binary(
