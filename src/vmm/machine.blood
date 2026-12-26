@@ -143,7 +143,7 @@ priv fn run_vcpu_loop(
     let kernel_gs_base: u64 = 0
 
     loop {
-        if stats.total_exits >= max_exits {
+        if max_exits > 0 && stats.total_exits >= max_exits {
             stats.stop_reason = "max_exits"
             break
         }
@@ -164,6 +164,8 @@ priv fn run_vcpu_loop(
             if bus.pci_vsock.adb_tcp_listen != 0 {
                 bus.poll_adb_bridge(mut mem, part)
             }
+        } else if (stats.total_exits % 64) == 0 && bus.pci_vsock.adb_tcp_client != 0 {
+            bus.poll_adb_bridge(mut mem, part)
         }
 
         let raw = arch.WhpxExitRaw {}
@@ -409,11 +411,11 @@ priv fn open_or_format_userdata(image_dir: str) -> img.FileCowDisk needs { img.D
         }
     }
     raw.close()
-    img.format_ext4_cow_disk(512, "android-userdata")
+    img.format_ext4_cow_disk(2048, "android-userdata")
 }
 
 /// Boot real Android 14 `kernel-ranchu` + `ramdisk.img` with file-backed `system.img`,
-/// `vendor.img`, `userdata.img` (or pure-Blood formatted 512 MiB ext4 CoW disk when stubbed),
+/// `vendor.img`, `userdata.img` (or pure-Blood formatted 2 GiB ext4 CoW disk when stubbed),
 /// and `encryptionkey.img` attached via VirtIO-PCI Legacy I/O (`00:01.0`..`00:06.0`),
 /// ACPI MADT + 24-entry IOAPIC, and WHPX hardware Local APIC timer.
 pub fn boot_android_kernel(
@@ -511,7 +513,8 @@ pub fn boot_android_kernel(
     defer if adb_listen != 0 { hw.NetSys.close(adb_listen) }
     bus.fb.draw_text(28, 36, "BLOOD-EMU ANDROID 14", 0xFF3D_DC84, 2)
     bus.fb.draw_text(28, 64, "WAITING FOR VIRTIO-GPU", 0xFFE6_EDF3, 2)
-    let stats = run_vcpu_loop(part.raw(), mut mem, mut bus, 50_000_000, timeout_ms, true, false, win_handle)
+    let max_exits: u64 = if timeout_ms == 0 { 0 } else { 50_000_000 }
+    let stats = run_vcpu_loop(part.raw(), mut mem, mut bus, max_exits, timeout_ms, true, false, win_handle)
     if bus.pci_vsock.adb_tcp_client != 0 {
         hw.NetSys.close(bus.pci_vsock.adb_tcp_client)
         bus.pci_vsock.adb_tcp_client = 0

@@ -869,6 +869,42 @@ priv fn dispatch_rc_packet_host(
         post_cb_to_fb_host(mut host, cb_id, mut fb)
         return
     }
+    if op == OP_RC_READ_COLOR_BUFFER {
+        record_op(mut host, op)
+        let cid = rd_u32(args, 0)
+        let rx = rd_u32(args, 4).to_u64()
+        let ry = rd_u32(args, 8).to_u64()
+        let rw = rd_u32(args, 12).to_u64()
+        let rh = rd_u32(args, 16).to_u64()
+        let psize = rd_u32(args, 28).to_u64()
+        let safe_sz = if psize > 16 * 1024 * 1024 { 0u64 } else { psize }
+        let start_len = out.len()
+        for _i in 0..safe_sz { out.push(0) }
+        if safe_sz > 0 && host.color_buffers.remove(cid) is .Some(cb) {
+            let need = cb.width.to_u64() * cb.height.to_u64() * 4
+            if cb.pixels.len() >= need && need > 0 {
+                let read_n = GlSys.read_color_buffer(cid, mut cb.pixels.slice_mut(0, need), need.to_u32())
+                if read_n > 0 && rw > 0 && rh > 0 && rx < cb.width.to_u64() && ry < cb.height.to_u64() {
+                    let src_stride = cb.width.to_u64() * 4
+                    let cw = if rx + rw <= cb.width.to_u64() { rw } else { cb.width.to_u64() - rx }
+                    let ch = if ry + rh <= cb.height.to_u64() { rh } else { cb.height.to_u64() - ry }
+                    let row_bytes = cw * 4
+                    let dst_stride = rw * 4
+                    for row in 0..ch {
+                        let s_off = (ry + row) * src_stride + rx * 4
+                        let d_off = row * dst_stride
+                        if s_off + row_bytes > cb.pixels.len() || d_off >= safe_sz { break }
+                        let copy_n = if d_off + row_bytes <= safe_sz { row_bytes } else { safe_sz - d_off }
+                        for k in 0..copy_n {
+                            out[start_len + d_off + k] = cb.pixels[s_off + k]
+                        }
+                    }
+                }
+            }
+            host.color_buffers.insert(cid, move cb)
+        }
+        return
+    }
     if op == OP_RC_OPEN_COLOR_BUFFER {
         record_op(mut host, op)
         let cid = rd_u32(args, 0)

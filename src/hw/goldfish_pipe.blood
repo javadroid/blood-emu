@@ -148,7 +148,8 @@ priv fn dispatch_v2_service(
             push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "qemu.sf.lcd_density", "240")
             push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "ro.kernel.qemu.gles", "1")
             push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "vendor.qemu.sf.fake_camera", "none")
-            push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "service.adb.tcp.port", "5555")
+            push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "service.adb.listen_addrs", "vsock:5555")
+            push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "pm.dexopt.first-boot", "extract")
             let term = std.bytes.of_str("0000")
             for i in 0..term.len() { gp.channels[ch_idx].rx_bytes.push(term[i]) }
         }
@@ -163,6 +164,7 @@ priv fn is_supported_v2_service(svc: str) -> bool {
     svc == "pipe:GLProcessPipe" ||
     svc == "pipe:opengles" ||
     svc == "pipe:refcount" ||
+    svc == "pipe:clipboard" ||
     svc == "pipe:qemud:boot-properties" ||
     svc == "pipe:QemuMiscPipe"
 }

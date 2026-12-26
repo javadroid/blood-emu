@@ -214,7 +214,7 @@ pub fn IoBus.service_virtio_modern(
     mut bus: IoBus,
     mut mem: vmm.GuestMemory,
     part: u64
-) needs { vmm.WhpxSys, gfx.GlSys } {
+) needs { vmm.WhpxSys, gfx.GlSys, NetSys } {
     if bus.pci_gpu.transport.notify_pending is .Some(_) {
         if bus.pci_gpu.process_ctrl_host(mut mem, mut bus.fb) {
             inject_gsi(mut bus, part, bus.pci_gpu.irq_gsi)
@@ -228,6 +228,9 @@ pub fn IoBus.service_virtio_modern(
         let rx_fired = bus.pci_vsock.flush_rx_host(mut mem)
         if tx_fired || rx_fired {
             inject_gsi(mut bus, part, bus.pci_vsock.irq_gsi)
+        }
+        if bus.pci_vsock.adb_tcp_client != 0 {
+            bus.poll_adb_bridge(mut mem, part)
         }
     }
 }
@@ -282,18 +285,54 @@ pub fn IoBus.poll_adb_bridge(
                 let _ = NetSys.send_nb(bus.pci_vsock.adb_tcp_client, chunk.view_of(), chunk.len().to_u32())
             }
         }
-        // Host TCP -> Guest
+        // Check if guest closed the adb-vsock connection via RST/SHUTDOWN
+        let has_adb_conn = false
+        for i in 0..bus.pci_vsock.conns.len() {
+            if bus.pci_vsock.conns[i].is_adb_bridge {
+                has_adb_conn = true
+                break
+            }
+        }
+        if !has_adb_conn {
+            NetSys.close(bus.pci_vsock.adb_tcp_client)
+            bus.pci_vsock.adb_tcp_client = 0
+            bus.pci_vsock.adb_connected = false
+            return
+        }
+        // Host TCP -> Guest (credit-controlled & chunked <= 4000B for 4 KiB virtio-vsock RX buffers)
         if bus.pci_vsock.adb_connected {
-            let buf = Vec.filled<u8>(4096, 0)
-            let got = NetSys.recv_nb(bus.pci_vsock.adb_tcp_client, mut buf.slice_mut(0, 4096), 4096)
-            if got > 0 {
-                bus.pci_vsock.enqueue_adb_rx(buf[0..got.to_u64()])
-                if bus.pci_vsock.flush_rx_host(mut mem) {
-                    inject_gsi(mut bus, part, bus.pci_vsock.irq_gsi)
+            let buf = Vec.filled<u8>(4000, 0)
+            let queued = false
+            let closed = false
+            let iters: u32 = 0
+            while iters < 16 && bus.pci_vsock.rx_queue.len() < 32 {
+                let space = bus.pci_vsock.adb_peer_space()
+                if space == 0 {
+                    bus.pci_vsock.request_adb_credit()
+                    queued = true
+                    break
                 }
-            } else if got < 0 {
+                let want: u32 = if space < 4000 { space } else { 4000 }
+                let got = NetSys.recv_nb(bus.pci_vsock.adb_tcp_client, mut buf.slice_mut(0, want.to_u64()), want)
+                if got > 0 {
+                    bus.pci_vsock.enqueue_adb_rx(buf[0..got.to_u64()])
+                    queued = true
+                } else if got < 0 {
+                    closed = true
+                    break
+                } else {
+                    break
+                }
+                iters += 1
+            }
+            if closed {
                 NetSys.close(bus.pci_vsock.adb_tcp_client)
                 bus.pci_vsock.adb_tcp_client = 0
+                bus.pci_vsock.disconnect_guest_adb()
+                queued = true
+            }
+            if queued && bus.pci_vsock.flush_rx_host(mut mem) {
+                inject_gsi(mut bus, part, bus.pci_vsock.irq_gsi)
             }
         }
     }

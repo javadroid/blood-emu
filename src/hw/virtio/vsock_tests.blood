@@ -46,10 +46,42 @@ test "VirtioPciVsock serves qemu-props boot-properties over port 5000" {
     let list_pkt = make_test_vsock_pkt(41000, VSOCK_RANCHU_PORT, VSOCK_OP_RW, list_cmd.view_of())
     vs.handle_tx_packet(list_pkt.view_of(), mut gles, mut fb)
     assert vs.props_served == 1
-    // First reply is CREDIT_UPDATE, followed by 5 prop frames + "0000"
-    assert vs.rx_queue.len() == 7
+    // First reply is CREDIT_UPDATE, followed by 6 prop frames + "0000"
+    assert vs.rx_queue.len() == 8
     let first_prop = std.text.from_utf8_slice(vs.rx_queue[1].payload.view_of()) ?? ""
     assert first_prop.contains("ro.sf.lcd_density=240")
-    let term = std.text.from_utf8_slice(vs.rx_queue[6].payload.view_of()) ?? ""
+    let adb_prop = std.text.from_utf8_slice(vs.rx_queue[5].payload.view_of()) ?? ""
+    assert adb_prop.contains("service.adb.listen_addrs=vsock:5555")
+    let dex_prop = std.text.from_utf8_slice(vs.rx_queue[6].payload.view_of()) ?? ""
+    assert dex_prop.contains("pm.dexopt.first-boot=extract")
+    let term = std.text.from_utf8_slice(vs.rx_queue[7].payload.view_of()) ?? ""
     assert term == "0000"
+}
+
+test "VirtioPciVsock respects guest credit updates for ADB flow control" {
+    let vs = VirtioPciVsock.new(480, 856, 15)
+    let gles = gfx.GoldfishGlesHost.new(480, 856)
+    let fb = display.Framebuffer.new(8, 8, 0)
+    vs.connect_guest_adb()
+    let hport = vs.adb_host_port
+    assert hport == 15555 && vs.next_adb_host_port == 15556
+
+    // Guest accepts with buf_alloc=4096, fwd_cnt=0
+    let empty: [u8; 0] = []
+    let resp = make_test_vsock_pkt(VSOCK_ADB_PORT, hport, VSOCK_OP_RESPONSE, empty[0..0])
+    resp[36] = 0x00; resp[37] = 0x10; resp[38] = 0x00; resp[39] = 0x00 // 4096
+    vs.handle_tx_packet(resp.view_of(), mut gles, mut fb)
+    assert vs.adb_connected && vs.adb_peer_space() == 4096
+
+    // Fill entire 4096-byte window -> space drops to 0
+    let chunk = Vec.filled<u8>(4096, 0x41)
+    vs.enqueue_adb_rx(chunk.view_of())
+    assert vs.adb_peer_space() == 0
+
+    // Guest sends CREDIT_UPDATE advancing fwd_cnt to 2048 -> space becomes 2048
+    let cu = make_test_vsock_pkt(VSOCK_ADB_PORT, hport, VSOCK_OP_CREDIT_UPDATE, empty[0..0])
+    cu[36] = 0x00; cu[37] = 0x10; cu[38] = 0x00; cu[39] = 0x00 // buf_alloc=4096
+    cu[40] = 0x00; cu[41] = 0x08; cu[42] = 0x00; cu[43] = 0x00 // fwd_cnt=2048
+    vs.handle_tx_packet(cu.view_of(), mut gles, mut fb)
+    assert vs.adb_peer_space() == 2048
 }

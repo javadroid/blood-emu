@@ -133,6 +133,7 @@ typedef void (APIENTRY *PFN_glGetShaderiv)(GLuint, GLenum, GLint*);
 typedef void (APIENTRY *PFN_glGetShaderPrecisionFormat)(GLenum, GLenum, GLint*, GLint*);
 typedef GLuint (APIENTRY *PFN_glGetUniformBlockIndex)(GLuint, const GLchar*);
 typedef GLint (APIENTRY *PFN_glGetUniformLocation)(GLuint, const GLchar*);
+typedef void (APIENTRY *PFN_glGetVertexAttribiv)(GLuint, GLenum, GLint*);
 typedef void (APIENTRY *PFN_glInvalidateFramebuffer)(GLenum, GLsizei, const GLenum*);
 typedef void (APIENTRY *PFN_glInvalidateSubFramebuffer)(GLenum, GLsizei, const GLenum*, GLint, GLint, GLsizei, GLsizei);
 typedef GLboolean (APIENTRY *PFN_glIsBuffer)(GLuint);
@@ -232,7 +233,7 @@ typedef void (APIENTRY *PFN_glClearBufferfi)(GLenum, GLint, GLfloat, GLint);
     X(glGetInteger64v) X(glGetIntegeri_v) X(glGetInternalformativ) \
     X(glGetProgramInfoLog) X(glGetProgramiv) X(glGetRenderbufferParameteriv) \
     X(glGetShaderInfoLog) X(glGetShaderiv) X(glGetShaderPrecisionFormat) \
-    X(glGetUniformBlockIndex) X(glGetUniformLocation) \
+    X(glGetUniformBlockIndex) X(glGetUniformLocation) X(glGetVertexAttribiv) \
     X(glInvalidateFramebuffer) X(glInvalidateSubFramebuffer) \
     X(glIsBuffer) X(glIsFramebuffer) X(glIsProgram) X(glIsRenderbuffer) X(glIsShader) X(glIsVertexArray) \
     X(glLinkProgram) X(glProgramParameteri) X(glReleaseShaderCompiler) \
@@ -584,6 +585,61 @@ static void sync_draw_textures(CtxEntry* ctx) {
         }
     }
     if (p_glActiveTexture) p_glActiveTexture(0x84C0 + prev_act);
+}
+
+static int validate_draw_state(int need_ebo, int32_t count, uint32_t idx_type, uint32_t idx_off) {
+    if (count <= 0) return 0;
+    GLint prog = 0;
+    glGetIntegerv(0x8B8D /* GL_CURRENT_PROGRAM */, &prog);
+    if (prog == 0) return 0;
+
+    if (need_ebo) {
+        uint32_t esz = (idx_type == GL_UNSIGNED_BYTE) ? 1u :
+                       (idx_type == GL_UNSIGNED_SHORT) ? 2u :
+                       (idx_type == GL_UNSIGNED_INT) ? 4u : 0u;
+        if (esz == 0) return 0;
+        GLint eb = 0;
+        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eb);
+        if (eb == 0 || (p_glIsBuffer && !p_glIsBuffer((GLuint)eb))) return 0;
+        if (p_glGetBufferParameteriv) {
+            GLint ebsz = 0;
+            p_glGetBufferParameteriv(GL_ELEMENT_ARRAY_BUFFER, 0x8764 /* GL_BUFFER_SIZE */, &ebsz);
+            if (ebsz <= 0 || (uint64_t)idx_off + (uint64_t)count * (uint64_t)esz > (uint64_t)ebsz) {
+                return 0;
+            }
+        }
+    }
+
+    if (p_glGetVertexAttribiv) {
+        GLint prev_ab = 0;
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_ab);
+        int ab_changed = 0;
+        for (GLuint loc = 0; loc < 16; ++loc) {
+            GLint en = 0;
+            p_glGetVertexAttribiv(loc, 0x8622 /* GL_VERTEX_ATTRIB_ARRAY_ENABLED */, &en);
+            if (!en) continue;
+            GLint ab = 0;
+            p_glGetVertexAttribiv(loc, 0x889F /* GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */, &ab);
+            if (ab == 0 || (p_glIsBuffer && !p_glIsBuffer((GLuint)ab))) {
+                if (ab_changed && p_glBindBuffer) p_glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_ab);
+                return 0;
+            }
+            if (p_glBindBuffer && p_glGetBufferParameteriv) {
+                p_glBindBuffer(GL_ARRAY_BUFFER, (GLuint)ab);
+                ab_changed = 1;
+                GLint vbsz = 0;
+                p_glGetBufferParameteriv(GL_ARRAY_BUFFER, 0x8764 /* GL_BUFFER_SIZE */, &vbsz);
+                if (vbsz <= 0) {
+                    p_glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_ab);
+                    return 0;
+                }
+            }
+        }
+        if (ab_changed && p_glBindBuffer) {
+            p_glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_ab);
+        }
+    }
+    return 1;
 }
 
 static void bind_tex_param_target(CtxEntry* ctx, uint32_t raw_tgt) {
@@ -2032,10 +2088,14 @@ int32_t gl_shim_exec_packet(
     }
     case 2266: { /* glReadPixelsOffsetAEMU */
         if (g_use_hw) {
-            glReadPixels(r_i32(args, args_len, 0), r_i32(args, args_len, 4),
-                         r_i32(args, args_len, 8), r_i32(args, args_len, 12),
-                         r_u32(args, args_len, 16), map_tex_type(r_u32(args, args_len, 20)),
-                         (void*)(uintptr_t)r_u32(args, args_len, 24));
+            GLint pb = 0;
+            glGetIntegerv(0x88ED /* GL_PIXEL_PACK_BUFFER_BINDING */, &pb);
+            if (pb != 0) {
+                glReadPixels(r_i32(args, args_len, 0), r_i32(args, args_len, 4),
+                             r_i32(args, args_len, 8), r_i32(args, args_len, 12),
+                             r_u32(args, args_len, 16), map_tex_type(r_u32(args, args_len, 20)),
+                             (void*)(uintptr_t)r_u32(args, args_len, 24));
+            }
         }
         return 0;
     }
@@ -2065,7 +2125,7 @@ int32_t gl_shim_exec_packet(
         uint8_t norm = r_u8(args, args_len, 12);
         int32_t stride = r_i32(args, args_len, 13);
         uint32_t dsz = r_u32(args, args_len, 17);
-        if (g_use_hw && p_glBindBuffer && p_glBufferData && p_glVertexAttribPointer && 21 + dsz <= args_len) {
+        if (g_use_hw && dsz > 0 && p_glBindBuffer && p_glBufferData && p_glVertexAttribPointer && 21 + dsz <= args_len) {
             GLint prev_ab = 0;
             glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_ab);
             p_glBindBuffer(GL_ARRAY_BUFFER, ctx->client_vbo[indx & 15]);
@@ -2083,7 +2143,11 @@ int32_t gl_shim_exec_packet(
         int32_t stride = r_i32(args, args_len, 13);
         uint32_t off = r_u32(args, args_len, 17);
         if (g_use_hw && p_glVertexAttribPointer) {
-            p_glVertexAttribPointer(indx, size, type, norm, stride, (const void*)(uintptr_t)off);
+            GLint ab = 0;
+            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &ab);
+            if (ab != 0) {
+                p_glVertexAttribPointer(indx, size, type, norm, stride, (const void*)(uintptr_t)off);
+            }
         }
         return 0;
     }
@@ -2359,36 +2423,47 @@ int32_t gl_shim_exec_packet(
     case 2367: w_u32(out_buf, out_cap, 0, (g_use_hw && p_glIsQuery) ? p_glIsQuery(r_u32(args, args_len, 0)) : 0); return 4;
 
     /* --- Draw / ClearBuffer / Sync --- */
-    case 2088: /* glDrawArrays */
-        if (g_use_hw) {
+    case 2088: { /* glDrawArrays */
+        int32_t count = r_i32(args, args_len, 8);
+        if (g_use_hw && validate_draw_state(0, count, 0, 0)) {
             sync_draw_textures(ctx);
-            glDrawArrays(r_u32(args, args_len, 0), r_i32(args, args_len, 4), r_i32(args, args_len, 8));
+            glDrawArrays(r_u32(args, args_len, 0), r_i32(args, args_len, 4), count);
         }
         return 0;
-    case 2312: /* glDrawArraysInstanced */
-        if (g_use_hw && p_glDrawArraysInstanced) {
+    }
+    case 2312: { /* glDrawArraysInstanced */
+        int32_t count = r_i32(args, args_len, 8);
+        int32_t prim = r_i32(args, args_len, 12);
+        if (g_use_hw && p_glDrawArraysInstanced && prim > 0 && validate_draw_state(0, count, 0, 0)) {
             sync_draw_textures(ctx);
-            p_glDrawArraysInstanced(r_u32(args, args_len, 0), r_i32(args, args_len, 4), r_i32(args, args_len, 8), r_i32(args, args_len, 12));
+            p_glDrawArraysInstanced(r_u32(args, args_len, 0), r_i32(args, args_len, 4), count, prim);
         }
         return 0;
-    case 2251: /* glDrawElementsOffset */
-        if (g_use_hw) {
+    }
+    case 2251: { /* glDrawElementsOffset */
+        int32_t count = r_i32(args, args_len, 4);
+        uint32_t type = r_u32(args, args_len, 8);
+        uint32_t off = r_u32(args, args_len, 12);
+        if (g_use_hw && validate_draw_state(1, count, type, off)) {
             sync_draw_textures(ctx);
-            glDrawElements(r_u32(args, args_len, 0), r_i32(args, args_len, 4), r_u32(args, args_len, 8), (const void*)(uintptr_t)r_u32(args, args_len, 12));
+            glDrawElements(r_u32(args, args_len, 0), count, type, (const void*)(uintptr_t)off);
         }
         return 0;
+    }
     case 2252: { /* glDrawElementsData */
         uint32_t mode = r_u32(args, args_len, 0);
         int32_t count = r_i32(args, args_len, 4);
         uint32_t type = r_u32(args, args_len, 8);
         uint32_t dsz = r_u32(args, args_len, 12);
-        if (g_use_hw && p_glBindBuffer && p_glBufferData && 16 + dsz <= args_len) {
-            sync_draw_textures(ctx);
+        if (g_use_hw && count > 0 && dsz > 0 && p_glBindBuffer && p_glBufferData && 16 + dsz <= args_len) {
             GLint prev_eb = 0;
             glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prev_eb);
             p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->client_ebo);
             p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)dsz, args + 16, GL_DYNAMIC_DRAW);
-            glDrawElements(mode, count, type, (const void*)0);
+            if (validate_draw_state(1, count, type, 0)) {
+                sync_draw_textures(ctx);
+                glDrawElements(mode, count, type, (const void*)0);
+            }
             p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)prev_eb);
         }
         return 0;
@@ -2399,24 +2474,31 @@ int32_t gl_shim_exec_packet(
         uint32_t type = r_u32(args, args_len, 8);
         uint32_t dsz = r_u32(args, args_len, 12);
         int32_t prim = r_i32(args, args_len, 16 + dsz);
-        if (g_use_hw && p_glDrawElementsInstanced && p_glBindBuffer && p_glBufferData && 20 + dsz <= args_len) {
-            sync_draw_textures(ctx);
+        if (g_use_hw && count > 0 && dsz > 0 && prim > 0 && p_glDrawElementsInstanced && p_glBindBuffer && p_glBufferData && 20 + dsz <= args_len) {
             GLint prev_eb = 0;
             glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prev_eb);
             p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->client_ebo);
             p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)dsz, args + 16, GL_DYNAMIC_DRAW);
-            p_glDrawElementsInstanced(mode, count, type, (const void*)0, prim);
+            if (validate_draw_state(1, count, type, 0)) {
+                sync_draw_textures(ctx);
+                p_glDrawElementsInstanced(mode, count, type, (const void*)0, prim);
+            }
             p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)prev_eb);
         }
         return 0;
     }
-    case 2315: /* glDrawElementsInstancedOffsetAEMU */
-        if (g_use_hw && p_glDrawElementsInstanced) {
+    case 2315: { /* glDrawElementsInstancedOffsetAEMU */
+        int32_t count = r_i32(args, args_len, 4);
+        uint32_t type = r_u32(args, args_len, 8);
+        uint32_t off = r_u32(args, args_len, 12);
+        int32_t prim = r_i32(args, args_len, 16);
+        if (g_use_hw && p_glDrawElementsInstanced && prim > 0 && validate_draw_state(1, count, type, off)) {
             sync_draw_textures(ctx);
-            p_glDrawElementsInstanced(r_u32(args, args_len, 0), r_i32(args, args_len, 4), r_u32(args, args_len, 8),
-                                      (const void*)(uintptr_t)r_u32(args, args_len, 12), r_i32(args, args_len, 16));
+            p_glDrawElementsInstanced(r_u32(args, args_len, 0), count, type,
+                                      (const void*)(uintptr_t)off, prim);
         }
         return 0;
+    }
     case 2274: if (g_use_hw && p_glClearBufferiv) p_glClearBufferiv(r_u32(args, args_len, 0), r_i32(args, args_len, 4), (const GLint*)(args + 12)); return 0;
     case 2275: if (g_use_hw && p_glClearBufferuiv) p_glClearBufferuiv(r_u32(args, args_len, 0), r_i32(args, args_len, 4), (const GLuint*)(args + 12)); return 0;
     case 2276: if (g_use_hw && p_glClearBufferfv) p_glClearBufferfv(r_u32(args, args_len, 0), r_i32(args, args_len, 4), (const GLfloat*)(args + 12)); return 0;

@@ -25,6 +25,8 @@ pub struct VsockConn {
     pub service: str = ""
     pub opened: bool = false
     pub rx_cnt: u32 = 0
+    pub tx_cnt: u32 = 0
+    pub peer_buf_alloc: u32 = 65536
     pub peer_fwd_cnt: u32 = 0
     pub is_adb_bridge: bool = false
 }
@@ -55,7 +57,9 @@ pub struct VirtioPciVsock {
     pub adb_tcp_client: u64 = 0
     pub adb_guest_port: u32 = 0
     pub adb_host_port: u32 = 15555
+    pub next_adb_host_port: u32 = 15555
     pub adb_connected: bool = false
+    pub adb_credit_requested: bool = false
     pub tx_packets: u64 = 0
     pub rx_packets: u64 = 0
     pub props_served: u64 = 0
@@ -230,8 +234,22 @@ pub fn VirtioPciVsock.handle_tx_packet(
     if op == VSOCK_OP_RESPONSE {
         if find_conn_idx(vs, src_port, dst_port) is .Some(idx) {
             vs.conns[idx].opened = true
+            vs.conns[idx].peer_buf_alloc = get_le32(raw, 36)
+            vs.conns[idx].peer_fwd_cnt = get_le32(raw, 40)
             if vs.conns[idx].is_adb_bridge {
                 vs.adb_connected = true
+                vs.adb_credit_requested = false
+            }
+        }
+        return
+    }
+
+    if op == VSOCK_OP_CREDIT_UPDATE {
+        if find_conn_idx(vs, src_port, dst_port) is .Some(idx) {
+            vs.conns[idx].peer_buf_alloc = get_le32(raw, 36)
+            vs.conns[idx].peer_fwd_cnt = get_le32(raw, 40)
+            if vs.conns[idx].is_adb_bridge {
+                vs.adb_credit_requested = false
             }
         }
         return
@@ -263,6 +281,11 @@ pub fn VirtioPciVsock.handle_tx_packet(
             return
         }
         vs.conns[idx].rx_cnt += take.to_u32()
+        vs.conns[idx].peer_buf_alloc = get_le32(raw, 36)
+        vs.conns[idx].peer_fwd_cnt = get_le32(raw, 40)
+        if vs.conns[idx].is_adb_bridge {
+            vs.adb_credit_requested = false
+        }
         let fwd = vs.conns[idx].rx_cnt
         push_ctrl(mut vs, dst_port, src_port, VSOCK_OP_CREDIT_UPDATE, fwd)
 
@@ -270,7 +293,7 @@ pub fn VirtioPciVsock.handle_tx_packet(
             let svc = trim_nul_str(payload)
             if svc == "pipe:qemud:boot-properties" || svc == "pipe:QemuMiscPipe" ||
                svc == "pipe:qemud:adb" || svc == "pipe:GLProcessPipe" || svc == "pipe:opengles" ||
-               svc == "pipe:qemud:sensors" {
+               svc == "pipe:qemud:sensors" || svc == "pipe:clipboard" {
                 vs.conns[idx].service = svc.clone()
                 vs.conns[idx].opened = true
                 if svc == "pipe:qemud:adb" {
@@ -297,7 +320,8 @@ pub fn VirtioPciVsock.handle_tx_packet(
                 enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "qemu.sf.lcd_density", "240")
                 enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "ro.kernel.qemu.gles", "1")
                 enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "vendor.qemu.sf.fake_camera", "none")
-                enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "service.adb.tcp.port", "5555")
+                enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "service.adb.listen_addrs", "vsock:5555")
+                enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "pm.dexopt.first-boot", "extract")
                 let term = std.bytes.of_str("0000")
                 push_rw(mut vs, dst_port, src_port, fwd, move term)
                 vs.props_served += 1
@@ -372,8 +396,9 @@ pub fn VirtioPciVsock.handle_tx_packet_host(
 
 /// Queue a host-initiated connection to guest `adbd` (vsock port 5555).
 pub fn VirtioPciVsock.connect_guest_adb(mut vs: VirtioPciVsock) {
-    let hport = vs.adb_host_port
-    vs.adb_host_port += 1
+    let hport = vs.next_adb_host_port
+    vs.next_adb_host_port += 1
+    vs.adb_host_port = hport
     vs.adb_guest_port = VSOCK_ADB_PORT
     vs.adb_connected = false
     vs.conns.push(VsockConn {
@@ -386,18 +411,57 @@ pub fn VirtioPciVsock.connect_guest_adb(mut vs: VirtioPciVsock) {
     push_ctrl(mut vs, hport, VSOCK_ADB_PORT, VSOCK_OP_REQUEST, 0)
 }
 
+/// Tear down an active host-initiated ADB vsock connection cleanly.
+pub fn VirtioPciVsock.disconnect_guest_adb(mut vs: VirtioPciVsock) {
+    push_ctrl(mut vs, vs.adb_host_port, vs.adb_guest_port, VSOCK_OP_RST, 0)
+    let i: u64 = 0
+    while i < vs.conns.len() {
+        if vs.conns[i].is_adb_bridge && vs.conns[i].service == "adb-vsock" {
+            let _ = vs.conns.remove(i) catch { std.NotFound { .. } => break }
+        } else {
+            i += 1
+        }
+    }
+    vs.adb_connected = false
+    vs.adb_credit_requested = false
+}
+
+/// Available peer receive buffer space (bytes) on the active ADB vsock connection.
+@overflow(wrap)
+pub fn VirtioPciVsock.adb_peer_space(vs: view VirtioPciVsock) -> u32 {
+    if !vs.adb_connected { return 0 }
+    if find_conn_idx(vs, vs.adb_guest_port, vs.adb_host_port) is .Some(idx) {
+        let used: u32 = vs.conns[idx].tx_cnt - vs.conns[idx].peer_fwd_cnt
+        let alloc = vs.conns[idx].peer_buf_alloc
+        if alloc > used { return alloc - used }
+    }
+    0
+}
+
+/// Request a credit update from guest `adbd` when peer RX window is full.
+pub fn VirtioPciVsock.request_adb_credit(mut vs: VirtioPciVsock) {
+    if vs.adb_connected && !vs.adb_credit_requested {
+        let fwd = if find_conn_idx(vs, vs.adb_guest_port, vs.adb_host_port) is .Some(idx) {
+            vs.conns[idx].rx_cnt
+        } else {
+            0
+        }
+        vs.adb_credit_requested = true
+        push_ctrl(mut vs, vs.adb_host_port, vs.adb_guest_port, VSOCK_OP_CREDIT_REQUEST, fwd)
+    }
+}
+
 /// Queue host->guest payload bytes on the active ADB vsock connection.
+@overflow(wrap)
 pub fn VirtioPciVsock.enqueue_adb_rx(mut vs: VirtioPciVsock, data: [u8]) {
     if !vs.adb_connected || data.is_empty() { return }
-    let buf = Vec.with_capacity<u8>(data.len())
-    for i in 0..data.len() { buf.push(data[i]) }
-    let fwd = if find_conn_idx(vs, vs.adb_guest_port, vs.adb_host_port) is .Some(idx) {
-        vs.conns[idx].rx_cnt
-    } else {
-        0
+    let fwd: u32 = 0
+    if find_conn_idx(vs, vs.adb_guest_port, vs.adb_host_port) is .Some(idx) {
+        fwd = vs.conns[idx].rx_cnt
+        vs.conns[idx].tx_cnt += data.len().to_u32()
     }
     vs.adb_bytes += data.len()
-    push_rw(mut vs, vs.adb_host_port, vs.adb_guest_port, fwd, move buf)
+    push_rw_chunked(mut vs, vs.adb_host_port, vs.adb_guest_port, fwd, data)
 }
 
 pub fn VirtioPciVsock.process_tx_host(
