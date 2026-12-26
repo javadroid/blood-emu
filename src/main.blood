@@ -679,9 +679,10 @@ priv fn print_usage() needs { std.sys.Stdio } {
     println("  blood-android-emu inspect-image [--image-dir <path>]")
     println("  blood-android-emu boot-kernel [--image-dir <path>] [--ram-mb 512] [--timeout-ms 8000]")
     println("  blood-android-emu run-emu [--demo | --dex <file> | --apk <file>] [--window | --headless <out.ppm>]")
+    println("  blood-android-emu run-app [--project <dir> | --apk <file>] [--avd BloodPhone] [--skip-build]")
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
     provide { vmm.WhpxSys, display.WinDispSys } {
         let args = std.os.args()
         if args.is_empty() {
@@ -698,6 +699,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         if sub == "inspect-image" { return cmd_inspect(rest) }
         if sub == "boot-kernel" { return cmd_boot_kernel(rest) }
         if sub == "run-emu" { return cmd_run_emu(rest) }
+        if sub == "run-app" {
+            let target = flag_value(rest, "--project") ?? (flag_value(rest, "--apk") ?? ".")
+            let avd = flag_value(rest, "--avd") ?? "BloodPhone"
+            let skip = has_flag(rest, "--skip-build")
+            return run_host_app(target, avd, skip)
+        }
         print_usage()
         0
     }

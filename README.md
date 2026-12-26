@@ -75,6 +75,9 @@ blood build emu.main -o target\blood-android-emu.exe
 # Run the Blood-built APK in a headless PPM render or interactive Win32 window
 .\target\blood-android-emu.exe run-emu --apk target\blood-image\blood-demo.apk --headless target\demo_frame.ppm
 .\target\blood-android-emu.exe run-emu --apk target\blood-image\blood-demo.apk --window
+
+# Build (x86_64 if needed), install, and launch a real Flutter/Android app on an AVD
+.\target\blood-android-emu.exe run-app --project "<path-to-flutter-or-android-app>" --avd BloodPhone
 ```
 
 ### Live Android 14 Kernel PCI Enumeration Excerpt

@@ -1,0 +1,258 @@
+namespace emu
+
+priv fn rprint(s: str) needs { std.sys.Stdio } {
+    let raw = std.bytes.of_str("${s}\n")
+    std.sys.Stdio.write_out(raw.view_of()) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+/// Extract the first online emulator serial from `adb devices` stdout
+/// (prefers `emulator-*`, falling back to any `<serial>\tdevice` line).
+pub fn parse_adb_emulator_serial(output: str) -> Option<str> {
+    let lines = output.lines()
+    let fallback: Option<str> = .None
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("List of devices") || line.starts_with("*") {
+            continue
+        }
+        if (try line.find("\t")) is .Ok(tab) {
+            let serial = line[0..tab].trim()
+            let state = line[tab + 1..line.len()].trim()
+            if state == "device" && !serial.is_empty() {
+                if serial.starts_with("emulator-") {
+                    return .Some(serial)
+                }
+                if fallback is .None {
+                    fallback = .Some(serial)
+                }
+            }
+        }
+    }
+    fallback
+}
+
+/// Extract `applicationId` from Android `build.gradle` or `build.gradle.kts`.
+pub fn parse_gradle_app_id(text: str) -> Option<str> {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("//") { continue }
+        if (try line.find("applicationId")) is .Ok(idx) {
+            let rest = line[idx + 13..line.len()].trim()
+            let cleaned = if rest.starts_with("=") { rest[1..rest.len()].trim() } else { rest }
+            if cleaned.len() >= 2 && (cleaned.starts_with("\"") || cleaned.starts_with("'")) {
+                let q = cleaned[0..1]
+                let inner = cleaned[1..cleaned.len()]
+                if (try inner.find(q)) is .Ok(end_q) {
+                    let id = inner[0..end_q].trim()
+                    if !id.is_empty() {
+                        return .Some(id)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn run_capture(program: str, move args: Vec<str>, cwd: str) -> (bool, str, str) needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args
+        cwd: cwd.clone()
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => return (false, output.stdout, output.stderr)
+        std.sys.IoError { path, .. } => return (false, "", "IoError running ${path}")
+    }
+    (true, out.stdout, out.stderr)
+}
+
+priv fn run_win_shell(raw: str, cwd: str) -> (bool, str, str) needs { std.sys.Process, std.sys.Env } {
+    let comspec = std.sys.Env.var("COMSPEC") ?? "C:\\Windows\\System32\\cmd.exe"
+    let base = std.sys.Command.win_shell(comspec, raw)
+    let cmd = std.sys.Command { cwd: cwd.clone(), ..base }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => return (false, output.stdout, output.stderr)
+        std.sys.IoError { path, .. } => return (false, "", "IoError running ${path}")
+    }
+    (true, out.stdout, out.stderr)
+}
+
+priv fn discover_tool(env_var: str, rel_subpath: str, fallback: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(env_var) is .Some(base) {
+        let p = std.path.join(base, rel_subpath)
+        if (std.sys.Fs.exists(p) ?? false) {
+            return p
+        }
+    }
+    if (std.sys.Fs.exists(fallback) ?? false) {
+        return fallback.clone()
+    }
+    fallback.clone()
+}
+
+priv fn apk_has_abi(apk_path: str, target_abi: str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(apk_path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let apk = parse_apk(move raw) catch {
+        arch.VmmError { .. } => return false
+    }
+    let sum = apk.summarize()
+    for i in 0..sum.abis.len() {
+        if sum.abis[i] == target_abi { return true }
+    }
+    false
+}
+
+priv fn detect_app_id(project_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let g1 = std.path.join(project_dir, "android\\app\\build.gradle")
+    if (std.sys.Fs.exists(g1) ?? false) {
+        let t1: Option<str> = try std.sys.Fs.read_text(g1)
+        if t1 is .Some(txt) {
+            if parse_gradle_app_id(txt) is .Some(id) { return .Some(id) }
+        }
+    }
+    let g2 = std.path.join(project_dir, "android\\app\\build.gradle.kts")
+    if (std.sys.Fs.exists(g2) ?? false) {
+        let t2: Option<str> = try std.sys.Fs.read_text(g2)
+        if t2 is .Some(txt) {
+            if parse_gradle_app_id(txt) is .Some(id) { return .Some(id) }
+        }
+    }
+    .None
+}
+
+/// Orchestrate booting an Android x86_64 AVD (e.g. `BloodPhone`), ensuring a matching
+/// `x86_64` APK exists (building via Flutter if needed), installing, and launching the app.
+pub fn run_host_app(
+    project_or_apk: str,
+    avd_name: str,
+    skip_build: bool
+) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, display.WinDispSys } {
+    let adb_exe = discover_tool("ANDROID_HOME", "platform-tools\\adb.exe", "adb")
+    let emu_exe = discover_tool("ANDROID_HOME", "emulator\\emulator.exe", "emulator")
+    let flutter_exe = "flutter"
+    if std.sys.Env.var("USERPROFILE") is .Some(up) {
+        let cand = std.path.join(up, "flutter\\bin\\flutter.bat")
+        if (std.sys.Fs.exists(cand) ?? false) {
+            flutter_exe = cand
+        }
+    }
+
+    rprint("Blood Emulator — App Launcher (run-app)")
+    rprint("  target       : ${project_or_apk}")
+    rprint("  avd          : ${avd_name}")
+    rprint("  adb          : ${adb_exe}")
+    rprint("  emulator     : ${emu_exe}")
+
+    // 1. Check if an Android emulator is already online
+    let (_d_ok, d_out, _d_err) = run_capture(adb_exe, ["devices"], "")
+    let serial_opt = parse_adb_emulator_serial(d_out)
+
+    let serial = if serial_opt is .Some(s) {
+        rprint("  device       : ${s} (already online)")
+        s
+    } else {
+        rprint("Launching Android AVD '${avd_name}'...")
+        let launch_cmd = "start \"\" /b \"${emu_exe}\" -avd ${avd_name} -gpu auto -no-boot-anim"
+        let (l_ok, _l_out, l_err) = run_win_shell(launch_cmd, "")
+        if !l_ok {
+            rprint("ERROR: failed to launch emulator: ${l_err}")
+            return 1
+        }
+        rprint("Waiting for Android emulator to finish booting (up to 150s)...")
+        let found: Option<str> = .None
+        let waited: u64 = 0
+        while waited < 150 {
+            display.WinDispSys.sleep_ms(2000)
+            waited += 2
+            let (_ok1, out1, _e1) = run_capture(adb_exe, ["devices"], "")
+            if parse_adb_emulator_serial(out1) is .Some(s1) {
+                let (b_ok, b_out, _b_err) = run_capture(adb_exe, ["-s", s1.clone(), "shell", "getprop", "sys.boot_completed"], "")
+                if b_ok && b_out.trim() == "1" {
+                    found = .Some(s1)
+                    break
+                }
+            }
+        }
+        let .Some(booted) = found else {
+            rprint("ERROR: timed out waiting for AVD '${avd_name}' to boot")
+            return 1
+        }
+        rprint("  device       : ${booted} (boot complete in ~${waited}s)")
+        booted
+    }
+
+    // 2. Inspect target project / APK and ensure x86_64 ABI is present for Flutter projects
+    let is_apk_file = project_or_apk.ends_with(".apk")
+    let is_flutter = !is_apk_file && (std.sys.Fs.exists(std.path.join(project_or_apk, "pubspec.yaml")) ?? false)
+    let apk_path = resolve_apk_path(project_or_apk)
+
+    let needs_build = false
+    if is_flutter && !skip_build {
+        if !(std.sys.Fs.exists(apk_path) ?? false) {
+            needs_build = true
+        } else if !apk_has_abi(apk_path, "x86_64") {
+            rprint("  abi_check    : existing APK lacks x86_64 (building x86_64 debug APK...)")
+            needs_build = true
+        } else {
+            rprint("  abi_check    : existing APK contains x86_64")
+        }
+    }
+
+    if needs_build {
+        rprint("Running: ${flutter_exe} build apk --debug --target-platform android-x64")
+        let build_cmd = "\"${flutter_exe}\" build apk --debug --target-platform android-x64"
+        let (f_ok, f_out, f_err) = run_win_shell(build_cmd, project_or_apk)
+        if !f_ok {
+            rprint("ERROR: flutter build apk failed:")
+            if !f_out.is_empty() { rprint(f_out) }
+            if !f_err.is_empty() { rprint(f_err) }
+            return 1
+        }
+        apk_path = resolve_apk_path(project_or_apk)
+        rprint("  build        : OK -> ${apk_path}")
+    }
+
+    if !(std.sys.Fs.exists(apk_path) ?? false) {
+        rprint("ERROR: APK not found at ${apk_path}")
+        return 1
+    }
+
+    // 3. Install APK via adb
+    rprint("Installing ${apk_path}...")
+    let (i_ok, i_out, i_err) = run_capture(adb_exe, ["-s", serial.clone(), "install", "-r", apk_path], "")
+    if !i_ok {
+        rprint("ERROR: adb install failed: ${i_out} ${i_err}")
+        return 1
+    }
+    rprint("  install      : ${i_out.trim()}")
+
+    // 4. Launch app if applicationId is known
+    let app_id_opt: Option<str> = if is_apk_file { .None } else { detect_app_id(project_or_apk) }
+    if app_id_opt is .Some(app_id) {
+        rprint("Launching ${app_id} on ${serial}...")
+        let (_m_ok, m_out, _m_err) = run_capture(
+            adb_exe,
+            ["-s", serial.clone(), "shell", "monkey", "-p", app_id.clone(), "-c", "android.intent.category.LAUNCHER", "1"],
+            ""
+        )
+        rprint("  launch       : ${m_out.trim()}")
+        display.WinDispSys.sleep_ms(2000)
+        let (p_ok, p_out, _p_err) = run_capture(adb_exe, ["-s", serial.clone(), "shell", "pidof", app_id.clone()], "")
+        if p_ok && !p_out.trim().is_empty() {
+            rprint("  pid          : ${p_out.trim()} (RUNNING)")
+        } else {
+            rprint("  pid          : (check emulator screen)")
+        }
+    }
+    rprint("RUN-APP: PASS")
+    0
+}
