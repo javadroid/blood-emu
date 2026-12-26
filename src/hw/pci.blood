@@ -130,7 +130,7 @@ priv fn build_modern_virtio_pci_device(
 ///   00:06.0 virtio-blk  vdd (encryptionkey/meta) IO 0xC500 IRQ 21
 ///   00:07.0 virtio-gpu (Modern 1.0)             MEM 0xD000_8000 (16 KiB) IRQ 22
 ///   00:08.0 virtio-net                          IO  0xC600 IRQ 23
-///   00:09.0 goldfish_pipe                       MEM 0xD000_5000 IRQ 11
+///   00:09.0 goldfish_pipe (PCI placeholder)     MEM 0xD001_8000 IRQ 11
 ///   00:0A.0 virtio-input (Modern 1.0)           MEM 0xD000_C000 (16 KiB) IRQ 10
 ///   00:0B.0 virtio-console hvc1 (logcat)        IO  0xC700 IRQ 14
 ///   00:0C.0 virtio-vsock (Modern 1.0)           MEM 0xD001_0000 (16 KiB) IRQ 15
@@ -150,7 +150,7 @@ pub fn PciBus.new() -> PciBus {
     devs.push(build_pci_device(0x1AF4, 0x1001, 0x1AF4, 0x0002, 0x01, 0x00, 0x00, 0xC500, 0x100, true, 21))
     devs.push(build_modern_virtio_pci_device(0x1AF4, 0x1050, 0x1AF4, 0x1050, 0x03, 0x00, 0x00, 0xD000_8000, 0x4000, 22))
     devs.push(build_pci_device(0x1AF4, 0x1000, 0x1AF4, 0x0001, 0x02, 0x00, 0x00, 0xC600, 0x100, true, 23))
-    devs.push(build_pci_device(0x1AF4, 0x1110, 0x1AF4, 0x1110, 0x00, 0xFF, 0x00, 0xD000_5000, 0x1000, false, 11))
+    devs.push(build_pci_device(0x1AF4, 0x1110, 0x1AF4, 0x1110, 0x00, 0xFF, 0x00, 0xD001_8000, 0x1000, false, 11))
     devs.push(build_modern_virtio_pci_device(0x1AF4, 0x1052, 0x1AF4, 0x1052, 0x09, 0x80, 0x00, 0xD000_C000, 0x4000, 10))
     devs.push(build_pci_device(0x1AF4, 0x1003, 0x1AF4, 0x0003, 0x07, 0x80, 0x00, 0xC700, 0x100, true, 14))
     devs.push(build_modern_virtio_pci_device(0x1AF4, 0x1053, 0x1AF4, 0x1053, 0x02, 0x80, 0x00, 0xD001_0000, 0x4000, 15))

@@ -19,6 +19,13 @@ pub struct BootRunStats {
     pub vsock_tx: u64 = 0
     pub vsock_rx: u64 = 0
     pub props_served: u64 = 0
+    pub gpipe_opens: u64 = 0
+    pub gpipe_cmds: u64 = 0
+    pub gles_ops: u64 = 0
+    pub gles_fb_posts: u64 = 0
+    pub gles_unknown_ops: u64 = 0
+    pub gles_first_unknown: u32 = 0
+    pub gles_recent_ops: str = ""
     pub irqs_injected: u64 = 0
     pub elapsed_ms: u64 = 0
     pub stop_reason: str = "unknown"
@@ -215,10 +222,18 @@ priv fn run_vcpu_loop(
                 stats.last_gpa = gpa
                 let step_len = if inst_len > 0 { inst_len.to_u64() } else { 4 }
                 bus.mmio_write(gpa, size, value)
-                if gpa >= 0xD000_8000 && gpa < 0xD001_4000 {
+                if gpa >= 0xD000_5000 && gpa < 0xD000_7000 {
+                    bus.service_goldfish_pipe(mut mem, part)
+                    let cur_frames = bus.pci_gpu.flush_count + bus.gles.fb_posts
+                    if win_handle != 0 && cur_frames != last_presented_flush {
+                        last_presented_flush = cur_frames
+                        display.WinDispSys.present(win_handle, bus.fb.pixels.view_of(), bus.fb.width, bus.fb.height)
+                    }
+                } else if gpa >= 0xD000_8000 && gpa < 0xD001_4000 {
                     bus.service_virtio_modern(mut mem, part)
-                    if win_handle != 0 && bus.pci_gpu.flush_count != last_presented_flush {
-                        last_presented_flush = bus.pci_gpu.flush_count
+                    let cur_frames = bus.pci_gpu.flush_count + bus.gles.fb_posts
+                    if win_handle != 0 && cur_frames != last_presented_flush {
+                        last_presented_flush = cur_frames
                         display.WinDispSys.present(win_handle, bus.fb.pixels.view_of(), bus.fb.width, bus.fb.height)
                     }
                 }
@@ -295,6 +310,18 @@ priv fn run_vcpu_loop(
     stats.vsock_tx = bus.pci_vsock.tx_packets
     stats.vsock_rx = bus.pci_vsock.rx_packets
     stats.props_served = bus.pci_vsock.props_served
+    stats.gpipe_opens = bus.gpipe.v2_opens
+    stats.gpipe_cmds = bus.gpipe.v2_cmds
+    stats.gles_ops = bus.gles.ops_handled
+    stats.gles_fb_posts = bus.gles.fb_posts
+    stats.gles_unknown_ops = bus.gles.unknown_ops
+    stats.gles_first_unknown = bus.gles.first_unknown_op
+    let ops_txt = ""
+    for i in 0..bus.gles.recent_ops.len() {
+        let sep = if i == 0 { "" } else { "," }
+        ops_txt = "${ops_txt}${sep}${bus.gles.recent_ops[i]}"
+    }
+    stats.gles_recent_ops = ops_txt
     stats.irqs_injected = bus.irqs_injected
     stats
 }
@@ -429,7 +456,7 @@ pub fn boot_android_kernel(
         }
     }
 
-    let base_cmd = "console=ttyS0,115200 earlyprintk=serial,0x3f8,115200 keep_bootcon printk.devkmsg=on loglevel=7 nokaslr no_timer_check acpi=noirq kfence.sample_interval=0 lpj=1000000 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.console=ttyS0 androidboot.hardware.vulkan=pastel androidboot.hardware.gralloc=minigbm androidboot.hardware.egl=angle androidboot.hardwareegl=angle androidboot.opengles.version=196610 androidboot.qemu=1 androidboot.qemu.cpuvulkan.version=4202496 androidboot.qemu.vsync=60 androidboot.logcat=*:W androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:06.0${vb_suffix}"
+    let base_cmd = "console=ttyS0,115200 earlyprintk=serial,0x3f8,115200 keep_bootcon printk.devkmsg=on loglevel=7 nokaslr no_timer_check acpi=noirq kfence.sample_interval=0 lpj=1000000 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.console=ttyS0 androidboot.hardwareegl=emulation androidboot.opengles.version=196610 androidboot.qemu=1 androidboot.qemu.cpuvulkan.version=4202496 androidboot.qemu.vsync=60 androidboot.logcat=*:W androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:06.0${vb_suffix}"
     let cmdline = if extra_cmdline.is_empty() { base_cmd } else { "${base_cmd} ${extra_cmdline}" }
 
     let mem = GuestMemory.from_host(ram.raw_ptr(), ram_size)

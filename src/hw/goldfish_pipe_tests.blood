@@ -18,3 +18,22 @@ test "GoldfishPipe serves boot-properties and adb host:version handshake" {
     assert resp == "OKAY00040029"
     assert gp.adb_commands == 1
 }
+
+test "GoldfishPipe v2 tracks open/signal buffer registers and GET_SIGNALS" {
+    let gp = GoldfishPipe.new()
+    gp.write_reg(GPIPE_REG_SIGNAL_BUFFER_HIGH, 0x0000_0001)
+    gp.write_reg(GPIPE_REG_SIGNAL_BUFFER, 0x2345_6000)
+    gp.write_reg(GPIPE_REG_SIGNAL_BUFFER_COUNT, 64)
+    gp.write_reg(GPIPE_REG_OPEN_BUFFER_HIGH, 0x0000_0000)
+    gp.write_reg(GPIPE_REG_OPEN_BUFFER, 0x0040_0000)
+    assert gp.signal_buf_gpa == 0x0000_0001_2345_6000
+    assert gp.signal_count == 64
+    assert gp.open_buf_gpa == 0x0040_0000
+
+    gp.active_signal_count = 3
+    assert gp.read_reg(GPIPE_REG_GET_SIGNALS) == 3
+    assert gp.read_reg(GPIPE_REG_GET_SIGNALS) == 0
+
+    gp.write_reg(GPIPE_REG_CMD, 7)
+    assert gp.cmd_pending && gp.last_cmd == 7
+}

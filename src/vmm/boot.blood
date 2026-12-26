@@ -11,6 +11,8 @@ pub const CMDLINE_ADDR: u64 = 0x0002_0000
 pub const ACPI_RSDP_ADDR: u64 = 0x000E_0000
 pub const ACPI_RSDT_ADDR: u64 = 0x000E_0100
 pub const ACPI_MADT_ADDR: u64 = 0x000E_0200
+pub const ACPI_FADT_ADDR: u64 = 0x000E_0300
+pub const ACPI_DSDT_ADDR: u64 = 0x000E_0400
 pub const MP_FLOAT_ADDR: u64 = 0x000F_0000
 pub const MP_TABLE_ADDR: u64 = 0x000F_0100
 pub const KERNEL_DEFAULT_ADDR: u64 = 0x0100_0000
@@ -198,14 +200,15 @@ pub fn build_acpi_tables() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     write_le32_slice(mut ms, 60, 0) // GSI base
     madt[9] = acpi_checksum(madt.view_of())
 
-    // RSDT: 36 header + 4 (MADT pointer) = 40 bytes
-    let rsdt = Vec.filled<u8>(40, 0)
-    let rs = rsdt.slice_mut(0, 40)
+    // RSDT: 36 header + 8 (FADT + MADT pointers) = 44 bytes
+    let rsdt = Vec.filled<u8>(44, 0)
+    let rs = rsdt.slice_mut(0, 44)
     rs[0] = 'R'; rs[1] = 'S'; rs[2] = 'D'; rs[3] = 'T'
-    write_le32_slice(mut rs, 4, 40)
+    write_le32_slice(mut rs, 4, 44)
     rs[8] = 1
     rs[10] = 'B'; rs[11] = 'L'; rs[12] = 'D'; rs[13] = 'V'; rs[14] = 'M'; rs[15] = 'M'
-    write_le32_slice(mut rs, 36, ACPI_MADT_ADDR.to_u32())
+    write_le32_slice(mut rs, 36, ACPI_FADT_ADDR.to_u32())
+    write_le32_slice(mut rs, 40, ACPI_MADT_ADDR.to_u32())
     rsdt[9] = acpi_checksum(rsdt.view_of())
 
     // RSDP v1 (20 bytes)
@@ -220,6 +223,103 @@ pub fn build_acpi_tables() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     rsdp[8] = acpi_checksum(rsdp.view_of())
 
     (rsdp, rsdt, madt)
+}
+
+priv fn push_aml_pkg(mut out: Vec<u8>, body: [u8]) {
+    if body.len() + 1 < 64 {
+        out.push((body.len() + 1).to_u8())
+    } else {
+        let total = body.len() + 2
+        out.push((0x40 | (total & 0x0F)).to_u8())
+        out.push(((total >> 4) & 0xFF).to_u8())
+    }
+    for i in 0..body.len() {
+        out.push(body[i])
+    }
+}
+
+/// Build minimal valid ACPI 1.0 FADT (`FACP`) and DSDT declaring `GFSH0003` (`goldfish_pipe`)
+/// at MMIO `0xD000_5000..0xD000_6FFF` with interrupt GSI 11.
+pub fn build_acpi_fadt_and_dsdt() -> (Vec<u8>, Vec<u8>) {
+    // FADT ("FACP", 116 bytes, ACPI 1.0)
+    let fadt = Vec.filled<u8>(116, 0)
+    let fs = fadt.slice_mut(0, 116)
+    fs[0] = 'F'; fs[1] = 'A'; fs[2] = 'C'; fs[3] = 'P'
+    write_le32_slice(mut fs, 4, 116)
+    fs[8] = 1 // revision
+    fs[10] = 'B'; fs[11] = 'L'; fs[12] = 'D'; fs[13] = 'V'; fs[14] = 'M'; fs[15] = 'M'
+    write_le32_slice(mut fs, 40, ACPI_DSDT_ADDR.to_u32()) // DSDT pointer
+    fs[44] = 1 // INT_MODEL = APIC
+    write_le16_slice(mut fs, 46, 9) // SCI_INT
+    write_le32_slice(mut fs, 48, 0) // SMI_CMD = 0 (already in ACPI mode)
+    write_le32_slice(mut fs, 56, 0x0600) // PM1a_EVT_BLK
+    write_le32_slice(mut fs, 64, 0x0604) // PM1a_CNT_BLK
+    write_le32_slice(mut fs, 76, 0x0608) // PM_TMR_BLK
+    fs[88] = 4 // PM1_EVT_LEN
+    fs[89] = 2 // PM1_CNT_LEN
+    fs[91] = 4 // PM_TMR_LEN
+    write_le32_slice(mut fs, 112, 0x0000_0031) // WBINVD | PWR_BUTTON | SLP_BUTTON
+    fadt[9] = acpi_checksum(fadt.view_of())
+
+    // _CRS resource template (23 bytes): Memory32Fixed(0xD0005000, 0x2000) + ExtendedInterrupt(11) + EndTag
+    let crs: [u8; 23] = [
+        0x86, 0x09, 0x00, 0x01, 0x00, 0x50, 0x00, 0xD0, 0x00, 0x20, 0x00, 0x00,
+        0x89, 0x06, 0x00, 0x0B, 0x01, 0x0B, 0x00, 0x00, 0x00,
+        0x79, 0x00
+    ]
+    let buf_body = Vec.with_capacity<u8>(2 + 23)
+    buf_body.push(0x0A) // BytePrefix
+    buf_body.push(23)   // buffer size = 23
+    for i in 0..23u64 { buf_body.push(crs[i]) }
+
+    // Device(GPIP) body
+    let dev_body: Vec<u8> = []
+    dev_body.push('G'); dev_body.push('P'); dev_body.push('I'); dev_body.push('P')
+    // Name(_HID, "GFSH0003")
+    dev_body.push(0x08)
+    dev_body.push('_'); dev_body.push('H'); dev_body.push('I'); dev_body.push('D')
+    dev_body.push(0x0D)
+    let hid = std.bytes.of_str("GFSH0003")
+    for i in 0..hid.len() { dev_body.push(hid[i]) }
+    dev_body.push(0x00)
+    // Name(_STA, 0x0F)
+    dev_body.push(0x08)
+    dev_body.push('_'); dev_body.push('S'); dev_body.push('T'); dev_body.push('A')
+    dev_body.push(0x0A); dev_body.push(0x0F)
+    // Name(_CRS, Buffer(23){...})
+    dev_body.push(0x08)
+    dev_body.push('_'); dev_body.push('C'); dev_body.push('R'); dev_body.push('S')
+    dev_body.push(0x11) // BufferOp
+    push_aml_pkg(mut dev_body, buf_body.view_of())
+
+    // Scope(\_SB_) body
+    let scope_body: Vec<u8> = []
+    scope_body.push(0x5C) // '\'
+    scope_body.push('_'); scope_body.push('S'); scope_body.push('B'); scope_body.push('_')
+    scope_body.push(0x5B); scope_body.push(0x82) // DeviceOp
+    push_aml_pkg(mut scope_body, dev_body.view_of())
+
+    let aml: Vec<u8> = []
+    aml.push(0x10) // ScopeOp
+    push_aml_pkg(mut aml, scope_body.view_of())
+
+    let dsdt_len = 36 + aml.len()
+    let dsdt = Vec.filled<u8>(dsdt_len, 0)
+    let ds = dsdt.slice_mut(0, dsdt_len)
+    ds[0] = 'D'; ds[1] = 'S'; ds[2] = 'D'; ds[3] = 'T'
+    write_le32_slice(mut ds, 4, dsdt_len.to_u32())
+    ds[8] = 1 // revision
+    ds[10] = 'B'; ds[11] = 'L'; ds[12] = 'D'; ds[13] = 'V'; ds[14] = 'M'; ds[15] = 'M'
+    ds[16] = 'B'; ds[17] = 'L'; ds[18] = 'O'; ds[19] = 'O'; ds[20] = 'D'; ds[21] = 'E'; ds[22] = 'M'; ds[23] = 'U'
+    write_le32_slice(mut ds, 24, 1) // OEM rev
+    ds[28] = 'B'; ds[29] = 'L'; ds[30] = 'D'; ds[31] = ' '
+    write_le32_slice(mut ds, 32, 1) // Creator rev
+    for i in 0..aml.len() {
+        ds[36 + i] = aml[i]
+    }
+    dsdt[9] = acpi_checksum(dsdt.view_of())
+
+    (fadt, dsdt)
 }
 
 /// Build Linux `boot_params` ("zero page", 4096 bytes) from kernel header, ramdisk, cmdline, and E820 map.
@@ -394,6 +494,10 @@ pub fn install_firmware_tables(mut mem: GuestMemory) needs { WhpxSys } fails { a
     mem.write_bytes(ACPI_RSDP_ADDR, rsdp.view_of())?
     mem.write_bytes(ACPI_RSDT_ADDR, rsdt.view_of())?
     mem.write_bytes(ACPI_MADT_ADDR, madt.view_of())?
+
+    let (fadt, dsdt) = build_acpi_fadt_and_dsdt()
+    mem.write_bytes(ACPI_FADT_ADDR, fadt.view_of())?
+    mem.write_bytes(ACPI_DSDT_ADDR, dsdt.view_of())?
 
     let (mpf, pcmp) = build_mp_tables()
     mem.write_bytes(MP_FLOAT_ADDR, mpf.view_of())?

@@ -1,0 +1,505 @@
+namespace gfx
+
+// Verified Goldfish renderControl opcodes (from Android 14 lib_renderControl_enc.so).
+pub const OP_RC_GET_RENDERER_VERSION: u32 = 10000
+pub const OP_RC_GET_EGL_VERSION: u32 = 10001
+pub const OP_RC_QUERY_EGL_STRING: u32 = 10002
+pub const OP_RC_GET_GL_STRING: u32 = 10003
+pub const OP_RC_GET_NUM_CONFIGS: u32 = 10004
+pub const OP_RC_GET_CONFIGS: u32 = 10005
+pub const OP_RC_CHOOSE_CONFIG: u32 = 10006
+pub const OP_RC_GET_FB_PARAM: u32 = 10007
+pub const OP_RC_CREATE_CONTEXT: u32 = 10008
+pub const OP_RC_DESTROY_CONTEXT: u32 = 10009
+pub const OP_RC_CREATE_WINDOW_SURFACE: u32 = 10010
+pub const OP_RC_DESTROY_WINDOW_SURFACE: u32 = 10011
+pub const OP_RC_CREATE_COLOR_BUFFER: u32 = 10012
+pub const OP_RC_OPEN_COLOR_BUFFER: u32 = 10013
+pub const OP_RC_CLOSE_COLOR_BUFFER: u32 = 10014
+pub const OP_RC_SET_WINDOW_COLOR_BUFFER: u32 = 10015
+pub const OP_RC_FLUSH_WINDOW_COLOR_BUFFER: u32 = 10016
+pub const OP_RC_MAKE_CURRENT: u32 = 10017
+pub const OP_RC_FB_POST: u32 = 10018
+pub const OP_RC_FB_SET_SWAP_INTERVAL: u32 = 10019
+pub const OP_RC_BIND_TEXTURE: u32 = 10020
+pub const OP_RC_BIND_RENDERBUFFER: u32 = 10021
+pub const OP_RC_COLOR_BUFFER_CACHE_FLUSH: u32 = 10022
+pub const OP_RC_READ_COLOR_BUFFER: u32 = 10023
+pub const OP_RC_UPDATE_COLOR_BUFFER: u32 = 10024
+pub const OP_RC_OPEN_COLOR_BUFFER2: u32 = 10025
+pub const OP_RC_CREATE_CLIENT_IMAGE: u32 = 10026
+pub const OP_RC_DESTROY_CLIENT_IMAGE: u32 = 10027
+pub const OP_RC_SELECT_CHECKSUM_HELPER: u32 = 10028
+pub const OP_RC_CREATE_SYNC_KHR: u32 = 10029
+pub const OP_RC_CLIENT_WAIT_SYNC_KHR: u32 = 10030
+pub const OP_RC_FLUSH_WINDOW_COLOR_BUFFER_ASYNC: u32 = 10031
+pub const OP_RC_DESTROY_SYNC_KHR: u32 = 10032
+pub const OP_RC_SET_PUID: u32 = 10033
+pub const OP_RC_WAIT_SYNC_KHR: u32 = 10036
+pub const OP_RC_IS_SYNC_SIGNALED: u32 = 10047
+pub const OP_RC_CREATE_COLOR_BUFFER_WITH_HANDLE: u32 = 10048
+pub const OP_RC_FLUSH_WINDOW_COLOR_BUFFER_ASYNC_FN: u32 = 10055
+pub const OP_RC_MAKE_CURRENT_ASYNC: u32 = 10057
+pub const OP_RC_DESTROY_SYNC_KHR_ASYNC: u32 = 10059
+pub const OP_RC_GET_FB_DISPLAY_CONFIGS_COUNT: u32 = 10065
+pub const OP_RC_GET_FB_DISPLAY_CONFIGS_PARAM: u32 = 10066
+pub const OP_RC_GET_FB_DISPLAY_ACTIVE_CONFIG: u32 = 10067
+pub const OP_RC_SET_PROCESS_METADATA: u32 = 10068
+pub const OP_RC_GET_HOST_EXTENSIONS_STRING: u32 = 10069
+
+pub struct ColorBuffer {
+    pub id: u32
+    pub width: u32
+    pub height: u32
+    pub internal_format: u32
+    pub pixels: Vec<u8>
+}
+
+pub struct WindowSurface {
+    pub id: u32
+    pub width: u32
+    pub height: u32
+    pub color_buffer_id: u32 = 0
+}
+
+pub struct GlesStreamState {
+    pub conn_id: u32
+    pub got_flags: bool = false
+    pub rx_buf: Vec<u8> = []
+}
+
+/// Pure-Blood Goldfish `pipe:GLProcessPipe` + `pipe:opengles` `renderControl` host decoder.
+pub struct GoldfishGlesHost {
+    pub fb_width: u32
+    pub fb_height: u32
+    pub fb_dpi: u32 = 240
+    pub next_puid: u64 = 1
+    pub next_handle: u32 = 1
+    pub color_buffers: Map<u32, ColorBuffer>
+    pub surfaces: Map<u32, WindowSurface>
+    pub streams: Vec<GlesStreamState> = []
+    pub ops_handled: u64 = 0
+    pub fb_posts: u64 = 0
+    pub unknown_ops: u64 = 0
+    pub first_unknown_op: u32 = 0
+    pub recent_ops: Vec<u32> = []
+}
+
+pub fn GoldfishGlesHost.new(fb_width: u32, fb_height: u32) -> GoldfishGlesHost {
+    GoldfishGlesHost {
+        fb_width
+        fb_height
+        color_buffers: Map.new()
+        surfaces: Map.new()
+    }
+}
+
+priv fn rd_u32(b: [u8], off: u64) -> u32 {
+    if off + 4 > b.len() { return 0 }
+    b[off].to_u32() |
+    (b[off + 1].to_u32() << 8) |
+    (b[off + 2].to_u32() << 16) |
+    (b[off + 3].to_u32() << 24)
+}
+
+priv fn push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn push_u64(mut out: Vec<u8>, v: u64) {
+    push_u32(mut out, (v & 0xFFFF_FFFF).to_u32())
+    push_u32(mut out, (v >> 32).to_u32())
+}
+
+@overflow(wrap)
+priv fn push_rc_string_reply(mut out: Vec<u8>, text: str, buf_len: u32) {
+    let sb = std.bytes.of_str(text)
+    let req_len = sb.len().to_u32() + 1 // including NUL terminator
+    if buf_len == 0 {
+        let neg: u32 = 0 - req_len
+        push_u32(mut out, neg)
+        return
+    }
+    let bl = buf_len.to_u64()
+    for i in 0..bl {
+        if i < sb.len() {
+            out.push(sb[i])
+        } else {
+            out.push(0)
+        }
+    }
+    push_u32(mut out, req_len)
+}
+
+priv fn fb_param_value(host: view GoldfishGlesHost, param: u32) -> u32 {
+    if param == 0 { return host.fb_width }
+    if param == 1 { return host.fb_height }
+    if param == 2 { return host.fb_dpi }
+    if param == 3 { return host.fb_dpi }
+    if param == 4 { return 60 }
+    if param == 5 { return 1 }
+    if param == 6 { return 1 }
+    0
+}
+
+priv fn alloc_handle(mut host: GoldfishGlesHost) -> u32 {
+    let h = host.next_handle
+    host.next_handle += 1
+    h
+}
+
+priv fn record_op(mut host: GoldfishGlesHost, op: u32) {
+    host.ops_handled += 1
+    if host.recent_ops.len() < 32 {
+        let seen = false
+        for i in 0..host.recent_ops.len() {
+            if host.recent_ops[i] == op { seen = true; break }
+        }
+        if !seen { host.recent_ops.push(op) }
+    }
+}
+
+priv fn blit_cb_to_fb(cb: view ColorBuffer, mut fb: display.Framebuffer) {
+    let cw = if cb.width < fb.width { cb.width } else { fb.width }
+    let ch = if cb.height < fb.height { cb.height } else { fb.height }
+    for y in 0..ch {
+        for x in 0..cw {
+            let si = (y.to_u64() * cb.width.to_u64() + x.to_u64()) * 4
+            if si + 3 >= cb.pixels.len() { break }
+            let r = cb.pixels[si + 0].to_u32()
+            let g = cb.pixels[si + 1].to_u32()
+            let b = cb.pixels[si + 2].to_u32()
+            fb.set_pixel(x.to_i32(), y.to_i32(), 0xFF00_0000 | (r << 16) | (g << 8) | b)
+        }
+    }
+    fb.frame_count += 1
+}
+
+/// Handle `pipe:GLProcessPipe`: guest sends 4-byte `confirmInt`, host returns unique 8-byte `puid`.
+pub fn GoldfishGlesHost.handle_process_pipe(mut host: GoldfishGlesHost, data: [u8]) -> Vec<u8> {
+    if data.len() < 4 { return [] }
+    let puid = host.next_puid
+    host.next_puid += 1
+    let out = Vec.with_capacity<u8>(8)
+    push_u64(mut out, puid)
+    out
+}
+
+pub fn GoldfishGlesHost.open_gles_stream(mut host: GoldfishGlesHost, conn_id: u32) {
+    host.streams.push(GlesStreamState { conn_id })
+}
+
+pub fn GoldfishGlesHost.close_gles_stream(mut host: GoldfishGlesHost, conn_id: u32) {
+    for i in 0..host.streams.len() {
+        if host.streams[i].conn_id == conn_id {
+            let _ = host.streams.remove(i) catch { std.NotFound { .. } => return }
+            return
+        }
+    }
+}
+
+priv fn find_stream_idx(host: view GoldfishGlesHost, conn_id: u32) -> Option<u64> {
+    for i in 0..host.streams.len() {
+        if host.streams[i].conn_id == conn_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn build_configs_payload(buf_size: u32) -> Vec<u8> {
+    let attribs = [
+        0x3020u32, 0x3021u32, 0x3022u32, 0x3023u32, 0x3024u32, 0x3025u32,
+        0x3026u32, 0x3027u32, 0x3028u32, 0x3029u32, 0x302Au32, 0x302Bu32,
+        0x302Cu32, 0x302Du32, 0x302Eu32, 0x3033u32, 0x3040u32, 0x3042u32
+    ]
+    let cfg1 = [
+        32u32, 8u32, 8u32, 8u32, 8u32, 24u32,
+        8u32, 0x3038u32, 1u32, 0u32, 4096u32, 16777216u32,
+        4096u32, 0u32, 1u32, 0x0005u32, 0x0045u32, 0x0045u32
+    ]
+    let cfg2 = [
+        32u32, 0u32, 8u32, 8u32, 8u32, 24u32,
+        8u32, 0x3038u32, 2u32, 0u32, 4096u32, 16777216u32,
+        4096u32, 0u32, 2u32, 0x0005u32, 0x0045u32, 0x0045u32
+    ]
+    let raw = Vec.with_capacity<u8>(216)
+    for i in 0..18u64 { push_u32(mut raw, attribs[i]) }
+    for i in 0..18u64 { push_u32(mut raw, cfg1[i]) }
+    for i in 0..18u64 { push_u32(mut raw, cfg2[i]) }
+
+    let out = Vec.filled<u8>(buf_size.to_u64(), 0)
+    let copy_len = if raw.len() < out.len() { raw.len() } else { out.len() }
+    for i in 0..copy_len { out[i] = raw[i] }
+    out
+}
+
+priv fn dispatch_rc_packet(
+    mut host: GoldfishGlesHost,
+    op: u32,
+    args: [u8],
+    mut fb: display.Framebuffer,
+    mut out: Vec<u8>
+) {
+    record_op(mut host, op)
+
+    if op == OP_RC_GET_RENDERER_VERSION {
+        push_u32(mut out, 1)
+        return
+    }
+    if op == OP_RC_GET_EGL_VERSION {
+        push_u32(mut out, 1) // major
+        push_u32(mut out, 4) // minor
+        push_u32(mut out, 1) // EGL_TRUE
+        return
+    }
+    if op == OP_RC_QUERY_EGL_STRING {
+        let name = rd_u32(args, 0)
+        let buf_len = rd_u32(args, 4)
+        let s = if name == 0x3053 { "Blood-Emu" }
+                else if name == 0x3054 { "1.4 Blood-Emu" }
+                else if name == 0x308D { "OpenGL_ES" }
+                else if name == 0x3055 { "EGL_KHR_image_base EGL_KHR_fence_sync EGL_ANDROID_image_native_buffer " }
+                else { "" }
+        push_rc_string_reply(mut out, s, buf_len)
+        return
+    }
+    if op == OP_RC_GET_GL_STRING {
+        let name = rd_u32(args, 0)
+        let buf_len = rd_u32(args, 4)
+        let s = if name == 0x1F00 { "Blood-Emu" }
+                else if name == 0x1F01 { "Blood-Emu Software GLES" }
+                else if name == 0x1F02 { "OpenGL ES 3.0 Blood-Emu" }
+                else if name == 0x1F03 { "GL_OES_EGL_image GL_OES_EGL_image_external " }
+                else { "" }
+        push_rc_string_reply(mut out, s, buf_len)
+        return
+    }
+    if op == OP_RC_GET_HOST_EXTENSIONS_STRING {
+        let buf_len = rd_u32(args, 0)
+        push_rc_string_reply(mut out, "ANDROID_EMU_gles_max_version_3_0 ", buf_len)
+        return
+    }
+    if op == OP_RC_GET_NUM_CONFIGS {
+        push_u32(mut out, 18) // numAttribs
+        push_u32(mut out, 2)  // numConfigs
+        return
+    }
+    if op == OP_RC_GET_CONFIGS {
+        let buf_size = rd_u32(args, 0)
+        let payload = build_configs_payload(buf_size)
+        for i in 0..payload.len() { out.push(payload[i]) }
+        push_u32(mut out, 2) // numConfigs
+        return
+    }
+    if op == OP_RC_CHOOSE_CONFIG {
+        let attribs_size = rd_u32(args, 0).to_u64()
+        let configs_size = rd_u32(args, 4 + attribs_size)
+        if configs_size >= 1 { push_u32(mut out, 1) }
+        if configs_size >= 2 { push_u32(mut out, 2) }
+        for _i in 2..configs_size { push_u32(mut out, 0) }
+        let ret_n: u32 = if configs_size >= 2 { 2 } else { configs_size }
+        push_u32(mut out, ret_n)
+        return
+    }
+    if op == OP_RC_GET_FB_PARAM {
+        let param = rd_u32(args, 0)
+        push_u32(mut out, fb_param_value(host, param))
+        return
+    }
+    if op == OP_RC_GET_FB_DISPLAY_CONFIGS_COUNT {
+        push_u32(mut out, 1)
+        return
+    }
+    if op == OP_RC_GET_FB_DISPLAY_CONFIGS_PARAM {
+        let param = rd_u32(args, 4)
+        push_u32(mut out, fb_param_value(host, param))
+        return
+    }
+    if op == OP_RC_GET_FB_DISPLAY_ACTIVE_CONFIG {
+        push_u32(mut out, 0)
+        return
+    }
+    if op == OP_RC_CREATE_CONTEXT {
+        push_u32(mut out, alloc_handle(mut host))
+        return
+    }
+    if op == OP_RC_DESTROY_CONTEXT || op == OP_RC_OPEN_COLOR_BUFFER ||
+       op == OP_RC_CLOSE_COLOR_BUFFER || op == OP_RC_FB_SET_SWAP_INTERVAL ||
+       op == OP_RC_SELECT_CHECKSUM_HELPER || op == OP_RC_SET_PUID ||
+       op == OP_RC_WAIT_SYNC_KHR || op == OP_RC_CREATE_COLOR_BUFFER_WITH_HANDLE ||
+       op == OP_RC_MAKE_CURRENT_ASYNC || op == OP_RC_DESTROY_SYNC_KHR_ASYNC ||
+       op == OP_RC_SET_PROCESS_METADATA {
+        return
+    }
+    if op == OP_RC_CREATE_WINDOW_SURFACE {
+        let w = rd_u32(args, 4)
+        let h = rd_u32(args, 8)
+        let sid = alloc_handle(mut host)
+        host.surfaces.insert(sid, WindowSurface { id: sid, width: w, height: h })
+        push_u32(mut out, sid)
+        return
+    }
+    if op == OP_RC_DESTROY_WINDOW_SURFACE {
+        let sid = rd_u32(args, 0)
+        let _ = host.surfaces.remove(sid)
+        push_u32(mut out, 1)
+        return
+    }
+    if op == OP_RC_CREATE_COLOR_BUFFER {
+        let w = rd_u32(args, 0)
+        let h = rd_u32(args, 4)
+        let fmt = rd_u32(args, 8)
+        let cid = alloc_handle(mut host)
+        let cap = w.to_u64() * h.to_u64() * 4
+        let safe_cap = if cap > 16 * 1024 * 1024 { 0u64 } else { cap }
+        host.color_buffers.insert(cid, ColorBuffer {
+            id: cid, width: w, height: h, internal_format: fmt, pixels: Vec.filled<u8>(safe_cap, 0)
+        })
+        push_u32(mut out, cid)
+        return
+    }
+    if op == OP_RC_OPEN_COLOR_BUFFER2 || op == OP_RC_BIND_TEXTURE ||
+       op == OP_RC_BIND_RENDERBUFFER || op == OP_RC_COLOR_BUFFER_CACHE_FLUSH ||
+       op == OP_RC_DESTROY_CLIENT_IMAGE {
+        push_u32(mut out, 0)
+        return
+    }
+    if op == OP_RC_SET_WINDOW_COLOR_BUFFER {
+        let sid = rd_u32(args, 0)
+        let cid = rd_u32(args, 4)
+        if host.surfaces.remove(sid) is .Some(s) {
+            s.color_buffer_id = cid
+            host.surfaces.insert(sid, move s)
+        }
+        return
+    }
+    if op == OP_RC_FLUSH_WINDOW_COLOR_BUFFER || op == OP_RC_FLUSH_WINDOW_COLOR_BUFFER_ASYNC ||
+       op == OP_RC_FLUSH_WINDOW_COLOR_BUFFER_ASYNC_FN {
+        let sid = rd_u32(args, 0)
+        if host.surfaces.get_view(sid) is .Some(s) {
+            if host.color_buffers.get_view(s.color_buffer_id) is .Some(cb) {
+                blit_cb_to_fb(cb, mut fb)
+                host.fb_posts += 1
+            }
+        }
+        if op == OP_RC_FLUSH_WINDOW_COLOR_BUFFER {
+            push_u32(mut out, 0)
+        }
+        return
+    }
+    if op == OP_RC_FB_POST {
+        let cid = rd_u32(args, 0)
+        if host.color_buffers.get_view(cid) is .Some(cb) {
+            blit_cb_to_fb(cb, mut fb)
+            host.fb_posts += 1
+        }
+        return
+    }
+    if op == OP_RC_MAKE_CURRENT || op == OP_RC_DESTROY_SYNC_KHR || op == OP_RC_IS_SYNC_SIGNALED {
+        push_u32(mut out, 1)
+        return
+    }
+    if op == OP_RC_CREATE_CLIENT_IMAGE {
+        push_u32(mut out, alloc_handle(mut host))
+        return
+    }
+    if op == OP_RC_CREATE_SYNC_KHR {
+        let s = alloc_handle(mut host).to_u64()
+        push_u64(mut out, s) // sync_out
+        push_u64(mut out, s) // thread_out
+        return
+    }
+    if op == OP_RC_CLIENT_WAIT_SYNC_KHR {
+        push_u32(mut out, 0x30F6) // EGL_CONDITION_SATISFIED_KHR
+        return
+    }
+    if op == OP_RC_UPDATE_COLOR_BUFFER {
+        let cid = rd_u32(args, 0)
+        let x = rd_u32(args, 4)
+        let y = rd_u32(args, 8)
+        let w = rd_u32(args, 12)
+        let h = rd_u32(args, 16)
+        let psize = rd_u32(args, 28).to_u64()
+        if host.color_buffers.remove(cid) is .Some(cb) {
+            let pbase: u64 = 32
+            if pbase + psize <= args.len() && cb.width > 0 {
+                let stride = cb.width.to_u64() * 4
+                let row_bytes = w.to_u64() * 4
+                for row in 0..h {
+                    let src_off = pbase + row.to_u64() * row_bytes
+                    let dst_off = (y + row).to_u64() * stride + x.to_u64() * 4
+                    if src_off + row_bytes > args.len() || dst_off + row_bytes > cb.pixels.len() { break }
+                    for k in 0..row_bytes {
+                        cb.pixels[dst_off + k] = args[src_off + k]
+                    }
+                }
+            }
+            host.color_buffers.insert(cid, move cb)
+        }
+        push_u32(mut out, 0)
+        return
+    }
+    if op == OP_RC_READ_COLOR_BUFFER {
+        let pixels_size = rd_u32(args, 28).to_u64()
+        for _i in 0..pixels_size { out.push(0) }
+        return
+    }
+
+    // Track unknown opcode (e.g. GLESv2 draw calls for Phase 4B)
+    host.unknown_ops += 1
+    if host.first_unknown_op == 0 {
+        host.first_unknown_op = op
+    }
+}
+
+/// Feed incoming bytes from a `pipe:opengles` stream, decode all complete commands,
+/// and return concatenated reply bytes.
+pub fn GoldfishGlesHost.feed_gles_bytes(
+    mut host: GoldfishGlesHost,
+    conn_id: u32,
+    data: [u8],
+    mut fb: display.Framebuffer
+) -> Vec<u8> {
+    let sidx: u64 = if find_stream_idx(host, conn_id) is .Some(i) {
+        i
+    } else {
+        host.open_gles_stream(conn_id)
+        host.streams.len() - 1
+    }
+    for i in 0..data.len() {
+        host.streams[sidx].rx_buf.push(data[i])
+    }
+    // Strip initial 4-byte clientFlags (sent once per pipe:opengles stream, no reply)
+    if !host.streams[sidx].got_flags {
+        if host.streams[sidx].rx_buf.len() < 4 { return [] }
+        for _k in 0..4u64 {
+            let _ = host.streams[sidx].rx_buf.remove(0) catch { std.NotFound { .. } => break }
+        }
+        host.streams[sidx].got_flags = true
+    }
+
+    let out: Vec<u8> = []
+    loop {
+        let blen = host.streams[sidx].rx_buf.len()
+        if blen < 8 { break }
+        let op = rd_u32(host.streams[sidx].rx_buf.view_of(), 0)
+        let pkt_len = rd_u32(host.streams[sidx].rx_buf.view_of(), 4).to_u64()
+        if pkt_len < 8 || blen < pkt_len { break }
+
+        let args = Vec.with_capacity<u8>(pkt_len - 8)
+        for i in 8..pkt_len {
+            args.push(host.streams[sidx].rx_buf[i])
+        }
+        // Consume pkt_len bytes from front of rx_buf
+        let rem = Vec.with_capacity<u8>(blen - pkt_len)
+        for i in pkt_len..blen {
+            rem.push(host.streams[sidx].rx_buf[i])
+        }
+        host.streams[sidx].rx_buf = rem
+
+        dispatch_rc_packet(mut host, op, args.view_of(), mut fb, mut out)
+    }
+    out
+}

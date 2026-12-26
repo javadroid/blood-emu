@@ -16,6 +16,7 @@ pub struct PlatformDevices {
     pub pic2_mask: u8 = 0xFF
     pub reset_requested: bool = false
     pub pit_counter: u16 = 0
+    pub pm_timer: u32 = 0
 }
 
 pub fn PlatformDevices.new() -> PlatformDevices {
@@ -40,6 +41,7 @@ pub fn PlatformDevices.owns_port(port: u32) -> bool {
     port == 0x60 || port == 0x61 || port == 0x64 ||
     port == 0x70 || port == 0x71 ||
     port == 0x80 || port == 0x92 ||
+    (port >= 0x0600 && port <= 0x060B) ||
     (port >= 0xCF8 && port <= 0xCFF)
 }
 
@@ -72,6 +74,13 @@ pub fn PlatformDevices.read_port(mut p: PlatformDevices, port: u32) -> u32 {
         return 0
     }
     if port == 0x92 { return 0x02 }
+    if port >= 0x0600 && port <= 0x0603 { return 0 }
+    if port == 0x0604 { return 0x0001 } // ACPI SCI_EN = 1
+    if port == 0x0605 { return 0 }
+    if port >= 0x0608 && port <= 0x060B {
+        p.pm_timer += 358
+        return p.pm_timer & 0x00FF_FFFF
+    }
     if port == 0xCF8 { return p.pci_addr }
     if port == 0xCFC { return 0xFFFF_FFFF }
     0xFFFF_FFFF
@@ -86,6 +95,7 @@ pub fn PlatformDevices.write_port(mut p: PlatformDevices, port: u32, val: u32) {
         return
     }
     if port == 0x70 { p.cmos_index = (val & 0xFF).to_u8(); return }
+    if port >= 0x0600 && port <= 0x060B { return }
     if port == 0xCF8 { p.pci_addr = val; return }
 }
 

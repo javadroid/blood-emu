@@ -46,10 +46,33 @@ test "build_identity_page_tables maps 4 GiB with 2 MiB huge pages" {
 test "build_acpi_tables produces valid zero checksums" {
     let (rsdp, rsdt, madt) = build_acpi_tables()
     assert rsdp.len() == 20
+    assert rsdt.len() == 44
     assert sum_bytes(rsdp.view_of()) == 0
     assert sum_bytes(rsdt.view_of()) == 0
     assert sum_bytes(madt.view_of()) == 0
     assert madt[0] == 'A' && madt[1] == 'P' && madt[2] == 'I' && madt[3] == 'C'
+}
+
+test "build_acpi_fadt_and_dsdt produces valid checksums and GFSH0003 AML" {
+    let (fadt, dsdt) = build_acpi_fadt_and_dsdt()
+    assert fadt.len() == 116
+    assert sum_bytes(fadt.view_of()) == 0
+    assert sum_bytes(dsdt.view_of()) == 0
+    assert fadt[0] == 'F' && fadt[1] == 'A' && fadt[2] == 'C' && fadt[3] == 'P'
+    assert dsdt[0] == 'D' && dsdt[1] == 'S' && dsdt[2] == 'D' && dsdt[3] == 'T'
+    // DSDT pointer at fadt[40..44] == ACPI_DSDT_ADDR (0x000E_0400)
+    assert fadt[40] == 0x00 && fadt[41] == 0x04 && fadt[42] == 0x0E && fadt[43] == 0x00
+    // Scan raw bytes for "GFSH0003" (AML contains non-UTF-8 opcodes)
+    let target = std.bytes.of_str("GFSH0003")
+    let found = false
+    for i in 0..(dsdt.len() - target.len() + 1) {
+        let match_ok = true
+        for k in 0..target.len() {
+            if dsdt[i + k] != target[k] { match_ok = false; break }
+        }
+        if match_ok { found = true; break }
+    }
+    assert found
 }
 
 test "build_mp_tables produces valid zero checksums and PCI INT routing" {

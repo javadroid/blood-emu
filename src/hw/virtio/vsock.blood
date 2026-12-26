@@ -42,7 +42,8 @@ pub struct VsockPacket {
 }
 
 /// VirtIO-PCI Modern 1.0 VSOCK device (`00:0C.0`, BAR0 `0xD001_0000`, IRQ 15)
-/// serving Ranchu `pipe:qemud:boot-properties`, `pipe:QemuMiscPipe`, and
+/// serving Ranchu `pipe:qemud:boot-properties`, `pipe:QemuMiscPipe`,
+/// `pipe:GLProcessPipe`, `pipe:opengles` (`renderControl`), and
 /// forwarding `pipe:qemud:adb` / port `5555` to the host loopback TCP bridge.
 pub struct VirtioPciVsock {
     pub transport: ModernPciTransport
@@ -115,7 +116,7 @@ priv fn trim_nul_str(data: [u8]) -> str {
     std.text.from_utf8_slice(data[0..end]) ?? ""
 }
 
-pub fn VirtioPciVsock.new(irq_gsi: u32) -> VirtioPciVsock {
+pub fn VirtioPciVsock.new(_fb_width: u32, _fb_height: u32, irq_gsi: u32) -> VirtioPciVsock {
     let t = ModernPciTransport.new(0, 3, 64, 8)
     put_le64(mut t.config, 0, VSOCK_GUEST_CID)
     VirtioPciVsock { transport: t, irq_gsi }
@@ -164,17 +165,28 @@ priv fn push_rw(mut vs: VirtioPciVsock, host_port: u32, guest_port: u32, fwd_cnt
     })
 }
 
+priv fn push_rw_chunked(mut vs: VirtioPciVsock, host_port: u32, guest_port: u32, fwd_cnt: u32, data: [u8]) {
+    let off: u64 = 0
+    while off < data.len() {
+        let rem = data.len() - off
+        let take = if rem > 4000 { 4000u64 } else { rem }
+        let chunk = Vec.with_capacity<u8>(take)
+        for i in 0..take { chunk.push(data[off + i]) }
+        push_rw(mut vs, host_port, guest_port, fwd_cnt, move chunk)
+        off += take
+    }
+}
+
 priv fn enqueue_boot_prop_frame(mut vs: VirtioPciVsock, host_port: u32, guest_port: u32, fwd_cnt: u32, key: str, val: str) {
     let kb = std.bytes.of_str(key)
     let vb = std.bytes.of_str(val)
-    let body_len = kb.len() + 1 + vb.len() + 1
+    let body_len = kb.len() + 1 + vb.len()
     let hdr = hex4_bytes(body_len)
     let frame = Vec.with_capacity<u8>(4 + body_len)
     for i in 0..4u64 { frame.push(hdr[i]) }
     for i in 0..kb.len() { frame.push(kb[i]) }
-    frame.push(0)
+    frame.push('=')
     for i in 0..vb.len() { frame.push(vb[i]) }
-    frame.push(0)
     push_rw(mut vs, host_port, guest_port, fwd_cnt, move frame)
 }
 
@@ -188,7 +200,12 @@ priv fn find_conn_idx(vs: view VirtioPciVsock, guest_port: u32, host_port: u32) 
 }
 
 /// Process a single raw guest->host `virtio_vsock` packet (header + payload).
-pub fn VirtioPciVsock.handle_tx_packet(mut vs: VirtioPciVsock, raw: [u8]) {
+pub fn VirtioPciVsock.handle_tx_packet(
+    mut vs: VirtioPciVsock,
+    raw: [u8],
+    mut gles: gfx.GoldfishGlesHost,
+    mut fb: display.Framebuffer
+) {
     if raw.len() < VSOCK_HDR_LEN { return }
     vs.tx_packets += 1
     let src_port = get_le32(raw, 16)
@@ -231,6 +248,9 @@ pub fn VirtioPciVsock.handle_tx_packet(mut vs: VirtioPciVsock, raw: [u8]) {
             if vs.conns[idx].is_adb_bridge {
                 vs.adb_connected = false
             }
+            if vs.conns[idx].service == "pipe:opengles" {
+                gles.close_gles_stream(src_port)
+            }
             let _ = vs.conns.remove(idx) catch { std.NotFound { .. } => return }
         }
         push_ctrl(mut vs, dst_port, src_port, VSOCK_OP_RST, 0)
@@ -248,7 +268,8 @@ pub fn VirtioPciVsock.handle_tx_packet(mut vs: VirtioPciVsock, raw: [u8]) {
 
         if !vs.conns[idx].opened {
             let svc = trim_nul_str(payload)
-            if svc == "pipe:qemud:boot-properties" || svc == "pipe:QemuMiscPipe" || svc == "pipe:qemud:adb" {
+            if svc == "pipe:qemud:boot-properties" || svc == "pipe:QemuMiscPipe" ||
+               svc == "pipe:qemud:adb" || svc == "pipe:GLProcessPipe" || svc == "pipe:opengles" {
                 vs.conns[idx].service = svc.clone()
                 vs.conns[idx].opened = true
                 if svc == "pipe:qemud:adb" {
@@ -256,9 +277,11 @@ pub fn VirtioPciVsock.handle_tx_packet(mut vs: VirtioPciVsock, raw: [u8]) {
                     vs.adb_guest_port = src_port
                     vs.adb_host_port = dst_port
                     vs.adb_connected = true
+                } else if svc == "pipe:opengles" {
+                    gles.open_gles_stream(src_port)
                 }
             } else {
-                // Unknown or host-GL pipe (e.g. pipe:opengles): RST cleanly so guest does not hang
+                // Unknown pipe: RST cleanly so guest does not hang
                 let _ = vs.conns.remove(idx) catch { std.NotFound { .. } => return }
                 push_ctrl(mut vs, dst_port, src_port, VSOCK_OP_RST, fwd)
             }
@@ -277,6 +300,16 @@ pub fn VirtioPciVsock.handle_tx_packet(mut vs: VirtioPciVsock, raw: [u8]) {
                 let term = std.bytes.of_str("0000")
                 push_rw(mut vs, dst_port, src_port, fwd, move term)
                 vs.props_served += 1
+            }
+        } else if svc == "pipe:GLProcessPipe" {
+            let rep = gles.handle_process_pipe(payload)
+            if rep.len() > 0 {
+                push_rw(mut vs, dst_port, src_port, fwd, move rep)
+            }
+        } else if svc == "pipe:opengles" {
+            let rep = gles.feed_gles_bytes(src_port, payload, mut fb)
+            if rep.len() > 0 {
+                push_rw_chunked(mut vs, dst_port, src_port, fwd, rep.view_of())
             }
         } else if svc == "pipe:QemuMiscPipe" {
             let ok = [0x02u8, 0, 0, 0, 'O', 'K']
@@ -324,7 +357,9 @@ pub fn VirtioPciVsock.enqueue_adb_rx(mut vs: VirtioPciVsock, data: [u8]) {
 
 pub fn VirtioPciVsock.process_tx_host(
     mut vs: VirtioPciVsock,
-    mut mem: vmm.GuestMemory
+    mut mem: vmm.GuestMemory,
+    mut gles: gfx.GoldfishGlesHost,
+    mut fb: display.Framebuffer
 ) -> bool needs { vmm.WhpxSys } {
     let fired = false
     vs.transport.notify_pending = .None
@@ -345,7 +380,7 @@ pub fn VirtioPciVsock.process_tx_host(
             }
         }
         if pkt_bytes.len() >= VSOCK_HDR_LEN {
-            vs.handle_tx_packet(pkt_bytes.view_of())
+            vs.handle_tx_packet(pkt_bytes.view_of(), mut gles, mut fb)
         }
         let _ = push_modern_used_host(mut mem, vs.transport.queues[1], head, 0) catch { arch.VmmError { .. } => () }
         vs.transport.isr |= 1

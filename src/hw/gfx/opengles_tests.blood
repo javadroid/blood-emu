@@ -1,0 +1,69 @@
+namespace gfx
+
+priv fn append_u32(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+    v.push(((x >> 16) & 0xFF).to_u8())
+    v.push(((x >> 24) & 0xFF).to_u8())
+}
+
+priv fn read_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() |
+    (b[off + 1].to_u32() << 8) |
+    (b[off + 2].to_u32() << 16) |
+    (b[off + 3].to_u32() << 24)
+}
+
+test "GoldfishGlesHost handles GLProcessPipe puid allocation" {
+    let host = GoldfishGlesHost.new(480, 856)
+    let confirm = [100u8, 0, 0, 0]
+    let r1 = host.handle_process_pipe(confirm[0..4])
+    let r2 = host.handle_process_pipe(confirm[0..4])
+    assert r1.len() == 8 && r2.len() == 8
+    assert read_u32(r1.view_of(), 0) == 1
+    assert read_u32(r2.view_of(), 0) == 2
+}
+
+test "GoldfishGlesHost handles renderControl handshake, ColorBuffer update, and FBPost" {
+    let host = GoldfishGlesHost.new(8, 8)
+    let fb = display.Framebuffer.new(8, 8, 0xFF00_0000)
+    host.open_gles_stream(100)
+
+    // clientFlags (4 bytes) + rcGetRendererVersion + rcGetEGLVersion + rcGetFBParam(0)
+    let stream: Vec<u8> = []
+    append_u32(mut stream, 0) // clientFlags
+    append_u32(mut stream, OP_RC_GET_RENDERER_VERSION); append_u32(mut stream, 8)
+    append_u32(mut stream, OP_RC_GET_EGL_VERSION); append_u32(mut stream, 8)
+    append_u32(mut stream, OP_RC_GET_FB_PARAM); append_u32(mut stream, 12); append_u32(mut stream, 0)
+    let rep = host.feed_gles_bytes(100, stream.view_of(), mut fb)
+    assert rep.len() == 20
+    assert read_u32(rep.view_of(), 0) == 1  // renderer version
+    assert read_u32(rep.view_of(), 4) == 1  // EGL major
+    assert read_u32(rep.view_of(), 8) == 4  // EGL minor
+    assert read_u32(rep.view_of(), 12) == 1 // EGL_TRUE
+    assert read_u32(rep.view_of(), 16) == 8 // fb width
+
+    // rcCreateColorBuffer(2, 2, RGBA)
+    let c1: Vec<u8> = []
+    append_u32(mut c1, OP_RC_CREATE_COLOR_BUFFER); append_u32(mut c1, 20)
+    append_u32(mut c1, 2); append_u32(mut c1, 2); append_u32(mut c1, 0x1908)
+    let cr = host.feed_gles_bytes(100, c1.view_of(), mut fb)
+    let cb_id = read_u32(cr.view_of(), 0)
+    assert cb_id == 1
+
+    // rcUpdateColorBuffer(cb_id, 0, 0, 1, 1, RGBA, UBYTE, [0x3D, 0xDC, 0x84, 0xFF]) + rcFBPost(cb_id)
+    let c2: Vec<u8> = []
+    append_u32(mut c2, OP_RC_UPDATE_COLOR_BUFFER); append_u32(mut c2, 8 + 32 + 4)
+    append_u32(mut c2, cb_id)
+    append_u32(mut c2, 0); append_u32(mut c2, 0)
+    append_u32(mut c2, 1); append_u32(mut c2, 1)
+    append_u32(mut c2, 0x1908); append_u32(mut c2, 0x1401)
+    append_u32(mut c2, 4)
+    c2.push(0x3D); c2.push(0xDC); c2.push(0x84); c2.push(0xFF)
+    append_u32(mut c2, OP_RC_FB_POST); append_u32(mut c2, 12); append_u32(mut c2, cb_id)
+
+    let ur = host.feed_gles_bytes(100, c2.view_of(), mut fb)
+    assert read_u32(ur.view_of(), 0) == 0
+    assert host.fb_posts == 1
+    assert fb.get_pixel(0, 0) == 0xFF3D_DC84
+}

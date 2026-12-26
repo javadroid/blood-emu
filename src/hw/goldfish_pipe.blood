@@ -1,18 +1,59 @@
 namespace hw
 
-// Goldfish Pipe v2 MMIO register offsets (slot at 0xD000_5000).
+// Goldfish Pipe v2 MMIO register offsets (ACPI GFSH0003 at 0xD000_5000..0xD000_6FFF).
 pub const GPIPE_REG_CMD: u64 = 0x00
 pub const GPIPE_REG_SIGNAL_BUFFER_HIGH: u64 = 0x04
 pub const GPIPE_REG_SIGNAL_BUFFER: u64 = 0x08
 pub const GPIPE_REG_SIGNAL_BUFFER_COUNT: u64 = 0x0C
+pub const GPIPE_REG_OPEN_BUFFER_HIGH: u64 = 0x14
+pub const GPIPE_REG_OPEN_BUFFER: u64 = 0x18
 pub const GPIPE_REG_VERSION: u64 = 0x24
+pub const GPIPE_REG_GET_SIGNALS: u64 = 0x30
 
 pub const GPIPE_VERSION_V2: u32 = 0x0002_0000
 
-/// Active virtual Android pipe channel (`pipe:qemud:boot-properties`, `pipe:qemud:adb`, `pipe:opengles`, etc.).
+// Goldfish Pipe v2 command codes (verified from Android 14 goldfish_pipe.ko).
+pub const GPIPE_CMD_OPEN: u32 = 1
+pub const GPIPE_CMD_CLOSE: u32 = 2
+pub const GPIPE_CMD_POLL: u32 = 3
+pub const GPIPE_CMD_WRITE_BUFFER: u32 = 4
+pub const GPIPE_CMD_WAKE_ON_WRITE: u32 = 5
+pub const GPIPE_CMD_READ_BUFFER: u32 = 6
+pub const GPIPE_CMD_WAKE_ON_READ: u32 = 7
+
+// Wake flags written into guest signalled_pipes[].flags.
+pub const GPIPE_WAKE_CLOSED: u32 = 1
+pub const GPIPE_WAKE_READ: u32 = 2
+pub const GPIPE_WAKE_WRITE: u32 = 4
+
+// Status codes (two's complement i32 stored as u32).
+pub const GPIPE_ERR_INVAL: u32 = 0xFFFF_FFFF // -1
+pub const GPIPE_ERR_AGAIN: u32 = 0xFFFF_FFFE // -2
+pub const GPIPE_ERR_IO: u32 = 0xFFFF_FFFD    // -3
+
+// Poll flags.
+pub const GPIPE_POLL_IN: u32 = 1
+pub const GPIPE_POLL_OUT: u32 = 2
+pub const GPIPE_POLL_HUP: u32 = 4
+
+// goldfish_pipe_command struct offsets (guest RAM).
+const GPIPE_CMD_OFF_CMD: u64 = 0x00
+const GPIPE_CMD_OFF_STATUS: u64 = 0x08
+const GPIPE_CMD_OFF_BUF_COUNT: u64 = 0x10
+const GPIPE_CMD_OFF_CONSUMED: u64 = 0x14
+const GPIPE_CMD_OFF_PTRS: u64 = 0x18
+const GPIPE_CMD_OFF_SIZES: u64 = 0xA98
+const GPIPE_MAX_RW_BUFS: u32 = 336
+
+/// Active virtual Android pipe channel (`pipe:GLProcessPipe`, `pipe:opengles`, `pipe:refcount`, etc.).
 pub struct PipeChannel {
     pub id: u32
     pub service_name: str
+    pub cmd_gpa: u64 = 0
+    pub opened: bool = false
+    pub wake_on_read: bool = false
+    pub closed: bool = false
+    pub handshake_buf: Vec<u8> = []
     pub rx_bytes: Vec<u8> = []
     pub tx_count: u64 = 0
 }
@@ -23,9 +64,16 @@ pub struct GoldfishPipe {
     pub next_id: u32 = 1
     pub signal_buf_gpa: u64 = 0
     pub signal_count: u32 = 0
+    pub open_buf_gpa: u64 = 0
     pub last_cmd: u32 = 0
+    pub cmd_pending: bool = false
+    pub active_signal_count: u32 = 0
+    pub pending_signals_id: Vec<u32> = []
+    pub pending_signals_flags: Vec<u32> = []
     pub gles_submissions: u64 = 0
     pub adb_commands: u64 = 0
+    pub v2_opens: u64 = 0
+    pub v2_cmds: u64 = 0
 }
 
 pub fn GoldfishPipe.new() -> GoldfishPipe {
@@ -36,11 +84,314 @@ priv fn default_boot_props() -> str {
     "ro.kernel.qemu=1\nro.kernel.qemu.gles=1\nqemu.sf.lcd_density=420\nro.opengles.version=196610\nro.hardware.vulkan=pastel\nandroidboot.hardware=ranchu\n"
 }
 
-/// Open a named Android Ranchu pipe channel and return its channel ID.
+priv fn hex4_bytes(n: u64) -> Vec<u8> {
+    let db = std.bytes.of_str("0123456789abcdef")
+    let out = Vec.filled<u8>(4, '0')
+    out[0] = db[(n >> 12) & 0xF]
+    out[1] = db[(n >> 8) & 0xF]
+    out[2] = db[(n >> 4) & 0xF]
+    out[3] = db[n & 0xF]
+    out
+}
+
+priv fn push_prop_frame(mut rx: Vec<u8>, key: str, val: str) {
+    let kb = std.bytes.of_str(key)
+    let vb = std.bytes.of_str(val)
+    let body_len = kb.len() + 1 + vb.len()
+    let hdr = hex4_bytes(body_len)
+    for i in 0..4u64 { rx.push(hdr[i]) }
+    for i in 0..kb.len() { rx.push(kb[i]) }
+    rx.push('=')
+    for i in 0..vb.len() { rx.push(vb[i]) }
+}
+
+priv fn find_channel_idx(gp: view GoldfishPipe, id: u32) -> Option<u64> {
+    for i in 0..gp.channels.len() {
+        if gp.channels[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn queue_signal(mut gp: GoldfishPipe, pipe_id: u32, flags: u32) {
+    for i in 0..gp.pending_signals_id.len() {
+        if gp.pending_signals_id[i] == pipe_id {
+            gp.pending_signals_flags[i] |= flags
+            return
+        }
+    }
+    gp.pending_signals_id.push(pipe_id)
+    gp.pending_signals_flags.push(flags)
+}
+
+priv fn dispatch_v2_service(
+    mut gp: GoldfishPipe,
+    ch_idx: u64,
+    pipe_id: u32,
+    payload: [u8],
+    mut gles: gfx.GoldfishGlesHost,
+    mut fb: display.Framebuffer
+) {
+    if payload.is_empty() { return }
+    let svc = gp.channels[ch_idx].service_name.clone()
+    let stream_id = pipe_id + 0x10000
+    if svc == "pipe:GLProcessPipe" {
+        let rep = gles.handle_process_pipe(payload)
+        for i in 0..rep.len() { gp.channels[ch_idx].rx_bytes.push(rep[i]) }
+    } else if svc == "pipe:opengles" {
+        gp.gles_submissions += 1
+        let rep = gles.feed_gles_bytes(stream_id, payload, mut fb)
+        for i in 0..rep.len() { gp.channels[ch_idx].rx_bytes.push(rep[i]) }
+    } else if svc == "pipe:qemud:boot-properties" {
+        let req = std.text.from_utf8_slice(payload) ?? ""
+        if req.contains("list") {
+            push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "ro.sf.lcd_density", "240")
+            push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "qemu.sf.lcd_density", "240")
+            push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "ro.kernel.qemu.gles", "1")
+            push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "vendor.qemu.sf.fake_camera", "none")
+            push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "service.adb.tcp.port", "5555")
+            let term = std.bytes.of_str("0000")
+            for i in 0..term.len() { gp.channels[ch_idx].rx_bytes.push(term[i]) }
+        }
+    } else if svc == "pipe:QemuMiscPipe" {
+        let ok: [u8; 6] = [0x02, 0, 0, 0, 'O', 'K']
+        for i in 0..6u64 { gp.channels[ch_idx].rx_bytes.push(ok[i]) }
+    }
+    // "pipe:refcount" is consumed silently with no reply.
+}
+
+priv fn is_supported_v2_service(svc: str) -> bool {
+    svc == "pipe:GLProcessPipe" ||
+    svc == "pipe:opengles" ||
+    svc == "pipe:refcount" ||
+    svc == "pipe:qemud:boot-properties" ||
+    svc == "pipe:QemuMiscPipe"
+}
+
+priv fn flush_signals_host(mut gp: GoldfishPipe, mut mem: vmm.GuestMemory) -> bool needs { vmm.WhpxSys } {
+    if gp.pending_signals_id.is_empty() || gp.signal_buf_gpa == 0 || gp.signal_count == 0 {
+        return false
+    }
+    if gp.active_signal_count != 0 {
+        return false
+    }
+    let pending_len = gp.pending_signals_id.len().to_u32()
+    let count = if pending_len < gp.signal_count { pending_len } else { gp.signal_count }
+    for i in 0..count {
+        let base = gp.signal_buf_gpa + i.to_u64() * 8
+        let pid = gp.pending_signals_id[i.to_u64()]
+        let flg = gp.pending_signals_flags[i.to_u64()]
+        let _ = mem.write_u32(base, pid) catch { arch.VmmError { .. } => () }
+        let _ = mem.write_u32(base + 4, flg) catch { arch.VmmError { .. } => () }
+    }
+    let new_ids: Vec<u32> = []
+    let new_flgs: Vec<u32> = []
+    for i in count.to_u64()..gp.pending_signals_id.len() {
+        new_ids.push(gp.pending_signals_id[i])
+        new_flgs.push(gp.pending_signals_flags[i])
+    }
+    gp.pending_signals_id = new_ids
+    gp.pending_signals_flags = new_flgs
+    gp.active_signal_count = count
+    true
+}
+
+/// Execute a pending `goldfish_pipe_v2` command buffer directly in guest RAM (WHPX host mode).
+/// Returns `true` when guest `signal_buffer` was populated and IOAPIC IRQ 11 should be raised.
+pub fn GoldfishPipe.service_cmd_host(
+    mut gp: GoldfishPipe,
+    mut mem: vmm.GuestMemory,
+    mut gles: gfx.GoldfishGlesHost,
+    mut fb: display.Framebuffer
+) -> bool needs { vmm.WhpxSys } {
+    if !gp.cmd_pending { return false }
+    gp.cmd_pending = false
+    let pipe_id = gp.last_cmd
+    gp.v2_cmds += 1
+
+    let idx_opt = find_channel_idx(gp, pipe_id)
+    let cmd_gpa: u64 = if idx_opt is .Some(i) {
+        gp.channels[i].cmd_gpa
+    } else if gp.open_buf_gpa != 0 {
+        mem.read_u64(gp.open_buf_gpa) catch { arch.VmmError { .. } => 0 }
+    } else {
+        0
+    }
+    if cmd_gpa == 0 {
+        return flush_signals_host(mut gp, mut mem)
+    }
+
+    let cmd = mem.read_u32(cmd_gpa + GPIPE_CMD_OFF_CMD) catch { arch.VmmError { .. } => 0 }
+
+    if cmd == GPIPE_CMD_OPEN {
+        let open_gpa = if gp.open_buf_gpa != 0 {
+            mem.read_u64(gp.open_buf_gpa) catch { arch.VmmError { .. } => cmd_gpa }
+        } else {
+            cmd_gpa
+        }
+        if find_channel_idx(gp, pipe_id) is .Some(old_i) {
+            let _ = gp.channels.remove(old_i) catch {
+                std.NotFound { .. } => PipeChannel { id: 0, service_name: "" }
+            }
+        }
+        gp.channels.push(PipeChannel {
+            id: pipe_id
+            service_name: ""
+            cmd_gpa: open_gpa
+            opened: false
+        })
+        gp.v2_opens += 1
+        let _ = mem.write_u32(open_gpa + GPIPE_CMD_OFF_STATUS, 0) catch { arch.VmmError { .. } => () }
+        return flush_signals_host(mut gp, mut mem)
+    }
+
+    let .Some(ch_idx) = idx_opt else {
+        let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_STATUS, GPIPE_ERR_INVAL) catch { arch.VmmError { .. } => () }
+        return flush_signals_host(mut gp, mut mem)
+    }
+
+    if cmd == GPIPE_CMD_CLOSE {
+        if gp.channels[ch_idx].service_name == "pipe:opengles" {
+            gles.close_gles_stream(pipe_id + 0x10000)
+        }
+        let _ = gp.channels.remove(ch_idx) catch {
+            std.NotFound { .. } => PipeChannel { id: 0, service_name: "" }
+        }
+        let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_STATUS, 0) catch { arch.VmmError { .. } => () }
+        return flush_signals_host(mut gp, mut mem)
+    }
+
+    if cmd == GPIPE_CMD_POLL {
+        let flags: u32 = GPIPE_POLL_OUT
+        if !gp.channels[ch_idx].rx_bytes.is_empty() { flags |= GPIPE_POLL_IN }
+        if gp.channels[ch_idx].closed { flags |= GPIPE_POLL_HUP }
+        let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_STATUS, flags) catch { arch.VmmError { .. } => () }
+        return flush_signals_host(mut gp, mut mem)
+    }
+
+    if cmd == GPIPE_CMD_WRITE_BUFFER {
+        let raw_cnt = mem.read_u32(cmd_gpa + GPIPE_CMD_OFF_BUF_COUNT) catch { arch.VmmError { .. } => 0 }
+        let cnt = if raw_cnt > GPIPE_MAX_RW_BUFS { GPIPE_MAX_RW_BUFS } else { raw_cnt }
+        let gathered: Vec<u8> = []
+        for i in 0..cnt {
+            let ptr = mem.read_u64(cmd_gpa + GPIPE_CMD_OFF_PTRS + i.to_u64() * 8) catch { arch.VmmError { .. } => 0 }
+            let sz = mem.read_u32(cmd_gpa + GPIPE_CMD_OFF_SIZES + i.to_u64() * 4) catch { arch.VmmError { .. } => 0 }
+            if ptr == 0 || sz == 0 || sz > 16 * 1024 * 1024 { continue }
+            let seg = mem.read_vec(ptr, sz.to_u64()) catch { arch.VmmError { .. } => [] }
+            for k in 0..seg.len() { gathered.push(seg[k]) }
+        }
+        let total_len = gathered.len().to_u32()
+        gp.channels[ch_idx].tx_count += gathered.len()
+        let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_CONSUMED, total_len) catch { arch.VmmError { .. } => () }
+
+        if !gp.channels[ch_idx].opened {
+            for k in 0..gathered.len() { gp.channels[ch_idx].handshake_buf.push(gathered[k]) }
+            let nul_pos: Option<u64> = .None
+            for k in 0..gp.channels[ch_idx].handshake_buf.len() {
+                if gp.channels[ch_idx].handshake_buf[k] == 0 {
+                    nul_pos = .Some(k)
+                    break
+                }
+            }
+            if nul_pos is .Some(np) {
+                let svc = std.text.from_utf8_slice(gp.channels[ch_idx].handshake_buf[0..np]) ?? ""
+                if !is_supported_v2_service(svc) {
+                    gp.channels[ch_idx].closed = true
+                    let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_STATUS, GPIPE_ERR_IO) catch { arch.VmmError { .. } => () }
+                    return flush_signals_host(mut gp, mut mem)
+                }
+                gp.channels[ch_idx].service_name = svc.clone()
+                gp.channels[ch_idx].opened = true
+                if svc == "pipe:opengles" {
+                    gles.open_gles_stream(pipe_id + 0x10000)
+                }
+                let extra_start = np + 1
+                let hlen = gp.channels[ch_idx].handshake_buf.len()
+                let extra: Vec<u8> = []
+                if extra_start < hlen {
+                    for k in extra_start..hlen {
+                        extra.push(gp.channels[ch_idx].handshake_buf[k])
+                    }
+                }
+                gp.channels[ch_idx].handshake_buf = []
+                if extra.len() > 0 {
+                    dispatch_v2_service(mut gp, ch_idx, pipe_id, extra.view_of(), mut gles, mut fb)
+                }
+            }
+        } else {
+            dispatch_v2_service(mut gp, ch_idx, pipe_id, gathered.view_of(), mut gles, mut fb)
+        }
+
+        if !gp.channels[ch_idx].rx_bytes.is_empty() && gp.channels[ch_idx].wake_on_read {
+            gp.channels[ch_idx].wake_on_read = false
+            queue_signal(mut gp, pipe_id, GPIPE_WAKE_READ)
+        }
+        let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_STATUS, 0) catch { arch.VmmError { .. } => () }
+        return flush_signals_host(mut gp, mut mem)
+    }
+
+    if cmd == GPIPE_CMD_READ_BUFFER {
+        let avail = gp.channels[ch_idx].rx_bytes.len()
+        if avail == 0 {
+            let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_CONSUMED, 0) catch { arch.VmmError { .. } => () }
+            let st: u32 = if gp.channels[ch_idx].closed { 0 } else { GPIPE_ERR_AGAIN }
+            let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_STATUS, st) catch { arch.VmmError { .. } => () }
+            return flush_signals_host(mut gp, mut mem)
+        }
+        let raw_cnt = mem.read_u32(cmd_gpa + GPIPE_CMD_OFF_BUF_COUNT) catch { arch.VmmError { .. } => 0 }
+        let cnt = if raw_cnt > GPIPE_MAX_RW_BUFS { GPIPE_MAX_RW_BUFS } else { raw_cnt }
+        let copied: u64 = 0
+        for i in 0..cnt {
+            if copied >= avail { break }
+            let ptr = mem.read_u64(cmd_gpa + GPIPE_CMD_OFF_PTRS + i.to_u64() * 8) catch { arch.VmmError { .. } => 0 }
+            let sz = mem.read_u32(cmd_gpa + GPIPE_CMD_OFF_SIZES + i.to_u64() * 4) catch { arch.VmmError { .. } => 0 }
+            if ptr == 0 || sz == 0 || sz > 16 * 1024 * 1024 { continue }
+            let rem = avail - copied
+            let take = if sz.to_u64() < rem { sz.to_u64() } else { rem }
+            let _ = mem.write_bytes(ptr, gp.channels[ch_idx].rx_bytes[copied..copied + take]) catch { arch.VmmError { .. } => break }
+            copied += take
+        }
+        if copied >= avail {
+            gp.channels[ch_idx].rx_bytes = []
+        } else if copied > 0 {
+            let rem_bytes = Vec.with_capacity<u8>(avail - copied)
+            for k in copied..avail {
+                rem_bytes.push(gp.channels[ch_idx].rx_bytes[k])
+            }
+            gp.channels[ch_idx].rx_bytes = rem_bytes
+        }
+        let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_CONSUMED, copied.to_u32()) catch { arch.VmmError { .. } => () }
+        let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_STATUS, 0) catch { arch.VmmError { .. } => () }
+        return flush_signals_host(mut gp, mut mem)
+    }
+
+    if cmd == GPIPE_CMD_WAKE_ON_WRITE {
+        let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_STATUS, 0) catch { arch.VmmError { .. } => () }
+        queue_signal(mut gp, pipe_id, GPIPE_WAKE_WRITE)
+        return flush_signals_host(mut gp, mut mem)
+    }
+
+    if cmd == GPIPE_CMD_WAKE_ON_READ {
+        let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_STATUS, 0) catch { arch.VmmError { .. } => () }
+        if !gp.channels[ch_idx].rx_bytes.is_empty() {
+            queue_signal(mut gp, pipe_id, GPIPE_WAKE_READ)
+        } else if gp.channels[ch_idx].closed {
+            queue_signal(mut gp, pipe_id, GPIPE_WAKE_CLOSED)
+        } else {
+            gp.channels[ch_idx].wake_on_read = true
+        }
+        return flush_signals_host(mut gp, mut mem)
+    }
+
+    // DMA ops (8/9/10) and any unhandled cmd return OK (0)
+    let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_STATUS, 0) catch { arch.VmmError { .. } => () }
+    flush_signals_host(mut gp, mut mem)
+}
+
+/// Open a named Android Ranchu pipe channel and return its channel ID (legacy direct API).
 pub fn GoldfishPipe.open_pipe(mut gp: GoldfishPipe, service_name: str) -> u32 {
     let id = gp.next_id
     gp.next_id += 1
-    let ch = PipeChannel { id, service_name: service_name.clone() }
+    let ch = PipeChannel { id, service_name: service_name.clone(), opened: true }
     if service_name == "pipe:qemud:boot-properties" {
         let props = std.bytes.of_str(default_boot_props())
         for i in 0..props.len() { ch.rx_bytes.push(props[i]) }
@@ -49,7 +400,7 @@ pub fn GoldfishPipe.open_pipe(mut gp: GoldfishPipe, service_name: str) -> u32 {
     id
 }
 
-/// Write bytes from guest into an open pipe channel and synthesize service responses.
+/// Write bytes from guest into an open pipe channel and synthesize service responses (legacy direct API).
 pub fn GoldfishPipe.write_pipe(mut gp: GoldfishPipe, channel_id: u32, data: [u8]) -> u64 {
     for i in 0..gp.channels.len() {
         if gp.channels[i].id == channel_id {
@@ -67,7 +418,6 @@ pub fn GoldfishPipe.write_pipe(mut gp: GoldfishPipe, channel_id: u32, data: [u8]
                 for k in 0..rb.len() { gp.channels[i].rx_bytes.push(rb[k]) }
             } else if svc == "pipe:opengles" || svc == "pipe:gfxstream" {
                 gp.gles_submissions += 1
-                // Respond with 4-byte OK ack
                 gp.channels[i].rx_bytes.push(0)
                 gp.channels[i].rx_bytes.push(0)
                 gp.channels[i].rx_bytes.push(0)
@@ -79,7 +429,7 @@ pub fn GoldfishPipe.write_pipe(mut gp: GoldfishPipe, channel_id: u32, data: [u8]
     0
 }
 
-/// Read up to `max_len` bytes from an open pipe channel's host->guest buffer.
+/// Read up to `max_len` bytes from an open pipe channel's host->guest buffer (legacy direct API).
 pub fn GoldfishPipe.read_pipe(mut gp: GoldfishPipe, channel_id: u32, max_len: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     for i in 0..gp.channels.len() {
@@ -89,12 +439,16 @@ pub fn GoldfishPipe.read_pipe(mut gp: GoldfishPipe, channel_id: u32, max_len: u6
             } else {
                 gp.channels[i].rx_bytes.len()
             }
-            for _k in 0..take {
-                let b = gp.channels[i].rx_bytes[0]
-                out.push(b)
-                let _ = gp.channels[i].rx_bytes.remove(0) catch {
-                    std.NotFound { .. } => break
-                }
+            for k in 0..take {
+                out.push(gp.channels[i].rx_bytes[k])
+            }
+            let avail = gp.channels[i].rx_bytes.len()
+            if take >= avail {
+                gp.channels[i].rx_bytes = []
+            } else if take > 0 {
+                let rem = Vec.with_capacity<u8>(avail - take)
+                for k in take..avail { rem.push(gp.channels[i].rx_bytes[k]) }
+                gp.channels[i].rx_bytes = rem
             }
             return out
         }
@@ -102,15 +456,24 @@ pub fn GoldfishPipe.read_pipe(mut gp: GoldfishPipe, channel_id: u32, max_len: u6
     out
 }
 
-pub fn GoldfishPipe.read_reg(gp: GoldfishPipe, offset: u64) -> u32 {
+pub fn GoldfishPipe.read_reg(mut gp: GoldfishPipe, offset: u64) -> u32 {
     if offset == GPIPE_REG_VERSION { return GPIPE_VERSION_V2 }
     if offset == GPIPE_REG_CMD { return gp.last_cmd }
     if offset == GPIPE_REG_SIGNAL_BUFFER_COUNT { return gp.signal_count }
+    if offset == GPIPE_REG_GET_SIGNALS {
+        let n = gp.active_signal_count
+        gp.active_signal_count = 0
+        return n
+    }
     0
 }
 
 pub fn GoldfishPipe.write_reg(mut gp: GoldfishPipe, offset: u64, val: u32) {
-    if offset == GPIPE_REG_CMD { gp.last_cmd = val; return }
+    if offset == GPIPE_REG_CMD {
+        gp.last_cmd = val
+        gp.cmd_pending = true
+        return
+    }
     if offset == GPIPE_REG_SIGNAL_BUFFER_HIGH {
         gp.signal_buf_gpa = (gp.signal_buf_gpa & 0x0000_0000_FFFF_FFFF) | (val.to_u64() << 32)
         return
@@ -120,4 +483,12 @@ pub fn GoldfishPipe.write_reg(mut gp: GoldfishPipe, offset: u64, val: u32) {
         return
     }
     if offset == GPIPE_REG_SIGNAL_BUFFER_COUNT { gp.signal_count = val; return }
+    if offset == GPIPE_REG_OPEN_BUFFER_HIGH {
+        gp.open_buf_gpa = (gp.open_buf_gpa & 0x0000_0000_FFFF_FFFF) | (val.to_u64() << 32)
+        return
+    }
+    if offset == GPIPE_REG_OPEN_BUFFER {
+        gp.open_buf_gpa = (gp.open_buf_gpa & 0xFFFF_FFFF_0000_0000) | val.to_u64()
+        return
+    }
 }
