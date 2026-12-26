@@ -67,6 +67,10 @@ pub fn DisplayWindow.poll_event(w: DisplayWindow) -> Option<InputEvent> needs { 
     .None
 }
 
+pub fn DisplayWindow.raw(w: DisplayWindow) -> u64 {
+    w.handle
+}
+
 pub fn DisplayWindow.close(move w: DisplayWindow) needs { WinDispSys } {
     let DisplayWindow { handle, .. } = move w
     WinDispSys.close(handle)

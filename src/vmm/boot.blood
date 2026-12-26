@@ -337,10 +337,10 @@ pub fn build_mp_tables() -> (Vec<u8>, Vec<u8>) {
         entry_count += 1
     }
 
-    // Entry Type 3: PCI INT A# (pin 0) for slots 1..8 -> IOAPIC 1 pins 16..23, slot 9 -> 11, slot 10 -> 10
-    for dev in 1..11u8 {
+    // Entry Type 3: PCI INT A# (pin 0) for slots 1..8 -> 16..23, 9 -> 11, 10 -> 10, 11 -> 14, 12 -> 15
+    for dev in 1..13u8 {
         let src_irq: u8 = dev << 2
-        let dst_pin: u8 = if dev <= 8 { 15 + dev } else if dev == 9 { 11 } else { 10 }
+        let dst_pin: u8 = if dev <= 8 { 15 + dev } else if dev == 9 { 11 } else if dev == 10 { 10 } else if dev == 11 { 14 } else { 15 }
         entries.push(3)    // Type 3: I/O Interrupt Assignment
         entries.push(0)    // INT
         entries.push(0x05) // Active-high (1), Edge-triggered (1 << 2)

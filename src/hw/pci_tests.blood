@@ -19,7 +19,9 @@ test "PciBus exposes Intel 440FX, VirtIO-PCI legacy devices, and Goldfish Pipe" 
     assert pci_read_dev_u32(mut pci, 8, 0) == 0x1000_1AF4 // net
     assert pci_read_dev_u32(mut pci, 9, 0) == 0x1110_1AF4 // goldfish_pipe
     assert pci_read_dev_u32(mut pci, 10, 0) == 0x1052_1AF4 // virtio-input (modern)
-    assert pci_read_dev_u32(mut pci, 11, 0) == 0xFFFF_FFFF
+    assert pci_read_dev_u32(mut pci, 11, 0) == 0x1003_1AF4 // virtio-console hvc1 (logcat)
+    assert pci_read_dev_u32(mut pci, 12, 0) == 0x1053_1AF4 // virtio-vsock (modern)
+    assert pci_read_dev_u32(mut pci, 13, 0) == 0xFFFF_FFFF
 }
 
 test "PciBus supports I/O and MMIO BAR0 size probing" {
@@ -51,6 +53,8 @@ test "PciBus assigns dedicated non-ISA IRQs and IOAPIC decodes logical/level bit
     }
     assert (pci_read_dev_u32(mut pci, 9, 0x3C) & 0xFF) == 11
     assert (pci_read_dev_u32(mut pci, 10, 0x3C) & 0xFF) == 10
+    assert (pci_read_dev_u32(mut pci, 11, 0x3C) & 0xFF) == 14
+    assert (pci_read_dev_u32(mut pci, 12, 0x3C) & 0xFF) == 15
 
     let plat = PlatformDevices.new()
     // Redir entry 16 (sel 0x30 lo, 0x31 hi): vec=0x32, logical (0x0800), level (0x8000), dest=0x01

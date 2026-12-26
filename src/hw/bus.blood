@@ -15,8 +15,10 @@ pub struct IoBus {
     pub pci_rng: virtio.VirtioPciRng     // 00:05.0 IO 0xC400 rng
     pub pci_blk3: virtio.VirtioPciBlk    // 00:06.0 IO 0xC500 metadata/encryptionkey (vdd)
     pub pci_net: virtio.VirtioPciNet     // 00:08.0 IO 0xC600 eth0
+    pub pci_con1: virtio.VirtioPciConsole // 00:0B.0 IO 0xC700 hvc1 (logcat)
     pub pci_gpu: virtio.VirtioPciGpu     // 00:07.0 MEM 0xD000_8000 (Modern 1.0)
     pub pci_input: virtio.VirtioPciInput // 00:0A.0 MEM 0xD000_C000 (Modern 1.0)
+    pub pci_vsock: virtio.VirtioPciVsock // 00:0C.0 MEM 0xD001_0000 (Modern 1.0)
     pub blk: virtio.VirtioBlk
     pub input: virtio.VirtioInput
     pub console: virtio.VirtioConsole
@@ -44,8 +46,10 @@ pub fn IoBus.new(fb_width: u32, fb_height: u32, move system_store: img.CowBlockS
         pci_rng: virtio.VirtioPciRng.new(20)
         pci_blk3: virtio.VirtioPciBlk.new(img.FileCowDisk.empty(0, "blood-vdd"), 21)
         pci_net: virtio.VirtioPciNet.new(23)
+        pci_con1: virtio.VirtioPciConsole.new(14)
         pci_gpu: virtio.VirtioPciGpu.new(fb_width, fb_height, 22)
         pci_input: virtio.VirtioPciInput.new(fb_width, fb_height, 10)
+        pci_vsock: virtio.VirtioPciVsock.new(15)
         blk: virtio.VirtioBlk.new(move system_store, "blood-system")
         input: virtio.VirtioInput.new()
         console: virtio.VirtioConsole.new()
@@ -77,8 +81,10 @@ pub fn IoBus.new_with_disks(
         pci_rng: virtio.VirtioPciRng.new(20)
         pci_blk3: virtio.VirtioPciBlk.new(move vdd, 21)
         pci_net: virtio.VirtioPciNet.new(23)
+        pci_con1: virtio.VirtioPciConsole.new(14)
         pci_gpu: virtio.VirtioPciGpu.new(fb_width, fb_height, 22)
         pci_input: virtio.VirtioPciInput.new(fb_width, fb_height, 10)
+        pci_vsock: virtio.VirtioPciVsock.new(15)
         blk: virtio.VirtioBlk.new(move empty_store, "blood-system")
         input: virtio.VirtioInput.new()
         console: virtio.VirtioConsole.new()
@@ -105,8 +111,8 @@ pub fn IoBus.pio_in(mut bus: IoBus, port: u32, size: u32) -> u32 {
     if PciBus.owns_port(port) {
         return bus.pci.read_port(port, size)
     }
-    // VirtIO-PCI Legacy I/O BAR0 ranges: 0xC000..0xC6FF (stride 0x100)
-    if port >= 0xC000 && port < 0xC700 {
+    // VirtIO-PCI Legacy I/O BAR0 ranges: 0xC000..0xC7FF (stride 0x100)
+    if port >= 0xC000 && port < 0xC800 {
         let slot = (port - 0xC000) / 0x100
         let off = (port - 0xC000) % 0x100
         if slot == 0 { return bus.pci_blk0.transport.read_port(off, size) }
@@ -116,6 +122,7 @@ pub fn IoBus.pio_in(mut bus: IoBus, port: u32, size: u32) -> u32 {
         if slot == 4 { return bus.pci_rng.transport.read_port(off, size) }
         if slot == 5 { return bus.pci_blk3.transport.read_port(off, size) }
         if slot == 6 { return bus.pci_net.transport.read_port(off, size) }
+        if slot == 7 { return bus.pci_con1.transport.read_port(off, size) }
     }
     if PlatformDevices.owns_port(port) {
         return bus.platform.read_port(port)
@@ -134,7 +141,7 @@ pub fn IoBus.pio_out(mut bus: IoBus, port: u32, size: u32, val: u64) {
         bus.pci.write_port(port, size, v32)
         return
     }
-    if port >= 0xC000 && port < 0xC700 {
+    if port >= 0xC000 && port < 0xC800 {
         let slot = (port - 0xC000) / 0x100
         let off = (port - 0xC000) % 0x100
         if slot == 0 { bus.pci_blk0.transport.write_port(off, size, v32); return }
@@ -144,6 +151,7 @@ pub fn IoBus.pio_out(mut bus: IoBus, port: u32, size: u32, val: u64) {
         if slot == 4 { bus.pci_rng.transport.write_port(off, size, v32); return }
         if slot == 5 { bus.pci_blk3.transport.write_port(off, size, v32); return }
         if slot == 6 { bus.pci_net.transport.write_port(off, size, v32); return }
+        if slot == 7 { bus.pci_con1.transport.write_port(off, size, v32); return }
     }
     if PlatformDevices.owns_port(port) {
         bus.platform.write_port(port, v32)
@@ -190,6 +198,9 @@ pub fn IoBus.service_virtio_pci(
         let rx_fired = bus.pci_net.flush_rx_host(mut mem)
         if tx_fired || rx_fired { inject_gsi(mut bus, part, bus.pci_net.irq_gsi) }
     }
+    if bus.pci_con1.transport.notify_pending is .Some(_) {
+        if bus.pci_con1.process_tx_host(mut mem) { inject_gsi(mut bus, part, bus.pci_con1.irq_gsi) }
+    }
 }
 
 /// Service notified VirtIO-PCI Modern 1.0 devices (`virtio-gpu` & `virtio-input`).
@@ -205,6 +216,57 @@ pub fn IoBus.service_virtio_modern(
     }
     if bus.pci_input.transport.notify_pending is .Some(_) {
         bus.pci_input.transport.notify_pending = .None
+    }
+    if bus.pci_vsock.transport.notify_pending is .Some(_) {
+        let tx_fired = bus.pci_vsock.process_tx_host(mut mem)
+        let rx_fired = bus.pci_vsock.flush_rx_host(mut mem)
+        if tx_fired || rx_fired {
+            inject_gsi(mut bus, part, bus.pci_vsock.irq_gsi)
+        }
+    }
+}
+
+/// Non-blocking poll bridging host `127.0.0.1:<adb_port>` TCP client <-> guest `virtio-vsock` ADB.
+pub fn IoBus.poll_adb_bridge(
+    mut bus: IoBus,
+    mut mem: vmm.GuestMemory,
+    part: u64
+) needs { vmm.WhpxSys, NetSys } {
+    if bus.pci_vsock.adb_tcp_listen != 0 && bus.pci_vsock.adb_tcp_client == 0 {
+        let client = NetSys.accept_nb(bus.pci_vsock.adb_tcp_listen)
+        if client != 0 {
+            bus.pci_vsock.adb_tcp_client = client
+            if !bus.pci_vsock.adb_connected {
+                bus.pci_vsock.connect_guest_adb()
+                if bus.pci_vsock.flush_rx_host(mut mem) {
+                    inject_gsi(mut bus, part, bus.pci_vsock.irq_gsi)
+                }
+            }
+        }
+    }
+    if bus.pci_vsock.adb_tcp_client != 0 {
+        // Guest -> Host TCP
+        while bus.pci_vsock.adb_tx_queue.len() > 0 {
+            let chunk = bus.pci_vsock.adb_tx_queue[0].clone()
+            let _ = bus.pci_vsock.adb_tx_queue.remove(0) catch { std.NotFound { .. } => break }
+            if chunk.len() > 0 {
+                let _ = NetSys.send_nb(bus.pci_vsock.adb_tcp_client, chunk.view_of(), chunk.len().to_u32())
+            }
+        }
+        // Host TCP -> Guest
+        if bus.pci_vsock.adb_connected {
+            let buf = Vec.filled<u8>(4096, 0)
+            let got = NetSys.recv_nb(bus.pci_vsock.adb_tcp_client, mut buf.slice_mut(0, 4096), 4096)
+            if got > 0 {
+                bus.pci_vsock.enqueue_adb_rx(buf[0..got.to_u64()])
+                if bus.pci_vsock.flush_rx_host(mut mem) {
+                    inject_gsi(mut bus, part, bus.pci_vsock.irq_gsi)
+                }
+            } else if got < 0 {
+                NetSys.close(bus.pci_vsock.adb_tcp_client)
+                bus.pci_vsock.adb_tcp_client = 0
+            }
+        }
     }
 }
 
@@ -232,6 +294,9 @@ pub fn IoBus.mmio_read(mut bus: IoBus, gpa: u64, size: u32) -> u64 {
     if gpa >= 0xD000_C000 && gpa < 0xD001_0000 {
         bus.pci_input.sync_config()
         return bus.pci_input.transport.read_mmio(gpa - 0xD000_C000, size)
+    }
+    if gpa >= 0xD001_0000 && gpa < 0xD001_4000 {
+        return bus.pci_vsock.transport.read_mmio(gpa - 0xD001_0000, size)
     }
     if gpa >= vmm.VIRTIO_MMIO_BASE && gpa < vmm.VIRTIO_MMIO_BASE + vmm.VIRTIO_MMIO_STRIDE * 6 {
         let rel = gpa - vmm.VIRTIO_MMIO_BASE
@@ -261,6 +326,10 @@ pub fn IoBus.mmio_write(mut bus: IoBus, gpa: u64, size: u32, val: u64) {
     if gpa >= 0xD000_C000 && gpa < 0xD001_0000 {
         bus.pci_input.transport.write_mmio(gpa - 0xD000_C000, size, val)
         bus.pci_input.sync_config()
+        return
+    }
+    if gpa >= 0xD001_0000 && gpa < 0xD001_4000 {
+        bus.pci_vsock.transport.write_mmio(gpa - 0xD001_0000, size, val)
         return
     }
     if gpa >= vmm.VIRTIO_MMIO_BASE && gpa < vmm.VIRTIO_MMIO_BASE + vmm.VIRTIO_MMIO_STRIDE * 6 {

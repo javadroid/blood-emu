@@ -1,0 +1,391 @@
+namespace virtio
+
+// VirtIO-VSOCK 1.0 constants (VirtIO 1.2 §5.10).
+pub const VSOCK_HOST_CID: u64 = 2
+pub const VSOCK_GUEST_CID: u64 = 3
+pub const VSOCK_HDR_LEN: u64 = 44
+pub const VSOCK_TYPE_STREAM: u16 = 1
+pub const VSOCK_BUF_ALLOC: u32 = 65536
+
+pub const VSOCK_OP_INVALID: u16 = 0
+pub const VSOCK_OP_REQUEST: u16 = 1
+pub const VSOCK_OP_RESPONSE: u16 = 2
+pub const VSOCK_OP_RST: u16 = 3
+pub const VSOCK_OP_SHUTDOWN: u16 = 4
+pub const VSOCK_OP_RW: u16 = 5
+pub const VSOCK_OP_CREDIT_UPDATE: u16 = 6
+pub const VSOCK_OP_CREDIT_REQUEST: u16 = 7
+
+pub const VSOCK_RANCHU_PORT: u32 = 5000
+pub const VSOCK_ADB_PORT: u32 = 5555
+
+pub struct VsockConn {
+    pub guest_port: u32
+    pub host_port: u32
+    pub service: str = ""
+    pub opened: bool = false
+    pub rx_cnt: u32 = 0
+    pub peer_fwd_cnt: u32 = 0
+    pub is_adb_bridge: bool = false
+}
+
+pub struct VsockPacket {
+    pub src_cid: u64
+    pub dst_cid: u64
+    pub src_port: u32
+    pub dst_port: u32
+    pub op: u16
+    pub flags: u32 = 0
+    pub buf_alloc: u32 = VSOCK_BUF_ALLOC
+    pub fwd_cnt: u32 = 0
+    pub payload: Vec<u8>
+}
+
+/// VirtIO-PCI Modern 1.0 VSOCK device (`00:0C.0`, BAR0 `0xD001_0000`, IRQ 15)
+/// serving Ranchu `pipe:qemud:boot-properties`, `pipe:QemuMiscPipe`, and
+/// forwarding `pipe:qemud:adb` / port `5555` to the host loopback TCP bridge.
+pub struct VirtioPciVsock {
+    pub transport: ModernPciTransport
+    pub conns: Vec<VsockConn> = []
+    pub rx_queue: Vec<VsockPacket> = []
+    pub adb_tx_queue: Vec<Vec<u8>> = []
+    pub irq_gsi: u32
+    pub adb_tcp_listen: u64 = 0
+    pub adb_tcp_client: u64 = 0
+    pub adb_guest_port: u32 = 0
+    pub adb_host_port: u32 = 15555
+    pub adb_connected: bool = false
+    pub tx_packets: u64 = 0
+    pub rx_packets: u64 = 0
+    pub props_served: u64 = 0
+    pub adb_bytes: u64 = 0
+}
+
+priv fn put_le16(mut b: Vec<u8>, off: u64, v: u16) {
+    b[off + 0] = (v & 0xFF).to_u8()
+    b[off + 1] = ((v >> 8) & 0xFF).to_u8()
+}
+
+priv fn put_le32(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off + 0] = (v & 0xFF).to_u8()
+    b[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    b[off + 2] = ((v >> 16) & 0xFF).to_u8()
+    b[off + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+priv fn put_le64(mut b: Vec<u8>, off: u64, v: u64) {
+    put_le32(mut b, off, (v & 0xFFFF_FFFF).to_u32())
+    put_le32(mut b, off + 4, (v >> 32).to_u32())
+}
+
+priv fn get_le16(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+priv fn get_le32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() |
+    (b[off + 1].to_u32() << 8) |
+    (b[off + 2].to_u32() << 16) |
+    (b[off + 3].to_u32() << 24)
+}
+
+priv fn get_le64(b: [u8], off: u64) -> u64 {
+    get_le32(b, off).to_u64() | (get_le32(b, off + 4).to_u64() << 32)
+}
+
+priv fn hex4_bytes(n: u64) -> Vec<u8> {
+    let digits = "0123456789abcdef"
+    let db = std.bytes.of_str(digits)
+    let out = Vec.filled<u8>(4, '0')
+    out[0] = db[(n >> 12) & 0xF]
+    out[1] = db[(n >> 8) & 0xF]
+    out[2] = db[(n >> 4) & 0xF]
+    out[3] = db[n & 0xF]
+    out
+}
+
+priv fn trim_nul_str(data: [u8]) -> str {
+    let end = data.len()
+    for i in 0..data.len() {
+        if data[i] == 0 {
+            end = i
+            break
+        }
+    }
+    std.text.from_utf8_slice(data[0..end]) ?? ""
+}
+
+pub fn VirtioPciVsock.new(irq_gsi: u32) -> VirtioPciVsock {
+    let t = ModernPciTransport.new(0, 3, 64, 8)
+    put_le64(mut t.config, 0, VSOCK_GUEST_CID)
+    VirtioPciVsock { transport: t, irq_gsi }
+}
+
+pub fn encode_vsock_packet(pkt: view VsockPacket) -> Vec<u8> {
+    let total = VSOCK_HDR_LEN + pkt.payload.len()
+    let b = Vec.filled<u8>(total, 0)
+    put_le64(mut b, 0, pkt.src_cid)
+    put_le64(mut b, 8, pkt.dst_cid)
+    put_le32(mut b, 16, pkt.src_port)
+    put_le32(mut b, 20, pkt.dst_port)
+    put_le32(mut b, 24, pkt.payload.len().to_u32())
+    put_le16(mut b, 28, VSOCK_TYPE_STREAM)
+    put_le16(mut b, 30, pkt.op)
+    put_le32(mut b, 32, pkt.flags)
+    put_le32(mut b, 36, pkt.buf_alloc)
+    put_le32(mut b, 40, pkt.fwd_cnt)
+    for i in 0..pkt.payload.len() {
+        b[VSOCK_HDR_LEN + i] = pkt.payload[i]
+    }
+    b
+}
+
+priv fn push_ctrl(mut vs: VirtioPciVsock, host_port: u32, guest_port: u32, op: u16, fwd_cnt: u32) {
+    vs.rx_queue.push(VsockPacket {
+        src_cid: VSOCK_HOST_CID
+        dst_cid: VSOCK_GUEST_CID
+        src_port: host_port
+        dst_port: guest_port
+        op
+        fwd_cnt
+        payload: []
+    })
+}
+
+priv fn push_rw(mut vs: VirtioPciVsock, host_port: u32, guest_port: u32, fwd_cnt: u32, move payload: Vec<u8>) {
+    vs.rx_queue.push(VsockPacket {
+        src_cid: VSOCK_HOST_CID
+        dst_cid: VSOCK_GUEST_CID
+        src_port: host_port
+        dst_port: guest_port
+        op: VSOCK_OP_RW
+        fwd_cnt
+        payload
+    })
+}
+
+priv fn enqueue_boot_prop_frame(mut vs: VirtioPciVsock, host_port: u32, guest_port: u32, fwd_cnt: u32, key: str, val: str) {
+    let kb = std.bytes.of_str(key)
+    let vb = std.bytes.of_str(val)
+    let body_len = kb.len() + 1 + vb.len() + 1
+    let hdr = hex4_bytes(body_len)
+    let frame = Vec.with_capacity<u8>(4 + body_len)
+    for i in 0..4u64 { frame.push(hdr[i]) }
+    for i in 0..kb.len() { frame.push(kb[i]) }
+    frame.push(0)
+    for i in 0..vb.len() { frame.push(vb[i]) }
+    frame.push(0)
+    push_rw(mut vs, host_port, guest_port, fwd_cnt, move frame)
+}
+
+priv fn find_conn_idx(vs: view VirtioPciVsock, guest_port: u32, host_port: u32) -> Option<u64> {
+    for i in 0..vs.conns.len() {
+        if vs.conns[i].guest_port == guest_port && vs.conns[i].host_port == host_port {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Process a single raw guest->host `virtio_vsock` packet (header + payload).
+pub fn VirtioPciVsock.handle_tx_packet(mut vs: VirtioPciVsock, raw: [u8]) {
+    if raw.len() < VSOCK_HDR_LEN { return }
+    vs.tx_packets += 1
+    let src_port = get_le32(raw, 16)
+    let dst_port = get_le32(raw, 20)
+    let plen = get_le32(raw, 24).to_u64()
+    let op = get_le16(raw, 30)
+    let avail = raw.len() - VSOCK_HDR_LEN
+    let take = if plen < avail { plen } else { avail }
+    let payload = raw[VSOCK_HDR_LEN..VSOCK_HDR_LEN + take]
+
+    if op == VSOCK_OP_REQUEST {
+        if dst_port == VSOCK_RANCHU_PORT {
+            vs.conns.push(VsockConn { guest_port: src_port, host_port: dst_port })
+            push_ctrl(mut vs, dst_port, src_port, VSOCK_OP_RESPONSE, 0)
+        } else {
+            // Return RST for non-multiplexer ports including kVsockPingPort (5001)
+            push_ctrl(mut vs, dst_port, src_port, VSOCK_OP_RST, 0)
+        }
+        return
+    }
+
+    if op == VSOCK_OP_RESPONSE {
+        if find_conn_idx(vs, src_port, dst_port) is .Some(idx) {
+            vs.conns[idx].opened = true
+            if vs.conns[idx].is_adb_bridge {
+                vs.adb_connected = true
+            }
+        }
+        return
+    }
+
+    if op == VSOCK_OP_CREDIT_REQUEST {
+        let fwd = if find_conn_idx(vs, src_port, dst_port) is .Some(idx) { vs.conns[idx].rx_cnt } else { 0 }
+        push_ctrl(mut vs, dst_port, src_port, VSOCK_OP_CREDIT_UPDATE, fwd)
+        return
+    }
+
+    if op == VSOCK_OP_SHUTDOWN || op == VSOCK_OP_RST {
+        if find_conn_idx(vs, src_port, dst_port) is .Some(idx) {
+            if vs.conns[idx].is_adb_bridge {
+                vs.adb_connected = false
+            }
+            let _ = vs.conns.remove(idx) catch { std.NotFound { .. } => return }
+        }
+        push_ctrl(mut vs, dst_port, src_port, VSOCK_OP_RST, 0)
+        return
+    }
+
+    if op == VSOCK_OP_RW {
+        let .Some(idx) = find_conn_idx(vs, src_port, dst_port) else {
+            push_ctrl(mut vs, dst_port, src_port, VSOCK_OP_RST, 0)
+            return
+        }
+        vs.conns[idx].rx_cnt += take.to_u32()
+        let fwd = vs.conns[idx].rx_cnt
+        push_ctrl(mut vs, dst_port, src_port, VSOCK_OP_CREDIT_UPDATE, fwd)
+
+        if !vs.conns[idx].opened {
+            let svc = trim_nul_str(payload)
+            if svc == "pipe:qemud:boot-properties" || svc == "pipe:QemuMiscPipe" || svc == "pipe:qemud:adb" {
+                vs.conns[idx].service = svc.clone()
+                vs.conns[idx].opened = true
+                if svc == "pipe:qemud:adb" {
+                    vs.conns[idx].is_adb_bridge = true
+                    vs.adb_guest_port = src_port
+                    vs.adb_host_port = dst_port
+                    vs.adb_connected = true
+                }
+            } else {
+                // Unknown or host-GL pipe (e.g. pipe:opengles): RST cleanly so guest does not hang
+                let _ = vs.conns.remove(idx) catch { std.NotFound { .. } => return }
+                push_ctrl(mut vs, dst_port, src_port, VSOCK_OP_RST, fwd)
+            }
+            return
+        }
+
+        let svc = vs.conns[idx].service.clone()
+        if svc == "pipe:qemud:boot-properties" {
+            let req = trim_nul_str(payload)
+            if req.contains("list") {
+                enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "ro.sf.lcd_density", "240")
+                enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "qemu.sf.lcd_density", "240")
+                enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "ro.kernel.qemu.gles", "1")
+                enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "vendor.qemu.sf.fake_camera", "none")
+                enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "service.adb.tcp.port", "5555")
+                let term = std.bytes.of_str("0000")
+                push_rw(mut vs, dst_port, src_port, fwd, move term)
+                vs.props_served += 1
+            }
+        } else if svc == "pipe:QemuMiscPipe" {
+            let ok = [0x02u8, 0, 0, 0, 'O', 'K']
+            let ov = Vec.with_capacity<u8>(6)
+            for i in 0..6u64 { ov.push(ok[i]) }
+            push_rw(mut vs, dst_port, src_port, fwd, move ov)
+        } else if vs.conns[idx].is_adb_bridge && take > 0 {
+            let copy = Vec.with_capacity<u8>(take)
+            for i in 0..take { copy.push(payload[i]) }
+            vs.adb_bytes += take
+            vs.adb_tx_queue.push(move copy)
+        }
+    }
+}
+
+/// Queue a host-initiated connection to guest `adbd` (vsock port 5555).
+pub fn VirtioPciVsock.connect_guest_adb(mut vs: VirtioPciVsock) {
+    let hport = vs.adb_host_port
+    vs.adb_host_port += 1
+    vs.adb_guest_port = VSOCK_ADB_PORT
+    vs.adb_connected = false
+    vs.conns.push(VsockConn {
+        guest_port: VSOCK_ADB_PORT
+        host_port: hport
+        service: "adb-vsock"
+        opened: false
+        is_adb_bridge: true
+    })
+    push_ctrl(mut vs, hport, VSOCK_ADB_PORT, VSOCK_OP_REQUEST, 0)
+}
+
+/// Queue host->guest payload bytes on the active ADB vsock connection.
+pub fn VirtioPciVsock.enqueue_adb_rx(mut vs: VirtioPciVsock, data: [u8]) {
+    if !vs.adb_connected || data.is_empty() { return }
+    let buf = Vec.with_capacity<u8>(data.len())
+    for i in 0..data.len() { buf.push(data[i]) }
+    let fwd = if find_conn_idx(vs, vs.adb_guest_port, vs.adb_host_port) is .Some(idx) {
+        vs.conns[idx].rx_cnt
+    } else {
+        0
+    }
+    vs.adb_bytes += data.len()
+    push_rw(mut vs, vs.adb_host_port, vs.adb_guest_port, fwd, move buf)
+}
+
+pub fn VirtioPciVsock.process_tx_host(
+    mut vs: VirtioPciVsock,
+    mut mem: vmm.GuestMemory
+) -> bool needs { vmm.WhpxSys } {
+    let fired = false
+    vs.transport.notify_pending = .None
+    if vs.transport.queues.len() < 2 { return false }
+    loop {
+        let q = vs.transport.queues[1]
+        let head_opt = pop_modern_avail_host(mem, mut q) catch { arch.VmmError { .. } => return fired }
+        vs.transport.queues[1] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_modern_chain_host(mem, vs.transport.queues[1], head) catch { arch.VmmError { .. } => break }
+        let pkt_bytes: Vec<u8> = []
+        for i in 0..chain.len() {
+            let d = chain[i]
+            if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
+                let seg = mem.read_vec(d.addr, d.len.to_u64()) catch { arch.VmmError { .. } => [] }
+                for k in 0..seg.len() { pkt_bytes.push(seg[k]) }
+            }
+        }
+        if pkt_bytes.len() >= VSOCK_HDR_LEN {
+            vs.handle_tx_packet(pkt_bytes.view_of())
+        }
+        let _ = push_modern_used_host(mut mem, vs.transport.queues[1], head, 0) catch { arch.VmmError { .. } => () }
+        vs.transport.isr |= 1
+        fired = true
+    }
+    fired
+}
+
+pub fn VirtioPciVsock.flush_rx_host(
+    mut vs: VirtioPciVsock,
+    mut mem: vmm.GuestMemory
+) -> bool needs { vmm.WhpxSys } {
+    let fired = false
+    if vs.transport.queues.is_empty() { return false }
+    loop {
+        if vs.rx_queue.is_empty() { break }
+        let q = vs.transport.queues[0]
+        let head_opt = pop_modern_avail_host(mem, mut q) catch { arch.VmmError { .. } => return fired }
+        vs.transport.queues[0] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_modern_chain_host(mem, vs.transport.queues[0], head) catch { arch.VmmError { .. } => break }
+        let raw = encode_vsock_packet(vs.rx_queue[0])
+        let _ = vs.rx_queue.remove(0) catch { std.NotFound { .. } => break }
+
+        let copied: u64 = 0
+        for i in 0..chain.len() {
+            if copied >= raw.len() { break }
+            let d = chain[i]
+            if (d.flags & VRING_DESC_F_WRITE) != 0 && d.len > 0 {
+                let rem = raw.len() - copied
+                let take = if d.len.to_u64() < rem { d.len.to_u64() } else { rem }
+                let _ = mem.write_bytes(d.addr, raw[copied..copied + take]) catch { arch.VmmError { .. } => break }
+                copied += take
+            }
+        }
+        let _ = push_modern_used_host(mut mem, vs.transport.queues[0], head, copied.to_u32()) catch { arch.VmmError { .. } => () }
+        vs.transport.isr |= 1
+        vs.rx_packets += 1
+        fired = true
+    }
+    fired
+}

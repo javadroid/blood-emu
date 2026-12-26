@@ -61,7 +61,7 @@ priv fn cmd_probe() -> u8 needs { vmm.WhpxSys, std.sys.Stdio, std.sys.Env, std.s
     0
 }
 
-priv fn cmd_selftest() -> u8 needs { vmm.WhpxSys, img.DiskSys, std.sys.Stdio } {
+priv fn cmd_selftest() -> u8 needs { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, std.sys.Stdio } {
     println("Running live WHPX 64-bit guest self-test...")
     let stats = vmm.run_whpx_selftest() catch {
         arch.VmmError { msg } => {
@@ -240,7 +240,7 @@ priv fn cmd_build_image(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     0
 }
 
-priv fn cmd_boot_guest(args: [str]) -> u8 needs { vmm.WhpxSys, img.DiskSys, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_boot_guest(args: [str]) -> u8 needs { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, std.sys.Fs, std.sys.Stdio } {
     let gpath = flag_value(args, "--guest") ?? "target\\blood-image\\blood-guest.bin"
     let timeout_ms: u64 = if flag_value(args, "--timeout-ms") is .Some(s) {
         std.num.parse_u64(s) ?? 5000
@@ -317,7 +317,7 @@ priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.s
     0
 }
 
-priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, img.DiskSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let dir_opt = flag_value(args, "--image-dir")
     let dir = if dir_opt is .Some(d) {
         d
@@ -340,14 +340,21 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, img.DiskSys, std
     }
     let extra_cmd = flag_value(args, "--cmdline") ?? ""
     let dump_fb = flag_value(args, "--dump-fb") ?? ""
+    let show_window = has_flag(args, "--window")
+    let adb_port: u16 = if flag_value(args, "--adb-port") is .Some(s) {
+        (std.num.parse_u64(s) ?? 5555).to_u16()
+    } else {
+        5555
+    }
 
     println("Booting Android kernel-ranchu via Blood WHPX VMM...")
     println("  image_dir    : ${dir}")
     println("  ram_mb       : ${ram_mb}")
     println("  timeout_ms   : ${timeout_ms}")
+    println("  adb_listen   : 127.0.0.1:${adb_port}")
     println("--- SERIAL CONSOLE (COM1 0x3F8) BEGIN ---")
 
-    let stats = vmm.boot_android_kernel(dir, ram_mb, timeout_ms, extra_cmd, dump_fb) catch {
+    let stats = vmm.boot_android_kernel(dir, ram_mb, timeout_ms, extra_cmd, dump_fb, show_window, adb_port) catch {
         arch.VmmError { msg } => {
             println("ERROR: ${msg}")
             return 1
@@ -362,6 +369,7 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, img.DiskSys, std
     println("  blk_io       : read=${stats.blk_read_sectors} write=${stats.blk_write_sectors} sectors")
     println("  net_io       : tx=${stats.net_tx_frames} rx=${stats.net_rx_frames} frames")
     println("  gpu_flushes  : ${stats.gpu_flushes}")
+    println("  vsock_io     : tx=${stats.vsock_tx} rx=${stats.vsock_rx} props_served=${stats.props_served}")
     println("  rng_hvc_irq  : rng=${stats.rng_bytes}B hvc=${stats.hvc_bytes}B irqs=${stats.irqs_injected}")
     println("  elapsed_ms   : ${stats.elapsed_ms}")
     println("  last_rip     : ${stats.last_rip}")
@@ -682,7 +690,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     println("  blood-android-emu build-image [--out-dir <dir>]")
     println("  blood-android-emu boot-guest [--guest <path>] [--timeout-ms 5000]")
     println("  blood-android-emu inspect-image [--image-dir <path>]")
-    println("  blood-android-emu boot-kernel [--image-dir <path>] [--ram-mb 512] [--timeout-ms 8000] [--dump-fb <out.ppm>]")
+    println("  blood-android-emu boot-kernel [--image-dir <path>] [--ram-mb 512] [--timeout-ms 8000] [--adb-port 5555] [--window] [--dump-fb <out.ppm>]")
     println("  blood-android-emu run-emu [--demo | --dex <file> | --apk <file>] [--window | --headless <out.ppm>]")
 }
 

@@ -37,8 +37,28 @@ test "VirtioPciInput reports touch device name, EV_ABS bits, and screen bounds" 
     assert max_x == 411
 }
 
-test "VirtioPciGpu initializes 1 scanout with 2 modern queues" {
-    let gpu = VirtioPciGpu.new(412, 915, 22)
+test "VirtioPciGpu initializes 1 scanout with EDID feature and 2 modern queues" {
+    let gpu = VirtioPciGpu.new(480, 856, 22)
     assert gpu.transport.queues.len() == 2
     assert gpu.transport.read_mmio(MPCI_DEVICE_BASE + 8, 1) == 1 // num_scanouts
+    gpu.transport.write_mmio(0x00, 4, 0)
+    assert (gpu.transport.read_mmio(0x04, 4) & GPU_F_EDID.to_u64()) != 0
+}
+
+@overflow(wrap)
+priv fn edid_sum(e: [u8]) -> u8 {
+    let sum: u8 = 0
+    for i in 0..128u64 { sum += e[i] }
+    sum
+}
+
+test "build_virtio_gpu_edid emits checksummed 128-byte EDID 1.3 for 480x856" {
+    let e = build_virtio_gpu_edid(480, 856)
+    assert e.len() == 128
+    assert e[0] == 0x00 && e[1] == 0xFF && e[6] == 0xFF && e[7] == 0x00
+    assert e[18] == 1 && e[19] == 3
+    assert edid_sum(e.view_of()) == 0
+    let w = e[56].to_u32() | (((e[58].to_u32() >> 4) & 0x0F) << 8)
+    let h = e[59].to_u32() | (((e[61].to_u32() >> 4) & 0x0F) << 8)
+    assert w == 480 && h == 856
 }

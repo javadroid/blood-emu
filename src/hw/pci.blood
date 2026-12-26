@@ -132,6 +132,8 @@ priv fn build_modern_virtio_pci_device(
 ///   00:08.0 virtio-net                          IO  0xC600 IRQ 23
 ///   00:09.0 goldfish_pipe                       MEM 0xD000_5000 IRQ 11
 ///   00:0A.0 virtio-input (Modern 1.0)           MEM 0xD000_C000 (16 KiB) IRQ 10
+///   00:0B.0 virtio-console hvc1 (logcat)        IO  0xC700 IRQ 14
+///   00:0C.0 virtio-vsock (Modern 1.0)           MEM 0xD001_0000 (16 KiB) IRQ 15
 pub struct PciBus {
     pub config_addr: u32 = 0
     pub devices: Vec<PciDevice>
@@ -150,6 +152,8 @@ pub fn PciBus.new() -> PciBus {
     devs.push(build_pci_device(0x1AF4, 0x1000, 0x1AF4, 0x0001, 0x02, 0x00, 0x00, 0xC600, 0x100, true, 23))
     devs.push(build_pci_device(0x1AF4, 0x1110, 0x1AF4, 0x1110, 0x00, 0xFF, 0x00, 0xD000_5000, 0x1000, false, 11))
     devs.push(build_modern_virtio_pci_device(0x1AF4, 0x1052, 0x1AF4, 0x1052, 0x09, 0x80, 0x00, 0xD000_C000, 0x4000, 10))
+    devs.push(build_pci_device(0x1AF4, 0x1003, 0x1AF4, 0x0003, 0x07, 0x80, 0x00, 0xC700, 0x100, true, 14))
+    devs.push(build_modern_virtio_pci_device(0x1AF4, 0x1053, 0x1AF4, 0x1053, 0x02, 0x80, 0x00, 0xD001_0000, 0x4000, 15))
     PciBus { config_addr: 0, devices: devs }
 }
 

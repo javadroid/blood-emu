@@ -16,6 +16,9 @@ pub struct BootRunStats {
     pub net_tx_frames: u64 = 0
     pub net_rx_frames: u64 = 0
     pub gpu_flushes: u64 = 0
+    pub vsock_tx: u64 = 0
+    pub vsock_rx: u64 = 0
+    pub props_served: u64 = 0
     pub irqs_injected: u64 = 0
     pub elapsed_ms: u64 = 0
     pub stop_reason: str = "unknown"
@@ -70,6 +73,42 @@ priv fn flush_live_serial(mut uart: hw.Uart16550) needs { std.sys.Stdio } {
     }
 }
 
+priv fn pump_window_events(
+    win_handle: u64,
+    part: u64,
+    mut mem: GuestMemory,
+    mut bus: hw.IoBus
+) -> bool needs { WhpxSys, display.WinDispSys } {
+    if display.WinDispSys.is_open(win_handle) == 0 {
+        return false
+    }
+    loop {
+        let raw = display.WinDispEventRaw {}
+        if display.WinDispSys.poll_event(win_handle, mut raw) == 0 { break }
+        if raw.kind == display.EVT_QUIT {
+            return false
+        }
+        if raw.kind == display.EVT_TOUCH_DOWN {
+            let ux = if raw.x < 0 { 0u32 } else { raw.x.to_u32() }
+            let uy = if raw.y < 0 { 0u32 } else { raw.y.to_u32() }
+            bus.push_touch_event(mut mem, part, 3, 0, ux) // EV_ABS ABS_X
+            bus.push_touch_event(mut mem, part, 3, 1, uy) // EV_ABS ABS_Y
+            bus.push_touch_event(mut mem, part, 1, 330, 1) // EV_KEY BTN_TOUCH down
+            bus.push_touch_event(mut mem, part, 0, 0, 0) // EV_SYN SYN_REPORT
+        } else if raw.kind == display.EVT_TOUCH_MOVE {
+            let ux = if raw.x < 0 { 0u32 } else { raw.x.to_u32() }
+            let uy = if raw.y < 0 { 0u32 } else { raw.y.to_u32() }
+            bus.push_touch_event(mut mem, part, 3, 0, ux)
+            bus.push_touch_event(mut mem, part, 3, 1, uy)
+            bus.push_touch_event(mut mem, part, 0, 0, 0)
+        } else if raw.kind == display.EVT_TOUCH_UP {
+            bus.push_touch_event(mut mem, part, 1, 330, 0) // EV_KEY BTN_TOUCH up
+            bus.push_touch_event(mut mem, part, 0, 0, 0)
+        }
+    }
+    true
+}
+
 priv fn run_vcpu_loop(
     part: u64,
     mut mem: GuestMemory,
@@ -77,10 +116,15 @@ priv fn run_vcpu_loop(
     max_exits: u64,
     timeout_ms: u64,
     stream_serial: bool,
-    stop_on_halt: bool
-) -> BootRunStats needs { WhpxSys, img.DiskSys, std.sys.Stdio } {
+    stop_on_halt: bool,
+    win_handle: u64
+) -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, std.sys.Stdio } {
     let stats = BootRunStats { serial_text: "" }
     let start_ms = WhpxSys.monotonic_ms()
+    let last_presented_flush: u64 = 0
+    if win_handle != 0 {
+        display.WinDispSys.present(win_handle, bus.fb.pixels.view_of(), bus.fb.width, bus.fb.height)
+    }
     let efer: u64 = 0x0D01
     let pat: u64 = 0x0007_0406_0007_0406
     let fs_base: u64 = 0
@@ -92,11 +136,22 @@ priv fn run_vcpu_loop(
             stats.stop_reason = "max_exits"
             break
         }
-        if timeout_ms > 0 && (stats.total_exits % 256) == 0 {
-            let elapsed = WhpxSys.monotonic_ms() - start_ms
-            if elapsed >= timeout_ms {
-                stats.stop_reason = "timeout"
-                break
+        if (stats.total_exits % 256) == 0 {
+            if timeout_ms > 0 {
+                let elapsed = WhpxSys.monotonic_ms() - start_ms
+                if elapsed >= timeout_ms {
+                    stats.stop_reason = "timeout"
+                    break
+                }
+            }
+            if win_handle != 0 {
+                if !pump_window_events(win_handle, part, mut mem, mut bus) {
+                    stats.stop_reason = "window_closed"
+                    break
+                }
+            }
+            if bus.pci_vsock.adb_tcp_listen != 0 {
+                bus.poll_adb_bridge(mut mem, part)
             }
         }
 
@@ -131,7 +186,7 @@ priv fn run_vcpu_loop(
                     bus.pio_out(port, size, value)
                     let _ = WhpxSys.vcpu_advance_rip(part, 0, rip + step_len)
                 }
-                if port >= 0xC000 && port < 0xC700 {
+                if port >= 0xC000 && port < 0xC800 {
                     bus.service_virtio_pci(mut mem, part)
                 }
                 if stream_serial {
@@ -160,8 +215,12 @@ priv fn run_vcpu_loop(
                 stats.last_gpa = gpa
                 let step_len = if inst_len > 0 { inst_len.to_u64() } else { 4 }
                 bus.mmio_write(gpa, size, value)
-                if gpa >= 0xD000_8000 && gpa < 0xD001_0000 {
+                if gpa >= 0xD000_8000 && gpa < 0xD001_4000 {
                     bus.service_virtio_modern(mut mem, part)
+                    if win_handle != 0 && bus.pci_gpu.flush_count != last_presented_flush {
+                        last_presented_flush = bus.pci_gpu.flush_count
+                        display.WinDispSys.present(win_handle, bus.fb.pixels.view_of(), bus.fb.width, bus.fb.height)
+                    }
                 }
                 let _ = WhpxSys.vcpu_advance_rip(part, 0, rip + step_len)
             }
@@ -229,15 +288,18 @@ priv fn run_vcpu_loop(
     stats.blk_write_sectors = bus.pci_blk0.disk.write_sectors + bus.pci_blk1.disk.write_sectors +
                               bus.pci_blk2.disk.write_sectors + bus.pci_blk3.disk.write_sectors
     stats.rng_bytes = bus.pci_rng.bytes_served
-    stats.hvc_bytes = bus.pci_con.tx_bytes
+    stats.hvc_bytes = bus.pci_con.tx_bytes + bus.pci_con1.tx_bytes
     stats.net_tx_frames = bus.pci_net.tx_frames
     stats.net_rx_frames = bus.pci_net.rx_frames_sent
     stats.gpu_flushes = bus.pci_gpu.flush_count
+    stats.vsock_tx = bus.pci_vsock.tx_packets
+    stats.vsock_rx = bus.pci_vsock.rx_packets
+    stats.props_served = bus.pci_vsock.props_served
     stats.irqs_injected = bus.irqs_injected
     stats
 }
 
-pub fn run_whpx_selftest() -> BootRunStats needs { WhpxSys, img.DiskSys, std.sys.Stdio } fails { arch.VmmError } {
+pub fn run_whpx_selftest() -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, std.sys.Stdio } fails { arch.VmmError } {
     if WhpxSys.is_present() == 0 {
         fail arch.VmmError.new("WHPX hypervisor is not present on this host")
     }
@@ -286,7 +348,7 @@ pub fn run_whpx_selftest() -> BootRunStats needs { WhpxSys, img.DiskSys, std.sys
     let empty_store = img.CowBlockStore.empty(16, 4096)
     let bus = hw.IoBus.new(412, 915, move empty_store)
     defer bus.close_disks()
-    run_vcpu_loop(part.raw(), mut mem, mut bus, 1000, 5000, false, true)
+    run_vcpu_loop(part.raw(), mut mem, mut bus, 1000, 5000, false, true, 0)
 }
 
 priv fn open_or_empty(image_dir: str, fname: str, label: str) -> img.FileCowDisk needs { img.DiskSys } {
@@ -317,8 +379,10 @@ pub fn boot_android_kernel(
     ram_mb: u64,
     timeout_ms: u64,
     extra_cmdline: str,
-    dump_fb_path: str
-) -> BootRunStats needs { WhpxSys, img.DiskSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
+    dump_fb_path: str,
+    show_window: bool,
+    adb_port: u16
+) -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
     if WhpxSys.is_present() == 0 {
         fail arch.VmmError.new("WHPX hypervisor is not present on this host")
     }
@@ -365,7 +429,7 @@ pub fn boot_android_kernel(
         }
     }
 
-    let base_cmd = "console=ttyS0,115200 earlyprintk=serial,0x3f8,115200 keep_bootcon printk.devkmsg=on loglevel=7 nokaslr no_timer_check acpi=noirq kfence.sample_interval=0 lpj=1000000 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.console=ttyS0 androidboot.hardwareegl=angle androidboot.opengles.version=196610 androidboot.qemu.cpuvulkan.version=4202496 androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:06.0${vb_suffix}"
+    let base_cmd = "console=ttyS0,115200 earlyprintk=serial,0x3f8,115200 keep_bootcon printk.devkmsg=on loglevel=7 nokaslr no_timer_check acpi=noirq kfence.sample_interval=0 lpj=1000000 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.console=ttyS0 androidboot.hardware.vulkan=pastel androidboot.hardware.gralloc=minigbm androidboot.hardware.egl=angle androidboot.hardwareegl=angle androidboot.opengles.version=196610 androidboot.qemu=1 androidboot.qemu.cpuvulkan.version=4202496 androidboot.qemu.vsync=60 androidboot.logcat=*:W androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:06.0${vb_suffix}"
     let cmdline = if extra_cmdline.is_empty() { base_cmd } else { "${base_cmd} ${extra_cmdline}" }
 
     let mem = GuestMemory.from_host(ram.raw_ptr(), ram_size)
@@ -380,11 +444,29 @@ pub fn boot_android_kernel(
     let wd = WhpxSys.watchdog_start(part.raw(), 0, timeout_ms, 0, 0)
     defer WhpxSys.watchdog_stop(wd)
 
-    let bus = hw.IoBus.new_with_disks(412, 915, move vda, move vdb, move vdc, move vdd)
+    let win_handle: u64 = if show_window {
+        let tb = std.bytes.of_str("blood-emu - Android 14 (480x856)")
+        let ct = Vec.with_capacity<u8>(tb.len() + 1)
+        for i in 0..tb.len() { ct.push(tb[i]) }
+        ct.push(0)
+        display.WinDispSys.open(ct.view_of(), 480, 856)
+    } else {
+        0
+    }
+    defer if win_handle != 0 { display.WinDispSys.close(win_handle) }
+
+    let bus = hw.IoBus.new_with_disks(480, 856, move vda, move vdb, move vdc, move vdd)
     defer bus.close_disks()
+    let adb_listen: u64 = if adb_port > 0 { hw.NetSys.listen_local(adb_port) } else { 0 }
+    bus.pci_vsock.adb_tcp_listen = adb_listen
+    defer if adb_listen != 0 { hw.NetSys.close(adb_listen) }
     bus.fb.draw_text(28, 36, "BLOOD-EMU ANDROID 14", 0xFF3D_DC84, 2)
     bus.fb.draw_text(28, 64, "WAITING FOR VIRTIO-GPU", 0xFFE6_EDF3, 2)
-    let stats = run_vcpu_loop(part.raw(), mut mem, mut bus, 2_000_000, timeout_ms, true, false)
+    let stats = run_vcpu_loop(part.raw(), mut mem, mut bus, 2_000_000, timeout_ms, true, false, win_handle)
+    if bus.pci_vsock.adb_tcp_client != 0 {
+        hw.NetSys.close(bus.pci_vsock.adb_tcp_client)
+        bus.pci_vsock.adb_tcp_client = 0
+    }
     if !dump_fb_path.is_empty() {
         bus.fb.write_ppm(dump_fb_path) catch { std.sys.IoError { .. } => () }
     }
@@ -394,7 +476,7 @@ pub fn boot_android_kernel(
 pub fn boot_guest_binary(
     guest_path: str,
     timeout_ms: u64
-) -> BootRunStats needs { WhpxSys, img.DiskSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
+) -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
     if WhpxSys.is_present() == 0 {
         fail arch.VmmError.new("WHPX hypervisor is not present on this host")
     }
@@ -437,5 +519,5 @@ pub fn boot_guest_binary(
     let empty_store = img.CowBlockStore.empty(64, 4096)
     let bus = hw.IoBus.new(412, 915, move empty_store)
     defer bus.close_disks()
-    run_vcpu_loop(part.raw(), mut mem, mut bus, 10_000, timeout_ms, true, true)
+    run_vcpu_loop(part.raw(), mut mem, mut bus, 10_000, timeout_ms, true, true, 0)
 }

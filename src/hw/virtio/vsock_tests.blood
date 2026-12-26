@@ -1,0 +1,51 @@
+namespace virtio
+
+priv fn make_test_vsock_pkt(src_port: u32, dst_port: u32, op: u16, payload: [u8]) -> Vec<u8> {
+    let pv = Vec.with_capacity<u8>(payload.len())
+    for i in 0..payload.len() { pv.push(payload[i]) }
+    let p = VsockPacket {
+        src_cid: VSOCK_GUEST_CID
+        dst_cid: VSOCK_HOST_CID
+        src_port
+        dst_port
+        op
+        payload: pv
+    }
+    encode_vsock_packet(p)
+}
+
+test "VirtioPciVsock exposes guest CID 3 and rejects ping port 5001 with RST" {
+    let vs = VirtioPciVsock.new(15)
+    assert vs.transport.read_mmio(MPCI_DEVICE_BASE, 4) == 3
+    let empty: [u8; 0] = []
+    let ping = make_test_vsock_pkt(40000, 5001, VSOCK_OP_REQUEST, empty[0..0])
+    vs.handle_tx_packet(ping.view_of())
+    assert vs.rx_queue.len() == 1
+    assert vs.rx_queue[0].op == VSOCK_OP_RST
+}
+
+test "VirtioPciVsock serves qemu-props boot-properties over port 5000" {
+    let vs = VirtioPciVsock.new(15)
+    let empty: [u8; 0] = []
+    let req = make_test_vsock_pkt(41000, VSOCK_RANCHU_PORT, VSOCK_OP_REQUEST, empty[0..0])
+    vs.handle_tx_packet(req.view_of())
+    assert vs.rx_queue.len() == 1 && vs.rx_queue[0].op == VSOCK_OP_RESPONSE
+    vs.rx_queue.clear()
+
+    let svc = std.bytes.of_str("pipe:qemud:boot-properties")
+    svc.push(0)
+    let open_pkt = make_test_vsock_pkt(41000, VSOCK_RANCHU_PORT, VSOCK_OP_RW, svc.view_of())
+    vs.handle_tx_packet(open_pkt.view_of())
+    vs.rx_queue.clear()
+
+    let list_cmd = std.bytes.of_str("0004list")
+    let list_pkt = make_test_vsock_pkt(41000, VSOCK_RANCHU_PORT, VSOCK_OP_RW, list_cmd.view_of())
+    vs.handle_tx_packet(list_pkt.view_of())
+    assert vs.props_served == 1
+    // First reply is CREDIT_UPDATE, followed by 5 prop frames + "0000"
+    assert vs.rx_queue.len() == 7
+    let first_prop = std.text.from_utf8_slice(vs.rx_queue[1].payload.view_of()) ?? ""
+    assert first_prop.contains("ro.sf.lcd_density") && first_prop.contains("240")
+    let term = std.text.from_utf8_slice(vs.rx_queue[6].payload.view_of()) ?? ""
+    assert term == "0000"
+}
