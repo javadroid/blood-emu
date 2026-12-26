@@ -51,7 +51,7 @@ blood build emu.main -o target\blood-android-emu.exe
 .\target\blood-android-emu.exe phase3-selftest
 .\target\blood-android-emu.exe build-image --out-dir target\blood-image
 .\target\blood-android-emu.exe boot-guest --guest target\blood-image\blood-guest.bin
-.\target\blood-android-emu.exe boot-kernel --image-dir "E:\Android\system-images\android-34\google_apis\x86_64" --ram-mb 512 --timeout-ms 8000
+.\target\blood-android-emu.exe boot-kernel --image-dir "%ANDROID_HOME%\system-images\android-34\google_apis\x86_64" --ram-mb 512 --timeout-ms 8000
 .\target\blood-android-emu.exe run-emu --apk target\blood-image\blood-demo.apk --window
 ```
 
