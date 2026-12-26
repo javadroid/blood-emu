@@ -1,0 +1,353 @@
+namespace virtio
+
+// VirtIO-PCI Legacy 0.9.5 I/O port offsets (relative to BAR0 base).
+pub const LPCI_HOST_FEATURES: u32 = 0x00
+pub const LPCI_GUEST_FEATURES: u32 = 0x04
+pub const LPCI_QUEUE_PFN: u32 = 0x08
+pub const LPCI_QUEUE_NUM: u32 = 0x0C
+pub const LPCI_QUEUE_SEL: u32 = 0x0E
+pub const LPCI_QUEUE_NOTIFY: u32 = 0x10
+pub const LPCI_STATUS: u32 = 0x12
+pub const LPCI_ISR: u32 = 0x13
+pub const LPCI_CONFIG: u32 = 0x14
+
+/// Single VirtIO-PCI Legacy split virtqueue (4 KiB aligned `used` ring).
+@derive(Copy)
+pub struct LegacyQueue {
+    pub num: u32
+    pub pfn: u32 = 0
+    pub desc_addr: u64 = 0
+    pub avail_addr: u64 = 0
+    pub used_addr: u64 = 0
+    pub last_avail_idx: u16 = 0
+}
+
+pub fn align_up_4k(addr: u64) -> u64 {
+    (addr + 4095) & (0xFFFF_FFFF_FFFF_FFFF ^ 4095)
+}
+
+pub fn LegacyQueue.set_pfn(mut q: LegacyQueue, pfn: u32) {
+    q.pfn = pfn
+    q.last_avail_idx = 0
+    if pfn == 0 {
+        q.desc_addr = 0
+        q.avail_addr = 0
+        q.used_addr = 0
+        return
+    }
+    let base = pfn.to_u64() * 4096
+    let qn = q.num.to_u64()
+    q.desc_addr = base
+    q.avail_addr = base + qn * 16
+    q.used_addr = align_up_4k(q.avail_addr + 6 + qn * 2)
+}
+
+/// VirtIO-PCI Legacy 0.9.5 common I/O register block.
+pub struct LegacyPciTransport {
+    pub host_features: u32
+    pub guest_features: u32 = 0
+    pub queue_sel: u16 = 0
+    pub status: u8 = 0
+    pub isr: u8 = 0
+    pub notify_pending: Option<u16> = .None
+    pub queues: Vec<LegacyQueue>
+    pub config: Vec<u8>
+}
+
+pub fn LegacyPciTransport.new(host_features: u32, num_queues: u32, qsize: u32, config_size: u64) -> LegacyPciTransport {
+    let qs: Vec<LegacyQueue> = []
+    for _i in 0..num_queues {
+        qs.push(LegacyQueue { num: qsize })
+    }
+    LegacyPciTransport {
+        host_features
+        queues: qs
+        config: Vec.filled<u8>(config_size, 0)
+    }
+}
+
+pub fn LegacyPciTransport.read_port(mut t: LegacyPciTransport, off: u32, size: u32) -> u32 {
+    if off == LPCI_HOST_FEATURES { return t.host_features }
+    if off == LPCI_GUEST_FEATURES { return t.guest_features }
+    if off == LPCI_QUEUE_PFN {
+        let qs = t.queue_sel.to_u64()
+        return if qs < t.queues.len() { t.queues[qs].pfn } else { 0 }
+    }
+    if off == LPCI_QUEUE_NUM {
+        let qs = t.queue_sel.to_u64()
+        return if qs < t.queues.len() { t.queues[qs].num } else { 0 }
+    }
+    if off == LPCI_QUEUE_SEL { return t.queue_sel.to_u32() }
+    if off == LPCI_STATUS { return t.status.to_u32() }
+    if off == LPCI_ISR {
+        let cur = t.isr.to_u32()
+        t.isr = 0 // Reading ISR clears it per VirtIO 0.9.5 spec
+        return cur
+    }
+    if off >= LPCI_CONFIG {
+        let c_off = (off - LPCI_CONFIG).to_u64()
+        let nbytes: u64 = if size == 1 || size == 2 || size == 4 { size.to_u64() } else { 1 }
+        let out: u32 = 0
+        for i in 0..nbytes {
+            if c_off + i < t.config.len() {
+                out |= t.config[c_off + i].to_u32() << (i.to_u32() * 8)
+            }
+        }
+        return out
+    }
+    0
+}
+
+pub fn LegacyPciTransport.write_port(mut t: LegacyPciTransport, off: u32, _size: u32, val: u32) {
+    if off == LPCI_GUEST_FEATURES { t.guest_features = val; return }
+    if off == LPCI_QUEUE_PFN {
+        let qs = t.queue_sel.to_u64()
+        if qs < t.queues.len() {
+            t.queues[qs].set_pfn(val)
+        }
+        return
+    }
+    if off == LPCI_QUEUE_SEL { t.queue_sel = (val & 0xFFFF).to_u16(); return }
+    if off == LPCI_QUEUE_NOTIFY { t.notify_pending = .Some((val & 0xFFFF).to_u16()); return }
+    if off == LPCI_STATUS {
+        let st = (val & 0xFF).to_u8()
+        t.status = st
+        if st == 0 {
+            t.isr = 0
+            t.notify_pending = .None
+            for q in mut t.queues {
+                q.pfn = 0
+                q.desc_addr = 0
+                q.avail_addr = 0
+                q.used_addr = 0
+                q.last_avail_idx = 0
+            }
+        }
+        return
+    }
+}
+
+priv fn read_legacy_chain_host(mem: vmm.GuestMemory, q: LegacyQueue, head: u16) -> Vec<VringDesc> needs { vmm.WhpxSys } fails { arch.VmmError } {
+    let chain: Vec<VringDesc> = []
+    let cur = head
+    let steps: u32 = 0
+    loop {
+        if steps >= q.num || q.num == 0 || cur.to_u32() >= q.num { break }
+        let off = q.desc_addr + cur.to_u64() * 16
+        let addr = mem.read_u64(off)?
+        let len = mem.read_u32(off + 8)?
+        let flags = mem.read_u16(off + 12)?
+        let next = mem.read_u16(off + 14)?
+        chain.push(VringDesc { addr, len, flags, next })
+        if (flags & VRING_DESC_F_NEXT) == 0 { break }
+        cur = next
+        steps += 1
+    }
+    chain
+}
+
+@overflow(wrap)
+priv fn pop_legacy_avail_host(mem: vmm.GuestMemory, mut q: LegacyQueue) -> Option<u16> needs { vmm.WhpxSys } fails { arch.VmmError } {
+    if q.pfn == 0 || q.num == 0 { return .None }
+    let avail_idx = mem.read_u16(q.avail_addr + 2)?
+    if avail_idx == q.last_avail_idx { return .None }
+    let slot = (q.last_avail_idx.to_u32() % q.num).to_u64()
+    let head = mem.read_u16(q.avail_addr + 4 + slot * 2)?
+    q.last_avail_idx += 1
+    .Some(head)
+}
+
+@overflow(wrap)
+priv fn push_legacy_used_host(mut mem: vmm.GuestMemory, q: LegacyQueue, head: u16, written: u32) needs { vmm.WhpxSys } fails { arch.VmmError } {
+    if q.pfn == 0 || q.num == 0 { return }
+    let used_idx = mem.read_u16(q.used_addr + 2)?
+    let slot = (used_idx.to_u32() % q.num).to_u64()
+    let elem = q.used_addr + 4 + slot * 8
+    mem.write_u32(elem, head.to_u32())?
+    mem.write_u32(elem + 4, written)?
+    mem.write_u16(q.used_addr + 2, used_idx + 1)?
+}
+
+/// File-backed VirtIO-PCI Legacy Block device (`vda`, `vdb`, `vdc`, `vdd`).
+pub struct VirtioPciBlk {
+    pub transport: LegacyPciTransport
+    pub disk: img.FileCowDisk
+    pub irq_gsi: u32
+}
+
+pub fn VirtioPciBlk.new(move disk: img.FileCowDisk, irq_gsi: u32) -> VirtioPciBlk {
+    let t = LegacyPciTransport.new(0, 1, 128, 16)
+    let sectors = disk.size_bytes / 512
+    for i in 0..8u64 {
+        t.config[i] = ((sectors >> (i * 8)) & 0xFF).to_u8()
+    }
+    VirtioPciBlk { transport: t, disk, irq_gsi }
+}
+
+pub fn VirtioPciBlk.process_host(
+    mut blk: VirtioPciBlk,
+    mut mem: vmm.GuestMemory
+) -> bool needs { vmm.WhpxSys, img.DiskSys } {
+    let fired = false
+    blk.transport.notify_pending = .None
+    if blk.transport.queues.is_empty() { return false }
+    loop {
+        let q = blk.transport.queues[0]
+        let head_opt = pop_legacy_avail_host(mem, mut q) catch { arch.VmmError { .. } => return fired }
+        blk.transport.queues[0] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_legacy_chain_host(mem, blk.transport.queues[0], head) catch {
+            arch.VmmError { .. } => break
+        }
+        let written: u32 = 0
+        if chain.len() >= 2 {
+            let hdr_addr = chain[0].addr
+            let req_type = mem.read_u32(hdr_addr) catch { arch.VmmError { .. } => BLK_T_FLUSH }
+            let sector = mem.read_u64(hdr_addr + 8) catch { arch.VmmError { .. } => 0 }
+            let status_desc = chain[chain.len() - 1]
+            let status: u8 = BLK_S_OK
+
+            if req_type == BLK_T_IN && chain.len() >= 3 {
+                let off = sector * 512
+                for di in 1..(chain.len() - 1) {
+                    let d = chain[di]
+                    let buf = blk.disk.read_range(off, d.len.to_u64())
+                    let _ = mem.write_bytes(d.addr, buf.view_of()) catch { arch.VmmError { .. } => status = BLK_S_IOERR }
+                    off += d.len.to_u64()
+                    written += d.len
+                }
+            } else if req_type == BLK_T_OUT && chain.len() >= 3 {
+                let off = sector * 512
+                for di in 1..(chain.len() - 1) {
+                    let d = chain[di]
+                    let data = mem.read_vec(d.addr, d.len.to_u64()) catch { arch.VmmError { .. } => [] }
+                    if data.len() > 0 {
+                        blk.disk.write_range(off, data.view_of())
+                    }
+                    off += d.len.to_u64()
+                }
+            } else if req_type == BLK_T_GET_ID && chain.len() >= 3 {
+                let d = chain[1]
+                let out = Vec.filled<u8>(d.len.to_u64(), 0)
+                let lb = std.bytes.of_str(blk.disk.label)
+                let n = if lb.len() < out.len() { lb.len() } else { out.len() }
+                for k in 0..n { out[k] = lb[k] }
+                let _ = mem.write_bytes(d.addr, out.view_of()) catch { arch.VmmError { .. } => status = BLK_S_IOERR }
+                written += d.len
+            }
+            let _ = mem.write_u8(status_desc.addr, status) catch { arch.VmmError { .. } => () }
+            written += 1
+        }
+        let _ = push_legacy_used_host(mut mem, blk.transport.queues[0], head, written) catch { arch.VmmError { .. } => () }
+        blk.transport.isr |= 1
+        fired = true
+    }
+    fired
+}
+
+/// VirtIO-PCI Legacy Console device (`hvc0`).
+pub struct VirtioPciConsole {
+    pub transport: LegacyPciTransport
+    pub tx_bytes: u64 = 0
+    pub irq_gsi: u32
+}
+
+pub fn VirtioPciConsole.new(irq_gsi: u32) -> VirtioPciConsole {
+    let t = LegacyPciTransport.new(0, 2, 64, 8)
+    t.config[0] = 80
+    t.config[2] = 24
+    VirtioPciConsole { transport: t, irq_gsi }
+}
+
+pub fn VirtioPciConsole.process_tx_host(
+    mut con: VirtioPciConsole,
+    mut mem: vmm.GuestMemory
+) -> bool needs { vmm.WhpxSys, std.sys.Stdio } {
+    let fired = false
+    con.transport.notify_pending = .None
+    if con.transport.queues.len() < 2 { return false }
+    loop {
+        let q = con.transport.queues[1]
+        let head_opt = pop_legacy_avail_host(mem, mut q) catch { arch.VmmError { .. } => return fired }
+        con.transport.queues[1] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_legacy_chain_host(mem, con.transport.queues[1], head) catch {
+            arch.VmmError { .. } => break
+        }
+        for i in 0..chain.len() {
+            let d = chain[i]
+            if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
+                let data = mem.read_vec(d.addr, d.len.to_u64()) catch { arch.VmmError { .. } => [] }
+                if data.len() > 0 {
+                    con.tx_bytes += data.len()
+                    std.sys.Stdio.write_out(data.view_of()) catch { std.sys.IoError { .. } => () }
+                }
+            }
+        }
+        let _ = push_legacy_used_host(mut mem, con.transport.queues[1], head, 0) catch { arch.VmmError { .. } => () }
+        con.transport.isr |= 1
+        fired = true
+    }
+    fired
+}
+
+/// VirtIO-PCI Legacy Entropy device (`virtio-rng`) preventing `/dev/urandom` boot stalls.
+pub struct VirtioPciRng {
+    pub transport: LegacyPciTransport
+    pub state: u64 = 0x5EED_CAFE_BABE_1234
+    pub bytes_served: u64 = 0
+    pub irq_gsi: u32
+}
+
+pub fn VirtioPciRng.new(irq_gsi: u32) -> VirtioPciRng {
+    VirtioPciRng {
+        transport: LegacyPciTransport.new(0, 1, 64, 4)
+        irq_gsi
+    }
+}
+
+@overflow(wrap)
+priv fn next_rng_byte(mut r: VirtioPciRng) -> u8 {
+    let x = r.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.state = x
+    (x & 0xFF).to_u8()
+}
+
+pub fn VirtioPciRng.process_host(
+    mut rng: VirtioPciRng,
+    mut mem: vmm.GuestMemory
+) -> bool needs { vmm.WhpxSys } {
+    let fired = false
+    rng.transport.notify_pending = .None
+    if rng.transport.queues.is_empty() { return false }
+    loop {
+        let q = rng.transport.queues[0]
+        let head_opt = pop_legacy_avail_host(mem, mut q) catch { arch.VmmError { .. } => return fired }
+        rng.transport.queues[0] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_legacy_chain_host(mem, rng.transport.queues[0], head) catch {
+            arch.VmmError { .. } => break
+        }
+        let written: u32 = 0
+        for i in 0..chain.len() {
+            let d = chain[i]
+            if (d.flags & VRING_DESC_F_WRITE) != 0 && d.len > 0 {
+                let buf = Vec.with_capacity<u8>(d.len.to_u64())
+                for _k in 0..d.len { buf.push(next_rng_byte(mut rng)) }
+                let _ = mem.write_bytes(d.addr, buf.view_of()) catch { arch.VmmError { .. } => () }
+                written += d.len
+                rng.bytes_served += d.len.to_u64()
+            }
+        }
+        let _ = push_legacy_used_host(mut mem, rng.transport.queues[0], head, written) catch { arch.VmmError { .. } => () }
+        rng.transport.isr |= 1
+        fired = true
+    }
+    fired
+}

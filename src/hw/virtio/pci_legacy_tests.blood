@@ -1,0 +1,20 @@
+namespace virtio
+
+test "LegacyPciTransport configures QUEUE_PFN, aligns used ring, and clears ISR on read" {
+    let t = LegacyPciTransport.new(0x0001, 1, 128, 16)
+    assert t.read_port(LPCI_HOST_FEATURES, 4) == 0x0001
+    assert t.read_port(LPCI_QUEUE_NUM, 2) == 128
+
+    t.write_port(LPCI_QUEUE_PFN, 4, 2) // base = 0x2000
+    assert t.queues[0].desc_addr == 0x2000
+    assert t.queues[0].avail_addr == 0x2000 + 128 * 16
+    assert (t.queues[0].used_addr % 4096) == 0
+    assert t.queues[0].used_addr >= t.queues[0].avail_addr + 6 + 128 * 2
+
+    t.isr = 1
+    assert t.read_port(LPCI_ISR, 1) == 1
+    assert t.read_port(LPCI_ISR, 1) == 0
+
+    t.write_port(LPCI_STATUS, 1, 0) // reset
+    assert t.queues[0].pfn == 0
+}

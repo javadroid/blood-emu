@@ -9,6 +9,11 @@ pub struct BootRunStats {
     pub cpuid_exits: u64 = 0
     pub msr_exits: u64 = 0
     pub serial_bytes: u64 = 0
+    pub blk_read_sectors: u64 = 0
+    pub blk_write_sectors: u64 = 0
+    pub rng_bytes: u64 = 0
+    pub hvc_bytes: u64 = 0
+    pub irqs_injected: u64 = 0
     pub elapsed_ms: u64 = 0
     pub stop_reason: str = "unknown"
     pub last_rip: u64 = 0
@@ -19,21 +24,16 @@ priv fn pack_fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
     a.to_u32() | (b.to_u32() << 8) | (c.to_u32() << 16) | (d.to_u32() << 24)
 }
 
-/// Handle virtualized CPUID leaves cleanly so Linux/Android boots without faulting
-/// on unsupported host extensions.
 priv fn handle_cpuid(leaf: u32, def_eax: u32, def_ebx: u32, def_ecx: u32, def_edx: u32) -> (u32, u32, u32, u32) {
     if leaf == 0x0000_0001 {
-        // Advertise hypervisor present (ECX bit 31) and mask x2APIC/TSC-deadline/MONITOR/MWAIT
         let ecx = (def_ecx | 0x8000_0000) & (0xFFFF_FFFF ^ 0x0120_0008)
         let edx = def_edx | 0x0000_0211 // APIC | TSC | MSR
         return (def_eax, def_ebx, ecx, edx)
     }
     if leaf == 0x0000_0015 {
-        // TSC / crystal clock ratio so Linux bypasses slow PIT calibration
         return (2, 200, 24_000_000, 0)
     }
     if leaf == 0x4000_0000 {
-        // Hypervisor vendor ID: "BloodVMM\0\0\0\0"
         return (
             0x4000_0001,
             pack_fourcc('B', 'l', 'o', 'o'),
@@ -47,12 +47,11 @@ priv fn handle_cpuid(leaf: u32, def_eax: u32, def_ebx: u32, def_ecx: u32, def_ed
     (def_eax, def_ebx, def_ecx, def_edx)
 }
 
-/// Track MSR writes/reads for common Linux x86-64 boot MSRs.
 priv fn read_msr(msr: u32, efer: u64, fs_base: u64, gs_base: u64, kernel_gs_base: u64, pat: u64) -> u64 {
-    if msr == 0x0000_001B { return LAPIC_ADDR | 0x0900 } // IA32_APIC_BASE: BSP | enabled
-    if msr == 0x0000_01A0 { return 0x0000_0001 }        // IA32_MISC_ENABLE
-    if msr == 0x0000_0277 { return pat }                // IA32_PAT
-    if msr == 0xC000_0080 { return efer }               // IA32_EFER
+    if msr == 0x0000_001B { return LAPIC_ADDR | 0x0900 }
+    if msr == 0x0000_01A0 { return 0x0000_0001 }
+    if msr == 0x0000_0277 { return pat }
+    if msr == 0xC000_0080 { return efer }
     if msr == 0xC000_0100 { return fs_base }
     if msr == 0xC000_0101 { return gs_base }
     if msr == 0xC000_0102 { return kernel_gs_base }
@@ -68,15 +67,15 @@ priv fn flush_live_serial(mut uart: hw.Uart16550) needs { std.sys.Stdio } {
     }
 }
 
-/// Core WHPX VCPU execution loop shared by the self-test and Android kernel boot.
 priv fn run_vcpu_loop(
     part: u64,
     mut mem: GuestMemory,
     mut bus: hw.IoBus,
     max_exits: u64,
     timeout_ms: u64,
-    stream_serial: bool
-) -> BootRunStats needs { WhpxSys, std.sys.Stdio } {
+    stream_serial: bool,
+    stop_on_halt: bool
+) -> BootRunStats needs { WhpxSys, img.DiskSys, std.sys.Stdio } {
     let stats = BootRunStats { serial_text: "" }
     let start_ms = WhpxSys.monotonic_ms()
     let efer: u64 = 0x0D01
@@ -128,6 +127,9 @@ priv fn run_vcpu_loop(
                 } else {
                     bus.pio_out(port, size, value)
                     let _ = WhpxSys.vcpu_advance_rip(part, 0, rip + step_len)
+                }
+                if port >= 0xC000 && port < 0xC600 {
+                    bus.service_virtio_pci(mut mem, part)
                 }
                 if stream_serial {
                     flush_live_serial(mut bus.uart)
@@ -181,7 +183,11 @@ priv fn run_vcpu_loop(
             }
             .Halt { rip } => {
                 stats.last_rip = rip
-                stats.stop_reason = "halt"
+                if stop_on_halt {
+                    stats.stop_reason = "halt"
+                    break
+                }
+                stats.stop_reason = "halt_idle"
                 break
             }
             .Exception { vector, code, rip, .. } => {
@@ -190,7 +196,7 @@ priv fn run_vcpu_loop(
                 break
             }
             .Canceled => {
-                stats.stop_reason = "canceled"
+                stats.stop_reason = "timeout"
                 break
             }
             .Unrecoverable { code, rip } => {
@@ -212,12 +218,17 @@ priv fn run_vcpu_loop(
     stats.elapsed_ms = WhpxSys.monotonic_ms() - start_ms
     stats.serial_bytes = bus.uart.tx_count
     stats.serial_text = bus.uart.tx_text_lossy()
+    stats.blk_read_sectors = bus.pci_blk0.disk.read_sectors + bus.pci_blk1.disk.read_sectors +
+                             bus.pci_blk2.disk.read_sectors + bus.pci_blk3.disk.read_sectors
+    stats.blk_write_sectors = bus.pci_blk0.disk.write_sectors + bus.pci_blk1.disk.write_sectors +
+                              bus.pci_blk2.disk.write_sectors + bus.pci_blk3.disk.write_sectors
+    stats.rng_bytes = bus.pci_rng.bytes_served
+    stats.hvc_bytes = bus.pci_con.tx_bytes
+    stats.irqs_injected = bus.irqs_injected
     stats
 }
 
-/// Real hardware WHPX self-test: boots a 64-bit guest code payload at `0x10000`
-/// that writes `"HELLO FROM BLOOD WHPX\n"` byte-by-byte to COM1 (`0x3F8`) and executes `HLT`.
-pub fn run_whpx_selftest() -> BootRunStats needs { WhpxSys, std.sys.Stdio } fails { arch.VmmError } {
+pub fn run_whpx_selftest() -> BootRunStats needs { WhpxSys, img.DiskSys, std.sys.Stdio } fails { arch.VmmError } {
     if WhpxSys.is_present() == 0 {
         fail arch.VmmError.new("WHPX hypervisor is not present on this host")
     }
@@ -240,19 +251,6 @@ pub fn run_whpx_selftest() -> BootRunStats needs { WhpxSys, std.sys.Stdio } fail
     let mem = GuestMemory.from_host(ram.raw_ptr(), ram_size)
     install_firmware_tables(mut mem)?
 
-    // Hand-assembled 64-bit x86-64 guest program at 0x10000:
-    //   BA F8 03 00 00       mov edx, 0x3F8      ; COM1 port
-    //   48 BE 20 00 01 00    mov rsi, 0x10020    ; message address
-    //        00 00 00 00
-    // loop:
-    //   8A 06                mov al, [rsi]
-    //   84 C0                test al, al
-    //   74 05                jz done
-    //   EE                   out dx, al
-    //   48 FF C6             inc rsi
-    //   EB F5                jmp loop
-    // done:
-    //   F4                   hlt
     let code: [u8; 25] = [
         0xBA, 0xF8, 0x03, 0x00, 0x00,
         0x48, 0xBE, 0x20, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -278,17 +276,26 @@ pub fn run_whpx_selftest() -> BootRunStats needs { WhpxSys, std.sys.Stdio } fail
 
     let empty_store = img.CowBlockStore.empty(16, 4096)
     let bus = hw.IoBus.new(412, 915, move empty_store)
-    run_vcpu_loop(part.raw(), mut mem, mut bus, 1000, 5000, false)
+    defer bus.close_disks()
+    run_vcpu_loop(part.raw(), mut mem, mut bus, 1000, 5000, false, true)
 }
 
-/// Boot a real Linux/Android x86-64 `bzImage` (`kernel-ranchu`) and optional `ramdisk.img`
-/// directly in 64-bit long mode under WHPX with COM1 serial logging & VirtIO-MMIO devices.
+priv fn open_or_empty(image_dir: str, fname: str, label: str) -> img.FileCowDisk needs { img.DiskSys } {
+    let p = std.path.join(image_dir, fname)
+    img.FileCowDisk.open(p, label) catch {
+        arch.VmmError { .. } => img.FileCowDisk.empty(0, label)
+    }
+}
+
+/// Boot real Android 14 `kernel-ranchu` + `ramdisk.img` with file-backed `system.img`,
+/// `vendor.img`, `userdata.img`, `encryptionkey.img` attached via VirtIO-PCI Legacy I/O
+/// (`00:01.0`..`00:06.0`), ACPI MADT + 24-entry IOAPIC, and WHPX hardware Local APIC timer.
 pub fn boot_android_kernel(
     image_dir: str,
     ram_mb: u64,
     timeout_ms: u64,
     extra_cmdline: str
-) -> BootRunStats needs { WhpxSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
+) -> BootRunStats needs { WhpxSys, img.DiskSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
     if WhpxSys.is_present() == 0 {
         fail arch.VmmError.new("WHPX hypervisor is not present on this host")
     }
@@ -307,7 +314,7 @@ pub fn boot_android_kernel(
     let ram = HostRam.alloc(ram_size)?
     defer ram.free()
 
-    let part = WhpxPartition.open(1, false)?
+    let part = WhpxPartition.open(1, true)?
     defer part.close()
 
     let map_rc = WhpxSys.map_gpa(part.raw(), ram.raw_ptr(), 0, ram_size, MAP_RWX)
@@ -319,7 +326,23 @@ pub fn boot_android_kernel(
         fail arch.VmmError.new("WHvCreateVirtualProcessor failed (HRESULT=${vc_rc})")
     }
 
-    let base_cmd = "console=ttyS0,115200 earlyprintk=serial,0x3f8,115200 keep_bootcon nokaslr noapic kfence.sample_interval=0 acpi=off printk.devkmsg=on loglevel=7 androidboot.console=ttyS0 lpj=1000000 androidboot.hardware=ranchu androidboot.selinux=permissive virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:8 virtio_mmio.device=4K@0xd0004000:9"
+    // Open Android disk images read-only with 4 KiB CoW overlays (zero full-file RAM load)
+    let vda = open_or_empty(image_dir, "system.img", "android-system")
+    let vdb = open_or_empty(image_dir, "vendor.img", "android-vendor")
+    let vdc = open_or_empty(image_dir, "userdata.img", "android-userdata")
+    let vdd = open_or_empty(image_dir, "encryptionkey.img", "android-metadata")
+
+    let vb_suffix = ""
+    let vb_path = std.path.join(image_dir, "VerifiedBootParams.textproto")
+    if (std.sys.Fs.exists(vb_path) ?? false) {
+        let vb_txt = std.sys.Fs.read_text(vb_path) ?? ""
+        let params = img.parse_verified_boot_params(vb_txt)
+        for i in 0..params.len() {
+            vb_suffix = "${vb_suffix} ${params[i]}"
+        }
+    }
+
+    let base_cmd = "console=ttyS0,115200 earlyprintk=serial,0x3f8,115200 keep_bootcon printk.devkmsg=on loglevel=7 nokaslr no_timer_check acpi=noirq kfence.sample_interval=0 lpj=1000000 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.console=ttyS0 androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:06.0${vb_suffix}"
     let cmdline = if extra_cmdline.is_empty() { base_cmd } else { "${base_cmd} ${extra_cmdline}" }
 
     let mem = GuestMemory.from_host(ram.raw_ptr(), ram_size)
@@ -330,20 +353,19 @@ pub fn boot_android_kernel(
         fail arch.VmmError.new("WHvSetVirtualProcessorRegisters failed (HRESULT=${sr_rc})")
     }
 
+    // Watchdog cancels on timeout_ms (and keeps periodic LAPIC timer safe)
     let wd = WhpxSys.watchdog_start(part.raw(), 0, timeout_ms, 0, 0)
     defer WhpxSys.watchdog_stop(wd)
 
-    let empty_store = img.CowBlockStore.empty(64, 4096)
-    let bus = hw.IoBus.new(412, 915, move empty_store)
-    run_vcpu_loop(part.raw(), mut mem, mut bus, 200_000, timeout_ms, true)
+    let bus = hw.IoBus.new_with_disks(412, 915, move vda, move vdb, move vdc, move vdd)
+    defer bus.close_disks()
+    run_vcpu_loop(part.raw(), mut mem, mut bus, 2_000_000, timeout_ms, true, false)
 }
 
-/// Boot a raw 64-bit guest OS binary (loaded at GPA `0x10000`) directly on WHPX
-/// with full `IoBus` + VirtIO-MMIO slots attached.
 pub fn boot_guest_binary(
     guest_path: str,
     timeout_ms: u64
-) -> BootRunStats needs { WhpxSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
+) -> BootRunStats needs { WhpxSys, img.DiskSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
     if WhpxSys.is_present() == 0 {
         fail arch.VmmError.new("WHPX hypervisor is not present on this host")
     }
@@ -385,5 +407,6 @@ pub fn boot_guest_binary(
 
     let empty_store = img.CowBlockStore.empty(64, 4096)
     let bus = hw.IoBus.new(412, 915, move empty_store)
-    run_vcpu_loop(part.raw(), mut mem, mut bus, 10_000, timeout_ms, true)
+    defer bus.close_disks()
+    run_vcpu_loop(part.raw(), mut mem, mut bus, 10_000, timeout_ms, true, true)
 }

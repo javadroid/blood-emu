@@ -1,0 +1,123 @@
+namespace img
+
+/// Foreign interface to `c/disk_shim.c` (read-only Win32 random-access disk I/O).
+pub extern service DiskSys {
+    fn open_ro(@ptr path: [u8], mut out_size: u64) -> u64 = "disk_open_ro";
+    fn read(handle: u64, offset: u64, @ptr mut dst: [u8], len: u64) -> i32 = "disk_read";
+    fn close(handle: u64) = "disk_close";
+}
+
+/// Multi-GB read-only file-backed virtual disk with a 4 KiB Copy-on-Write (CoW)
+/// memory overlay so host Android SDK image files are never mutated and never loaded into RAM.
+pub struct FileCowDisk {
+    pub handle: u64 = 0
+    pub size_bytes: u64 = 0
+    pub block_size: u64 = 4096
+    pub dirty_blocks: Map<u64, Vec<u8>>
+    pub read_sectors: u64 = 0
+    pub write_sectors: u64 = 0
+    pub label: str = ""
+}
+
+pub fn FileCowDisk.empty(size_bytes: u64, label: str) -> FileCowDisk {
+    FileCowDisk {
+        handle: 0
+        size_bytes
+        dirty_blocks: Map.new()
+        label: label.clone()
+    }
+}
+
+pub fn FileCowDisk.open(path: str, label: str) -> FileCowDisk needs { DiskSys } fails { arch.VmmError } {
+    let pb = std.bytes.of_str(path)
+    let cpath = Vec.with_capacity<u8>(pb.len() + 1)
+    for i in 0..pb.len() { cpath.push(pb[i]) }
+    cpath.push(0)
+    let sz: u64 = 0
+    let h = DiskSys.open_ro(cpath.view_of(), mut sz)
+    if h == 0 {
+        fail arch.VmmError.new("failed to open disk image: ${path}")
+    }
+    FileCowDisk {
+        handle: h
+        size_bytes: sz
+        dirty_blocks: Map.new()
+        label: label.clone()
+    }
+}
+
+pub fn FileCowDisk.read_range(mut d: FileCowDisk, offset: u64, len: u64) -> Vec<u8> needs { DiskSys } {
+    let out = Vec.filled<u8>(len, 0)
+    if len == 0 || d.block_size == 0 { return out }
+    d.read_sectors += (len + 511) / 512
+
+    // Fast path: read base range directly from host file if open
+    if d.handle != 0 && offset < d.size_bytes {
+        let avail = d.size_bytes - offset
+        let to_read = if len < avail { len } else { avail }
+        if to_read > 0 {
+            let _ = DiskSys.read(d.handle, offset, mut out.slice_mut(0, to_read), to_read)
+        }
+    }
+
+    // Overlay any dirty 4 KiB CoW blocks
+    if d.dirty_blocks.len() > 0 {
+        let bs = d.block_size
+        let end = offset + len
+        let start_blk = offset / bs
+        let last_blk = (end - 1) / bs
+        for blk in start_blk..=last_blk {
+            if d.dirty_blocks.get_view(blk) is .Some(db) {
+                let b_start = blk * bs
+                let lo = if b_start > offset { b_start } else { offset }
+                let b_end = b_start + bs
+                let hi = if b_end < end { b_end } else { end }
+                for p in lo..hi {
+                    out[p - offset] = db[p - b_start]
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn FileCowDisk.write_range(mut d: FileCowDisk, offset: u64, data: [u8]) needs { DiskSys } {
+    let len = data.len()
+    if len == 0 || d.block_size == 0 { return }
+    d.write_sectors += (len + 511) / 512
+
+    let bs = d.block_size
+    let end = offset + len
+    let start_blk = offset / bs
+    let last_blk = (end - 1) / bs
+    for blk in start_blk..=last_blk {
+        let b_start = blk * bs
+        let lo = if b_start > offset { b_start } else { offset }
+        let b_end = b_start + bs
+        let hi = if b_end < end { b_end } else { end }
+        let block_buf = if d.dirty_blocks.get_view(blk) is .Some(existing) {
+            let tmp = Vec.with_capacity<u8>(bs)
+            for i in 0..bs { tmp.push(existing[i]) }
+            tmp
+        } else {
+            let tmp = Vec.filled<u8>(bs, 0)
+            if d.handle != 0 && b_start < d.size_bytes {
+                let avail = d.size_bytes - b_start
+                let to_read = if bs < avail { bs } else { avail }
+                let _ = DiskSys.read(d.handle, b_start, mut tmp.slice_mut(0, to_read), to_read)
+            }
+            tmp
+        }
+        for p in lo..hi {
+            block_buf[p - b_start] = data[p - offset]
+        }
+        d.dirty_blocks.insert(blk, move block_buf)
+    }
+}
+
+pub fn FileCowDisk.close(mut d: FileCowDisk) needs { DiskSys } {
+    if d.handle != 0 {
+        DiskSys.close(d.handle)
+        d.handle = 0
+    }
+}

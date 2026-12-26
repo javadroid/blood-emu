@@ -52,6 +52,19 @@ test "build_acpi_tables produces valid zero checksums" {
     assert madt[0] == 'A' && madt[1] == 'P' && madt[2] == 'I' && madt[3] == 'C'
 }
 
+test "build_mp_tables produces valid zero checksums and PCI INT routing" {
+    let (mpf, pcmp) = build_mp_tables()
+    assert mpf.len() == 16
+    assert sum_bytes(mpf.view_of()) == 0
+    assert sum_bytes(pcmp.view_of()) == 0
+    assert mpf[0] == '_' && mpf[1] == 'M' && mpf[2] == 'P' && mpf[3] == '_'
+    assert pcmp[0] == 'P' && pcmp[1] == 'C' && pcmp[2] == 'M' && pcmp[3] == 'P'
+    // First PCI Type 3 entry starts after: 44 hdr + 20 cpu + 8 pci + 8 isa + 8 ioapic + 16 isa_irqs = 104
+    assert pcmp[104] == 3 && pcmp[108] == 0 && pcmp[109] == 4 && pcmp[111] == 16
+    // 9th PCI entry (slot 9, offset 104 + 8*8 = 168) routes INT A# to pin 11
+    assert pcmp[168] == 3 && pcmp[172] == 0 && pcmp[173] == 36 && pcmp[175] == 11
+}
+
 test "build_boot_params sets loader, ramdisk, cmdline, and e820" {
     let fake_k = Vec.filled<u8>(0x300, 0)
     fake_k[0x202] = 'H'; fake_k[0x203] = 'd'; fake_k[0x204] = 'r'; fake_k[0x205] = 'S'

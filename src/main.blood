@@ -61,7 +61,7 @@ priv fn cmd_probe() -> u8 needs { vmm.WhpxSys, std.sys.Stdio, std.sys.Env, std.s
     0
 }
 
-priv fn cmd_selftest() -> u8 needs { vmm.WhpxSys, std.sys.Stdio } {
+priv fn cmd_selftest() -> u8 needs { vmm.WhpxSys, img.DiskSys, std.sys.Stdio } {
     println("Running live WHPX 64-bit guest self-test...")
     let stats = vmm.run_whpx_selftest() catch {
         arch.VmmError { msg } => {
@@ -147,12 +147,12 @@ priv fn cmd_phase3_selftest() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let store = img.CowBlockStore.empty(16, 4096)
     let bus = hw.IoBus.new(412, 915, move store)
 
-    // 1. PCI Type 1 Host Bridge + VirtIO/Goldfish devices + BAR0 probe
+    // 1. PCI Type 1 Host Bridge + VirtIO-PCI Legacy devices + Goldfish Pipe
     bus.pio_out(hw.PCI_ADDR_PORT, 4, 0x8000_0000)
     let host_id = bus.pio_in(hw.PCI_DATA_PORT, 4)
-    bus.pio_out(hw.PCI_ADDR_PORT, 4, 0x8000_0000 | (5u64 << 11))
+    bus.pio_out(hw.PCI_ADDR_PORT, 4, 0x8000_0000 | (8u64 << 11))
     let net_id = bus.pio_in(hw.PCI_DATA_PORT, 4)
-    bus.pio_out(hw.PCI_ADDR_PORT, 4, 0x8000_0000 | (6u64 << 11))
+    bus.pio_out(hw.PCI_ADDR_PORT, 4, 0x8000_0000 | (9u64 << 11))
     let gp_id = bus.pio_in(hw.PCI_DATA_PORT, 4)
     let pci_ok = host_id == 0x1237_8086 && net_id == 0x1000_1AF4 && gp_id == 0x1110_1AF4
 
@@ -240,7 +240,7 @@ priv fn cmd_build_image(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     0
 }
 
-priv fn cmd_boot_guest(args: [str]) -> u8 needs { vmm.WhpxSys, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_boot_guest(args: [str]) -> u8 needs { vmm.WhpxSys, img.DiskSys, std.sys.Fs, std.sys.Stdio } {
     let gpath = flag_value(args, "--guest") ?? "target\\blood-image\\blood-guest.bin"
     let timeout_ms: u64 = if flag_value(args, "--timeout-ms") is .Some(s) {
         std.num.parse_u64(s) ?? 5000
@@ -317,7 +317,7 @@ priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.s
     0
 }
 
-priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, img.DiskSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let dir_opt = flag_value(args, "--image-dir")
     let dir = if dir_opt is .Some(d) {
         d
@@ -358,6 +358,8 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, std.sys.Stdio, s
     println("  stop_reason  : ${stats.stop_reason}")
     println("  total_exits  : ${stats.total_exits} (io=${stats.io_exits}, mmio=${stats.mmio_exits}, cpuid=${stats.cpuid_exits}, msr=${stats.msr_exits})")
     println("  serial_bytes : ${stats.serial_bytes}")
+    println("  blk_io       : read=${stats.blk_read_sectors} write=${stats.blk_write_sectors} sectors")
+    println("  rng_hvc_irq  : rng=${stats.rng_bytes}B hvc=${stats.hvc_bytes}B irqs=${stats.irqs_injected}")
     println("  elapsed_ms   : ${stats.elapsed_ms}")
     println("  last_rip     : ${stats.last_rip}")
     println("  last_gpa     : ${stats.last_gpa}")
@@ -679,11 +681,10 @@ priv fn print_usage() needs { std.sys.Stdio } {
     println("  blood-android-emu inspect-image [--image-dir <path>]")
     println("  blood-android-emu boot-kernel [--image-dir <path>] [--ram-mb 512] [--timeout-ms 8000]")
     println("  blood-android-emu run-emu [--demo | --dex <file> | --apk <file>] [--window | --headless <out.ppm>]")
-    println("  blood-android-emu run-app [--project <dir> | --apk <file>] [--avd BloodPhone] [--skip-build]")
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    provide { vmm.WhpxSys, display.WinDispSys } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    provide { vmm.WhpxSys, display.WinDispSys, img.DiskSys } {
         let args = std.os.args()
         if args.is_empty() {
             return cmd_probe()
@@ -699,12 +700,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         if sub == "inspect-image" { return cmd_inspect(rest) }
         if sub == "boot-kernel" { return cmd_boot_kernel(rest) }
         if sub == "run-emu" { return cmd_run_emu(rest) }
-        if sub == "run-app" {
-            let target = flag_value(rest, "--project") ?? (flag_value(rest, "--apk") ?? ".")
-            let avd = flag_value(rest, "--avd") ?? "BloodPhone"
-            let skip = has_flag(rest, "--skip-build")
-            return run_host_app(target, avd, skip)
-        }
         print_usage()
         0
     }

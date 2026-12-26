@@ -34,6 +34,7 @@ pub extern service WhpxSys {
     fn vcpu_complete_cpuid(part: u64, vp: u32, rip_next: u64, eax: u32, ebx: u32, ecx: u32, edx: u32) -> i32 = "whpx_vcpu_complete_cpuid";
     fn vcpu_complete_msr_read(part: u64, vp: u32, rip_next: u64, val: u64) -> i32 = "whpx_vcpu_complete_msr_read";
     fn request_irq(part: u64, vector: u32, dest_apic: u32) -> i32 = "whpx_request_irq";
+    fn request_irq_ex(part: u64, vector: u32, dest: u32, is_logical: u32, is_level: u32) -> i32 = "whpx_request_irq_ex";
     fn watchdog_start(part: u64, vp: u32, timeout_ms: u64, irq_vector: u32, irq_period_ms: u32) -> u64 = "whpx_watchdog_start";
     fn watchdog_stop(wd: u64) = "whpx_watchdog_stop";
 }

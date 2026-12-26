@@ -120,6 +120,7 @@ int32_t whpx_vcpu_complete_mmio_read(uint64_t part, uint32_t vp, uint64_t rip_ne
 int32_t whpx_vcpu_complete_cpuid(uint64_t part, uint32_t vp, uint64_t rip_next, uint32_t eax, uint32_t ebx, uint32_t ecx, uint32_t edx);
 int32_t whpx_vcpu_complete_msr_read(uint64_t part, uint32_t vp, uint64_t rip_next, uint64_t val);
 int32_t whpx_request_irq(uint64_t part, uint32_t vector, uint32_t dest_apic);
+int32_t whpx_request_irq_ex(uint64_t part, uint32_t vector, uint32_t dest, uint32_t is_logical, uint32_t is_level);
 uint64_t whpx_watchdog_start(uint64_t part, uint32_t vp, uint64_t timeout_ms, uint32_t irq_vector, uint32_t irq_period_ms);
 void whpx_watchdog_stop(uint64_t wd);
 

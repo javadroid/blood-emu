@@ -614,18 +614,22 @@ int32_t whpx_vcpu_complete_msr_read(uint64_t part, uint32_t vp, uint64_t rip_nex
     return FAILED(hr) ? (int32_t)hr : 0;
 }
 
-int32_t whpx_request_irq(uint64_t part, uint32_t vector, uint32_t dest_apic) {
+int32_t whpx_request_irq_ex(uint64_t part, uint32_t vector, uint32_t dest, uint32_t is_logical, uint32_t is_level) {
     if (part == 0) return -1;
     WHV_INTERRUPT_CONTROL ctrl;
     memset(&ctrl, 0, sizeof(ctrl));
     ctrl.Type = WHvX64InterruptTypeFixed;
-    ctrl.DestinationMode = WHvX64InterruptDestinationModePhysical;
-    ctrl.TriggerMode = WHvX64InterruptTriggerModeEdge;
-    ctrl.Destination = dest_apic;
+    ctrl.DestinationMode = is_logical ? WHvX64InterruptDestinationModeLogical : WHvX64InterruptDestinationModePhysical;
+    ctrl.TriggerMode = is_level ? WHvX64InterruptTriggerModeLevel : WHvX64InterruptTriggerModeEdge;
+    ctrl.Destination = dest;
     ctrl.Vector = vector;
     HRESULT hr = WHvRequestInterrupt((WHV_PARTITION_HANDLE)(uintptr_t)part, &ctrl, sizeof(ctrl));
     g_last_hr = (int32_t)hr;
     return FAILED(hr) ? (int32_t)hr : 0;
+}
+
+int32_t whpx_request_irq(uint64_t part, uint32_t vector, uint32_t dest_apic) {
+    return whpx_request_irq_ex(part, vector, dest_apic, 0, 0);
 }
 
 typedef struct WhpxWatchdog {

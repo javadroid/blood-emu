@@ -11,6 +11,8 @@ pub const CMDLINE_ADDR: u64 = 0x0002_0000
 pub const ACPI_RSDP_ADDR: u64 = 0x000E_0000
 pub const ACPI_RSDT_ADDR: u64 = 0x000E_0100
 pub const ACPI_MADT_ADDR: u64 = 0x000E_0200
+pub const MP_FLOAT_ADDR: u64 = 0x000F_0000
+pub const MP_TABLE_ADDR: u64 = 0x000F_0100
 pub const KERNEL_DEFAULT_ADDR: u64 = 0x0100_0000
 pub const RAMDISK_ADDR: u64 = 0x0800_0000
 pub const LAPIC_ADDR: u64 = 0xFEE0_0000
@@ -289,7 +291,96 @@ pub fn initial_long_mode_regs(entry_rip: u64, rsi_boot_params: u64, rsp: u64) ->
     }
 }
 
-/// Load page tables, GDT, and ACPI tables into guest RAM via `WhpxSys`.
+/// Build Intel MP Specification 1.4 Floating Pointer (`_MP_`) and Configuration Table (`PCMP`)
+/// declaring CPU 0, PCI bus 0, ISA bus 1, IOAPIC 1 (`0xFEC0_0000`), ISA COM1/PIT IRQs, and
+/// PCI INT A# routing for slots `00:01.0`..`00:08.0` -> IOAPIC pins `16..23` and `00:09.0` -> `11`.
+pub fn build_mp_tables() -> (Vec<u8>, Vec<u8>) {
+    let entries: Vec<u8> = []
+    let entry_count: u16 = 0
+
+    // Entry Type 0: Processor (20 bytes)
+    let cpu = Vec.filled<u8>(20, 0)
+    cpu[0] = 0 // Type 0: Processor
+    cpu[1] = 0 // Local APIC ID 0
+    cpu[2] = 0x14 // LAPIC version
+    cpu[3] = 0x03 // EN | BSP
+    cpu[5] = 0x06 // CPU signature family 6
+    cpu[8] = 0x01; cpu[9] = 0x02 // features: FPU | APIC
+    for i in 0..20u64 { entries.push(cpu[i]) }
+    entry_count += 1
+
+    // Entry Type 1: Bus 0 = "PCI   " (8 bytes)
+    entries.push(1); entries.push(0)
+    entries.push('P'); entries.push('C'); entries.push('I'); entries.push(' '); entries.push(' '); entries.push(' ')
+    entry_count += 1
+
+    // Entry Type 1: Bus 1 = "ISA   " (8 bytes)
+    entries.push(1); entries.push(1)
+    entries.push('I'); entries.push('S'); entries.push('A'); entries.push(' '); entries.push(' '); entries.push(' ')
+    entry_count += 1
+
+    // Entry Type 2: I/O APIC (8 bytes)
+    entries.push(2); entries.push(1); entries.push(0x11); entries.push(0x01)
+    let ioa = IOAPIC_ADDR.to_u32()
+    entries.push((ioa & 0xFF).to_u8())
+    entries.push(((ioa >> 8) & 0xFF).to_u8())
+    entries.push(((ioa >> 16) & 0xFF).to_u8())
+    entries.push(((ioa >> 24) & 0xFF).to_u8())
+    entry_count += 1
+
+    // Entry Type 3: ISA IRQ 0 (PIT) & IRQ 4 (COM1) -> IOAPIC 1 pins 0 and 4
+    let isa_irqs = [0u8, 4u8]
+    for k in 0..isa_irqs.len() {
+        let q = isa_irqs[k]
+        entries.push(3); entries.push(0); entries.push(0); entries.push(0)
+        entries.push(1); entries.push(q); entries.push(1); entries.push(q)
+        entry_count += 1
+    }
+
+    // Entry Type 3: PCI INT A# (pin 0) for slots 1..8 -> IOAPIC 1 pins 16..23, slot 9 -> pin 11 (edge active-high)
+    for dev in 1..10u8 {
+        let src_irq: u8 = dev << 2
+        let dst_pin: u8 = if dev <= 8 { 15 + dev } else { 11 }
+        entries.push(3)    // Type 3: I/O Interrupt Assignment
+        entries.push(0)    // INT
+        entries.push(0x05) // Active-high (1), Edge-triggered (1 << 2)
+        entries.push(0)
+        entries.push(0)    // Source Bus 0 (PCI)
+        entries.push(src_irq)
+        entries.push(1)    // Dest IOAPIC ID 1
+        entries.push(dst_pin)
+        entry_count += 1
+    }
+
+    let base_len = 44 + entries.len()
+    let pcmp = Vec.filled<u8>(base_len, 0)
+    let ps = pcmp.slice_mut(0, base_len)
+    ps[0] = 'P'; ps[1] = 'C'; ps[2] = 'M'; ps[3] = 'P'
+    write_le16_slice(mut ps, 4, base_len.to_u16())
+    ps[6] = 4 // MP spec rev 1.4
+    ps[8] = 'B'; ps[9] = 'L'; ps[10] = 'D'; ps[11] = 'V'; ps[12] = 'M'; ps[13] = 'M'; ps[14] = ' '; ps[15] = ' '
+    ps[16] = 'B'; ps[17] = 'L'; ps[18] = 'O'; ps[19] = 'O'; ps[20] = 'D'; ps[21] = 'E'; ps[22] = 'M'; ps[23] = 'U'
+    ps[24] = ' '; ps[25] = ' '; ps[26] = ' '; ps[27] = ' '
+    write_le16_slice(mut ps, 34, entry_count)
+    write_le32_slice(mut ps, 36, LAPIC_ADDR.to_u32())
+    for i in 0..entries.len() {
+        ps[44 + i] = entries[i]
+    }
+    pcmp[7] = acpi_checksum(pcmp.view_of())
+
+    // MP Floating Pointer ("_MP_", 16 bytes)
+    let mpf = Vec.filled<u8>(16, 0)
+    let ms = mpf.slice_mut(0, 16)
+    ms[0] = '_'; ms[1] = 'M'; ms[2] = 'P'; ms[3] = '_'
+    write_le32_slice(mut ms, 4, MP_TABLE_ADDR.to_u32())
+    ms[8] = 1 // 16-byte paragraph length
+    ms[9] = 4 // MP spec rev 1.4
+    mpf[10] = acpi_checksum(mpf.view_of())
+
+    (mpf, pcmp)
+}
+
+/// Load page tables, GDT, ACPI tables, and Intel MP tables into guest RAM via `WhpxSys`.
 pub fn install_firmware_tables(mut mem: GuestMemory) needs { WhpxSys } fails { arch.VmmError } {
     let gdt = build_gdt_bytes()
     mem.write_bytes(GDT_ADDR, gdt.view_of())?
@@ -303,6 +394,10 @@ pub fn install_firmware_tables(mut mem: GuestMemory) needs { WhpxSys } fails { a
     mem.write_bytes(ACPI_RSDP_ADDR, rsdp.view_of())?
     mem.write_bytes(ACPI_RSDT_ADDR, rsdt.view_of())?
     mem.write_bytes(ACPI_MADT_ADDR, madt.view_of())?
+
+    let (mpf, pcmp) = build_mp_tables()
+    mem.write_bytes(MP_FLOAT_ADDR, mpf.view_of())?
+    mem.write_bytes(MP_TABLE_ADDR, pcmp.view_of())?
 }
 
 /// Load Linux `bzImage`, optional `ramdisk.img`, command line, and `boot_params` into guest RAM.

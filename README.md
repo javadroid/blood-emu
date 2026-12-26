@@ -2,10 +2,10 @@
 
 A from-scratch **WHPX Hypervisor VMM**, **Android Emulator**, **Blood Guest/Image Builder**, and **VirtIO/PCI/GPU-3D stack** written in **[Blood](https://github.com/anomalyco/blood)** (`0.0.23`) for Windows 11 x86-64.
 
-- **Single native executable:** `598,016` bytes (**`0.57 MB`**)
+- **Single native executable:** `~0.66 MB` (`target\blood-android-emu.exe`)
 - **Live emulator window memory:** **`~10 MB` Working Set** (`5.38 MB` private, flat)
-- **Test suite:** **`24 / 24` passing** (`blood check`, `blood test`)
-- **Live Android 14 kernel boot:** Decompresses and boots `Linux 6.1.23-android14-4` (`kernel-ranchu`) through `Freeing unused kernel image (initmem)` in **`1.187 s`** with **7 live-enumerated PCI devices**
+- **Test suite:** **`28 / 28` passing** (`blood check`, `blood test`)
+- **Live Android 14 boot:** Boots `Linux 6.1.23-android14-4` (`kernel-ranchu`) with file-backed `system.img`/`vendor.img`/`userdata.img`/`encryptionkey.img` over VirtIO-PCI Legacy, mounts `/metadata`, `/system`, `/vendor`, `/product`, `/system_dlkm`, `/system_ext` (with `dm-verity`), and reaches **Android 14 Second-Stage Init** (`apexd-bootstrap`, `dlkm_loader`, `logd`, `lmkd`, `servicemanager`, `hwservicemanager`, `vold`, `keymint`) in **`~11.6 s`**
 
 ---
 
@@ -14,8 +14,8 @@ A from-scratch **WHPX Hypervisor VMM**, **Android Emulator**, **Blood Guest/Imag
 | Layer | Modules | What It Implements |
 | :--- | :--- | :--- |
 | **Track 1 — WHPX Hypervisor VMM** | `c/whpx_shim.{h,c}`, `src/arch/`, `src/vmm/` | Direct Windows Hypervisor Platform (`WinHvPlatform.lib`) bridge, `linear` RAII `WhpxPartition` & `HostRam` handles, bounds-checked `GuestMemory`, 64-bit GDT & 4-level identity page tables (0–4 GiB), checksummed ACPI 1.0 RSDP/RSDT/MADT, direct Linux `bzImage` (`XLF_KERNEL_64` `startup_64`) loader, virtualized CPUID (`"BloodVMM"`), MSR handling, and Win32 watchdog cancellation/timer thread. |
-| **Legacy & PCI Type 1 Bus** | `src/hw/bus.blood`, `src/hw/serial.blood`, `src/hw/platform.blood`, `src/hw/pci.blood` | 16550A `COM1` UART (`0x3F8..0x3FF`), 8259 PIC, 8254 PIT, CMOS/RTC, IOAPIC stub, and real PCI Configuration Mechanism #1 (`0xCF8`/`0xCFC`) exposing Intel 440FX + 6 VirtIO/Goldfish functions with BAR0 size probing. |
-| **VirtIO-MMIO v2 Devices** | `src/hw/virtio/{mmio,blk,input,console,gpu}.blood` | Split virtqueue engine powering `virtio-blk` (CoW), `virtio-input` (`evdev`), `virtio-console`, and `virtio-gpu` (2D RGBA scanout). |
+| **Legacy & PCI Type 1 Bus** | `src/hw/bus.blood`, `src/hw/serial.blood`, `src/hw/platform.blood`, `src/hw/pci.blood` | 16550A `COM1` UART (`0x3F8..0x3FF`), 8259 PIC, 8254 PIT, CMOS/RTC, real 24-entry IOAPIC (physical/logical & edge/level delivery), Intel MP 1.4 tables (`_MP_`/`PCMP`), and PCI Configuration Mechanism #1 (`0xCF8`/`0xCFC`) exposing Intel 440FX + 9 VirtIO/Goldfish functions on dedicated non-ISA IRQs (`16..23`, `11`). |
+| **VirtIO-PCI Legacy & MMIO v2** | `src/hw/virtio/{pci_legacy,mmio,blk,input,console,gpu}.blood`, `c/disk_shim.{h,c}`, `src/img/disk.blood` | VirtIO-PCI Legacy 0.9.5 host-RAM split virtqueues (`virtio-blk` `vda..vdd` backed by multi-GB read-only Win32 images + 4 KiB CoW overlays, `virtio-console` `hvc0`, `virtio-rng`) alongside VirtIO-MMIO v2 devices. |
 | **Phase 3A — Net, Goldfish Pipe & GPU 3D** | `src/hw/virtio/net.blood`, `src/hw/goldfish_pipe.blood`, `src/hw/virtio/gpu3d.blood` | `virtio-net` with pure-Blood SLIRP micro-responder (ARP & ICMP echo replies for `10.0.2.2` with RFC 1071 checksums), Ranchu `goldfish_pipe` v2 (`boot-properties`, `adb`, `opengles`/`gfxstream`), and a Z-buffered Gouraud-shaded 3D triangle rasterizer. |
 | **Image Manager & Builder** | `src/img/{sparse,manager,builder}.blood` | Android Sparse Image (`0xED26FF3A`) random-access decoder, SDK auto-discovery, `build.prop` & `VerifiedBootParams.textproto` parsers, 4 KiB Copy-on-Write (`CowBlockStore`) overlay, and pure-Blood generator building `blood-guest.bin`, sparse `blood-system.img`, `classes.dex`, `blood-demo.apk`, and `build.prop`. |
 | **Display, Input & DEX Runtime** | `c/win_display.{h,c}`, `src/display/`, `src/emu/` | Pure-Blood `0xAARRGGBB` `Framebuffer`, 5×7 bitmap font, `P6` PPM exporter, linear `DisplayWindow` handle, `evdev` touch/key queue, deterministic pure-Blood `SwCpu`, APK ZIP/deflate extractor, DEX (`035`–`040`) parser, Dalvik register VM, and interactive `Log`/`Canvas` runtime. |
@@ -75,9 +75,6 @@ blood build emu.main -o target\blood-android-emu.exe
 # Run the Blood-built APK in a headless PPM render or interactive Win32 window
 .\target\blood-android-emu.exe run-emu --apk target\blood-image\blood-demo.apk --headless target\demo_frame.ppm
 .\target\blood-android-emu.exe run-emu --apk target\blood-image\blood-demo.apk --window
-
-# Build (x86_64 if needed), install, and launch a real Flutter/Android app on an AVD
-.\target\blood-android-emu.exe run-app --project "<path-to-flutter-or-android-app>" --avd BloodPhone
 ```
 
 ### Live Android 14 Kernel PCI Enumeration Excerpt

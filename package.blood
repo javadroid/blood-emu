@@ -6,9 +6,10 @@ Package {
         symbols: [
             "whpx_*",
             "win_disp_*",
+            "disk_*",
         ]
         windows: Link {
-            c_sources: ["c/whpx_shim.c", "c/win_display.c"]
+            c_sources: ["c/whpx_shim.c", "c/win_display.c", "c/disk_shim.c"]
             include_dirs: ["c"]
             libs: ["WinHvPlatform", "user32", "gdi32"]
         }
