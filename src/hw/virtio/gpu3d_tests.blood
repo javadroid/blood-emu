@@ -1,0 +1,31 @@
+namespace virtio
+
+test "VirtioGpu3d renders Gouraud-shaded triangle with Z-buffer occlusion" {
+    let g3d = VirtioGpu3d.new()
+    let fb = display.Framebuffer.new(64, 64, 0)
+    g3d.create_context(1, "gles3-main", 64, 64)
+
+    // Back green triangle at z=200 covering center, front red triangle at z=50 covering center
+    let cmds = [
+        G3D_CLEAR, 0xFF0A_1018u32,
+        G3D_DRAW_TRI,
+            10u32, 10u32, 200u32, 0xFF00_FF00u32,
+            54u32, 10u32, 200u32, 0xFF00_FF00u32,
+            32u32, 54u32, 200u32, 0xFF00_FF00u32,
+        G3D_DRAW_TRI,
+            22u32, 18u32, 50u32, 0xFFFF_0000u32,
+            42u32, 18u32, 50u32, 0xFF00_00FFu32,
+            32u32, 42u32, 50u32, 0xFF3D_DC84u32,
+        G3D_PRESENT
+    ]
+    let drawn = g3d.submit_commands(1, cmds[0..29], mut fb)?
+    assert drawn == 2
+    assert fb.frame_count == 1
+    // Outside both triangles -> clear color
+    assert fb.get_pixel(0, 0) == 0xFF0A_1018
+    // Inside only back green triangle -> pure green
+    assert fb.get_pixel(16, 14) == 0xFF00_FF00
+    // Center pixel occluded by front triangle (not pure green)
+    let center = fb.get_pixel(32, 26)
+    assert center != 0xFF0A_1018 && center != 0xFF00_FF00
+}

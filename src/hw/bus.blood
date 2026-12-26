@@ -1,14 +1,19 @@
 namespace hw
 
 /// Unified PIO and MMIO dispatch bus connecting virtual CPU backends (WHPX or `SwCpu`)
-/// to 16550A COM1 UART, legacy PC platform devices, IOAPIC, and VirtIO-MMIO v2 devices.
+/// to 16550A COM1 UART, legacy PC platform devices, PCI Type 1 Host Bridge, IOAPIC,
+/// VirtIO-MMIO v2 devices (`blk`, `input`, `console`, `gpu`, `net`), `goldfish_pipe`, and `gpu3d`.
 pub struct IoBus {
     pub uart: Uart16550
     pub platform: PlatformDevices
+    pub pci: PciBus
     pub blk: virtio.VirtioBlk
     pub input: virtio.VirtioInput
     pub console: virtio.VirtioConsole
     pub gpu: virtio.VirtioGpu
+    pub net: virtio.VirtioNet
+    pub gpipe: GoldfishPipe
+    pub gpu3d: virtio.VirtioGpu3d
     pub fb: display.Framebuffer
     pub pio_in_count: u64 = 0
     pub pio_out_count: u64 = 0
@@ -20,18 +25,25 @@ pub fn IoBus.new(fb_width: u32, fb_height: u32, move system_store: img.CowBlockS
     IoBus {
         uart: Uart16550.new()
         platform: PlatformDevices.new()
+        pci: PciBus.new()
         blk: virtio.VirtioBlk.new(move system_store, "blood-system")
         input: virtio.VirtioInput.new()
         console: virtio.VirtioConsole.new()
         gpu: virtio.VirtioGpu.new(fb_width, fb_height)
+        net: virtio.VirtioNet.new()
+        gpipe: GoldfishPipe.new()
+        gpu3d: virtio.VirtioGpu3d.new()
         fb: display.Framebuffer.new(fb_width, fb_height, 0xFF0E_141B)
     }
 }
 
-pub fn IoBus.pio_in(mut bus: IoBus, port: u32, _size: u32) -> u32 {
+pub fn IoBus.pio_in(mut bus: IoBus, port: u32, size: u32) -> u32 {
     bus.pio_in_count += 1
     if port >= COM1_BASE && port <= COM1_END {
         return bus.uart.read_port(port).to_u32()
+    }
+    if PciBus.owns_port(port) {
+        return bus.pci.read_port(port, size)
     }
     if PlatformDevices.owns_port(port) {
         return bus.platform.read_port(port)
@@ -39,10 +51,14 @@ pub fn IoBus.pio_in(mut bus: IoBus, port: u32, _size: u32) -> u32 {
     0xFFFF_FFFF
 }
 
-pub fn IoBus.pio_out(mut bus: IoBus, port: u32, _size: u32, val: u64) {
+pub fn IoBus.pio_out(mut bus: IoBus, port: u32, size: u32, val: u64) {
     bus.pio_out_count += 1
     if port >= COM1_BASE && port <= COM1_END {
         bus.uart.write_port(port, (val & 0xFF).to_u8())
+        return
+    }
+    if PciBus.owns_port(port) {
+        bus.pci.write_port(port, size, (val & 0xFFFF_FFFF).to_u32())
         return
     }
     if PlatformDevices.owns_port(port) {
@@ -53,12 +69,11 @@ pub fn IoBus.pio_out(mut bus: IoBus, port: u32, _size: u32, val: u64) {
 
 pub fn IoBus.mmio_read(mut bus: IoBus, gpa: u64, _size: u32) -> u64 {
     bus.mmio_read_count += 1
-    // IOAPIC at 0xFEC0_0000 .. 0xFEC0_0FFF
     if gpa >= vmm.IOAPIC_ADDR && gpa < vmm.IOAPIC_ADDR + 0x1000 {
         return bus.platform.ioapic_read(gpa - vmm.IOAPIC_ADDR).to_u64()
     }
-    // VirtIO-MMIO slots at 0xD000_0000 + slot * 0x1000
-    if gpa >= vmm.VIRTIO_MMIO_BASE && gpa < vmm.VIRTIO_MMIO_BASE + vmm.VIRTIO_MMIO_STRIDE * 4 {
+    // VirtIO-MMIO + Goldfish Pipe slots at 0xD000_0000 + slot * 0x1000 (slots 0..5)
+    if gpa >= vmm.VIRTIO_MMIO_BASE && gpa < vmm.VIRTIO_MMIO_BASE + vmm.VIRTIO_MMIO_STRIDE * 6 {
         let rel = gpa - vmm.VIRTIO_MMIO_BASE
         let slot = rel / vmm.VIRTIO_MMIO_STRIDE
         let off = rel % vmm.VIRTIO_MMIO_STRIDE
@@ -66,6 +81,8 @@ pub fn IoBus.mmio_read(mut bus: IoBus, gpa: u64, _size: u32) -> u64 {
         if slot == 1 { return bus.input.transport.read_reg(off).to_u64() }
         if slot == 2 { return bus.console.transport.read_reg(off).to_u64() }
         if slot == 3 { return bus.gpu.transport.read_reg(off).to_u64() }
+        if slot == 4 { return bus.net.transport.read_reg(off).to_u64() }
+        if slot == 5 { return bus.gpipe.read_reg(off).to_u64() }
     }
     0
 }
@@ -77,7 +94,7 @@ pub fn IoBus.mmio_write(mut bus: IoBus, gpa: u64, _size: u32, val: u64) {
         bus.platform.ioapic_write(gpa - vmm.IOAPIC_ADDR, v32)
         return
     }
-    if gpa >= vmm.VIRTIO_MMIO_BASE && gpa < vmm.VIRTIO_MMIO_BASE + vmm.VIRTIO_MMIO_STRIDE * 4 {
+    if gpa >= vmm.VIRTIO_MMIO_BASE && gpa < vmm.VIRTIO_MMIO_BASE + vmm.VIRTIO_MMIO_STRIDE * 6 {
         let rel = gpa - vmm.VIRTIO_MMIO_BASE
         let slot = rel / vmm.VIRTIO_MMIO_STRIDE
         let off = rel % vmm.VIRTIO_MMIO_STRIDE
@@ -85,5 +102,7 @@ pub fn IoBus.mmio_write(mut bus: IoBus, gpa: u64, _size: u32, val: u64) {
         if slot == 1 { bus.input.transport.write_reg(off, v32); return }
         if slot == 2 { bus.console.transport.write_reg(off, v32); return }
         if slot == 3 { bus.gpu.transport.write_reg(off, v32); return }
+        if slot == 4 { bus.net.transport.write_reg(off, v32); return }
+        if slot == 5 { bus.gpipe.write_reg(off, v32); return }
     }
 }

@@ -1,0 +1,176 @@
+namespace virtio
+
+pub const DEV_NET: u32 = 1
+pub const VIRTIO_NET_HDR_LEN: u64 = 12
+pub const VIRTIO_NET_F_MAC: u32 = 0x0020
+pub const VIRTIO_NET_F_STATUS: u32 = 0x010000
+
+/// VirtIO-MMIO v2 network device with built-in pure-Blood SLIRP micro-responder
+/// answering ARP requests and ICMP Echo (ping) requests for gateway `10.0.2.2`.
+pub struct VirtioNet {
+    pub transport: MmioTransport
+    pub mac: [u8; 6]
+    pub rx_frames: Vec<Vec<u8>> = []
+    pub tx_count: u64 = 0
+    pub arp_replies: u64 = 0
+    pub icmp_replies: u64 = 0
+}
+
+pub fn VirtioNet.new() -> VirtioNet {
+    let t = MmioTransport.new(DEV_NET, VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS, 2, 64, 16)
+    let mac: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+    for i in 0..6u64 { t.config[i] = mac[i] }
+    // Status = VIRTIO_NET_S_LINK_UP (1)
+    t.config[6] = 1
+    t.config[7] = 0
+    VirtioNet { transport: t, mac }
+}
+
+priv fn be16(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+priv fn put_be16(mut b: Vec<u8>, off: u64, v: u16) {
+    b[off] = ((v >> 8) & 0xFF).to_u8()
+    b[off + 1] = (v & 0xFF).to_u8()
+}
+
+@overflow(wrap)
+pub fn internet_checksum(data: [u8]) -> u16 {
+    let sum: u32 = 0
+    let i: u64 = 0
+    while i + 1 < data.len() {
+        sum += (data[i].to_u32() << 8) | data[i + 1].to_u32()
+        i += 2
+    }
+    if i < data.len() {
+        sum += data[i].to_u32() << 8
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16)
+    }
+    ((sum ^ 0xFFFF) & 0xFFFF).to_u16()
+}
+
+/// Inspect an outbound Ethernet frame from the guest and synthesize SLIRP replies
+/// for ARP (`10.0.2.2`) and IPv4 ICMP Echo Request (`10.0.2.2`).
+pub fn VirtioNet.handle_tx_frame(mut net: VirtioNet, frame: [u8]) {
+    net.tx_count += 1
+    if frame.len() < 14 { return }
+    let ethertype = be16(frame, 12)
+    let gw_mac: [u8; 6] = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]
+
+    // ARP Request for gateway 10.0.2.2 -> ARP Reply
+    if ethertype == 0x0806 && frame.len() >= 42 {
+        let oper = be16(frame, 20)
+        if oper == 1 && frame[38] == 10 && frame[39] == 0 && frame[40] == 2 && frame[41] == 2 {
+            let reply = Vec.filled<u8>(42, 0)
+            // Ethernet dst = guest src, src = gw_mac, ethertype = 0x0806
+            for i in 0..6u64 {
+                reply[i] = frame[6 + i]
+                reply[6 + i] = gw_mac[i]
+            }
+            put_be16(mut reply, 12, 0x0806)
+            // HTYPE=1, PTYPE=0x0800, HLEN=6, PLEN=4, OPER=2 (Reply)
+            put_be16(mut reply, 14, 1)
+            put_be16(mut reply, 16, 0x0800)
+            reply[18] = 6; reply[19] = 4
+            put_be16(mut reply, 20, 2)
+            // Sender = gateway MAC + 10.0.2.2
+            for i in 0..6u64 { reply[22 + i] = gw_mac[i] }
+            reply[28] = 10; reply[29] = 0; reply[30] = 2; reply[31] = 2
+            // Target = guest MAC + IP
+            for i in 0..6u64 { reply[32 + i] = frame[22 + i] }
+            for i in 0..4u64 { reply[38 + i] = frame[28 + i] }
+            net.rx_frames.push(move reply)
+            net.arp_replies += 1
+        }
+        return
+    }
+
+    // IPv4 ICMP Echo Request to 10.0.2.2 -> Echo Reply
+    if ethertype == 0x0800 && frame.len() >= 42 {
+        let proto = frame[23]
+        let dst_is_gw = frame[30] == 10 && frame[31] == 0 && frame[32] == 2 && frame[33] == 2
+        let ihl = (frame[14] & 0x0F).to_u64() * 4
+        let icmp_off = 14 + ihl
+        if proto == 1 && dst_is_gw && frame.len() >= icmp_off + 8 && frame[icmp_off] == 8 {
+            let reply = Vec.with_capacity<u8>(frame.len())
+            for i in 0..frame.len() { reply.push(frame[i]) }
+            // Swap Ethernet MACs
+            for i in 0..6u64 {
+                reply[i] = frame[6 + i]
+                reply[6 + i] = gw_mac[i]
+            }
+            // Swap IPv4 src/dst and recompute IPv4 header checksum
+            for i in 0..4u64 {
+                reply[26 + i] = frame[30 + i]
+                reply[30 + i] = frame[26 + i]
+            }
+            reply[24] = 0; reply[25] = 0
+            let ip_ck = internet_checksum(reply[14..14 + ihl])
+            put_be16(mut reply, 24, ip_ck)
+            // ICMP type = 0 (Echo Reply), recompute ICMP checksum
+            reply[icmp_off] = 0
+            reply[icmp_off + 2] = 0; reply[icmp_off + 3] = 0
+            let icmp_ck = internet_checksum(reply[icmp_off..reply.len()])
+            put_be16(mut reply, icmp_off + 2, icmp_ck)
+            net.rx_frames.push(move reply)
+            net.icmp_replies += 1
+        }
+    }
+}
+
+pub fn VirtioNet.process_tx_owned(mut net: VirtioNet, mut mem: vmm.GuestMemory) -> u32 fails { arch.VmmError } {
+    if net.transport.queues.len() < 2 { return 0 }
+    let handled: u32 = 0
+    loop {
+        let q = net.transport.queues[1]
+        let head_opt = pop_avail_owned(mem, mut q)?
+        net.transport.queues[1] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_desc_chain_owned(mem, net.transport.queues[1], head)?
+        let pkt: Vec<u8> = []
+        for i in 0..chain.len() {
+            if (chain[i].flags & VRING_DESC_F_WRITE) == 0 && chain[i].len > 0 {
+                let seg = mem.read_vec_owned(chain[i].addr, chain[i].len.to_u64())?
+                for k in 0..seg.len() { pkt.push(seg[k]) }
+            }
+        }
+        if pkt.len() > VIRTIO_NET_HDR_LEN {
+            net.handle_tx_frame(pkt[VIRTIO_NET_HDR_LEN..pkt.len()])
+        }
+        push_used_owned(mut mem, net.transport.queues[1], head, 0)?
+        net.transport.raise_irq()
+        handled += 1
+    }
+    handled
+}
+
+pub fn VirtioNet.flush_rx_owned(mut net: VirtioNet, mut mem: vmm.GuestMemory) -> u32 fails { arch.VmmError } {
+    if net.transport.queues.is_empty() { return 0 }
+    let sent: u32 = 0
+    loop {
+        if net.rx_frames.is_empty() { break }
+        let q = net.transport.queues[0]
+        let head_opt = pop_avail_owned(mem, mut q)?
+        net.transport.queues[0] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_desc_chain_owned(mem, net.transport.queues[0], head)?
+        let frame = net.rx_frames[0].clone()
+        let _ = net.rx_frames.remove(0) catch { std.NotFound { .. } => break }
+
+        let total = VIRTIO_NET_HDR_LEN + frame.len()
+        if chain.len() >= 1 && chain[0].len.to_u64() >= total {
+            let hdr = Vec.filled<u8>(VIRTIO_NET_HDR_LEN, 0)
+            mem.write_bytes_owned(chain[0].addr, hdr.view_of())?
+            mem.write_bytes_owned(chain[0].addr + VIRTIO_NET_HDR_LEN, frame.view_of())?
+            push_used_owned(mut mem, net.transport.queues[0], head, total.to_u32())?
+            net.transport.raise_irq()
+            sent += 1
+        }
+    }
+    sent
+}

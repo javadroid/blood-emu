@@ -142,6 +142,85 @@ priv fn cmd_sw_selftest() -> u8 needs { std.sys.Stdio } {
     1
 }
 
+priv fn cmd_phase3_selftest() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    println("Running Phase 3A self-test (PCI Type 1, VirtIO-Net SLIRP, Goldfish Pipe, VirtIO-GPU 3D)...")
+    let store = img.CowBlockStore.empty(16, 4096)
+    let bus = hw.IoBus.new(412, 915, move store)
+
+    // 1. PCI Type 1 Host Bridge + VirtIO/Goldfish devices + BAR0 probe
+    bus.pio_out(hw.PCI_ADDR_PORT, 4, 0x8000_0000)
+    let host_id = bus.pio_in(hw.PCI_DATA_PORT, 4)
+    bus.pio_out(hw.PCI_ADDR_PORT, 4, 0x8000_0000 | (5u64 << 11))
+    let net_id = bus.pio_in(hw.PCI_DATA_PORT, 4)
+    bus.pio_out(hw.PCI_ADDR_PORT, 4, 0x8000_0000 | (6u64 << 11))
+    let gp_id = bus.pio_in(hw.PCI_DATA_PORT, 4)
+    let pci_ok = host_id == 0x1237_8086 && net_id == 0x1000_1AF4 && gp_id == 0x1110_1AF4
+
+    // 2. VirtIO-Net SLIRP ARP & ICMP Echo Reply
+    let arp = Vec.filled<u8>(42, 0)
+    for i in 0..6u64 { arp[i] = 0xFF }
+    arp[12] = 0x08; arp[13] = 0x06
+    arp[15] = 1; arp[16] = 0x08; arp[18] = 6; arp[19] = 4; arp[21] = 1
+    arp[28] = 10; arp[29] = 0; arp[30] = 2; arp[31] = 15
+    arp[38] = 10; arp[39] = 0; arp[40] = 2; arp[41] = 2
+    bus.net.handle_tx_frame(arp.view_of())
+
+    let icmp = Vec.filled<u8>(42, 0)
+    icmp[12] = 0x08; icmp[13] = 0x00; icmp[14] = 0x45; icmp[17] = 28; icmp[22] = 64; icmp[23] = 1
+    icmp[26] = 10; icmp[27] = 0; icmp[28] = 2; icmp[29] = 15
+    icmp[30] = 10; icmp[31] = 0; icmp[32] = 2; icmp[33] = 2
+    icmp[34] = 8
+    bus.net.handle_tx_frame(icmp.view_of())
+    let net_ok = bus.net.arp_replies == 1 && bus.net.icmp_replies == 1
+
+    // 3. Goldfish Pipe v2 boot-properties & ADB handshake
+    let gp_ver = bus.mmio_read(vmm.VIRTIO_MMIO_BASE + vmm.VIRTIO_MMIO_STRIDE * 5 + hw.GPIPE_REG_VERSION, 4)
+    let prop_ch = bus.gpipe.open_pipe("pipe:qemud:boot-properties")
+    let prop_bytes = bus.gpipe.read_pipe(prop_ch, 512)
+    let prop_text = std.text.from_utf8_slice(prop_bytes.view_of()) ?? ""
+    let adb_ch = bus.gpipe.open_pipe("pipe:qemud:adb")
+    let adb_req = std.bytes.of_str("000Chost:version")
+    let _ = bus.gpipe.write_pipe(adb_ch, adb_req.view_of())
+    let adb_resp = std.text.from_utf8_slice(bus.gpipe.read_pipe(adb_ch, 64).view_of()) ?? ""
+    let gp_ok = gp_ver == hw.GPIPE_VERSION_V2.to_u64() && prop_text.contains("ro.hardware.vulkan=pastel") && adb_resp == "OKAY00040029"
+
+    // 4. VirtIO-GPU 3D context, Gouraud-shaded RGB triangle + Z-buffer occlusion -> PPM
+    bus.gpu3d.create_context(1, "gles3-demo", 412, 915)
+    let cmds = [
+        virtio.G3D_CLEAR, 0xFF0A_1018u32,
+        virtio.G3D_DRAW_TRI,
+            40u32, 680u32, 200u32, 0xFF3D_DC84u32,
+            372u32, 680u32, 200u32, 0xFF29_62FFu32,
+            206u32, 220u32, 200u32, 0xFFFF_4081u32,
+        virtio.G3D_DRAW_TRI,
+            110u32, 560u32, 50u32, 0xFFFF_D54Fu32,
+            302u32, 560u32, 50u32, 0xFF00_E5FFu32,
+            206u32, 340u32, 50u32, 0xFFFF_FFFFu32,
+        virtio.G3D_PRESENT
+    ]
+    let drawn = bus.gpu3d.submit_commands(1, cmds[0..29], mut bus.fb) catch {
+        arch.VmmError { msg } => { println("ERROR: ${msg}"); return 1 }
+    }
+    bus.fb.draw_text(28, 36, "BLOOD VIRTIO-GPU 3D", 0xFF3D_DC84, 3)
+    bus.fb.draw_text(28, 76, "Z-BUF + GOURAUD SHADING", 0xFFE6_EDF3, 2)
+    bus.fb.write_ppm("target\\gpu3d_frame.ppm") catch {
+        std.sys.IoError { .. } => { println("ERROR: failed writing target\\gpu3d_frame.ppm"); return 1 }
+    }
+    let gpu3d_ok = drawn == 2 && bus.gpu3d.triangles_drawn == 2
+
+    println("  pci_bus_ok   : ${pci_ok} (host=0x12378086, net=0x10001AF4, gpipe=0x11101AF4)")
+    println("  virtio_net   : ${net_ok} (arp_replies=${bus.net.arp_replies}, icmp_replies=${bus.net.icmp_replies})")
+    println("  goldfish_pipe: ${gp_ok} (version=0x20000, adb=${adb_resp})")
+    println("  virtio_gpu3d : ${gpu3d_ok} (triangles=${bus.gpu3d.triangles_drawn}) -> target\\gpu3d_frame.ppm")
+
+    if pci_ok && net_ok && gp_ok && gpu3d_ok {
+        println("PHASE3-SELFTEST: PASS")
+        return 0
+    }
+    println("PHASE3-SELFTEST: FAIL")
+    1
+}
+
 priv fn cmd_build_image(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let out_dir = flag_value(args, "--out-dir") ?? "target\\blood-image"
     println("Building from-scratch Blood guest & Android demo image bundle...")
@@ -468,6 +547,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     println("  blood-android-emu probe")
     println("  blood-android-emu vmm-selftest")
     println("  blood-android-emu sw-selftest")
+    println("  blood-android-emu phase3-selftest")
     println("  blood-android-emu build-image [--out-dir <dir>]")
     println("  blood-android-emu boot-guest [--guest <path>] [--timeout-ms 5000]")
     println("  blood-android-emu inspect-image [--image-dir <path>]")
@@ -486,6 +566,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         if sub == "probe" { return cmd_probe() }
         if sub == "vmm-selftest" { return cmd_selftest() }
         if sub == "sw-selftest" { return cmd_sw_selftest() }
+        if sub == "phase3-selftest" { return cmd_phase3_selftest() }
         if sub == "build-image" { return cmd_build_image(rest) }
         if sub == "boot-guest" { return cmd_boot_guest(rest) }
         if sub == "inspect-image" { return cmd_inspect(rest) }

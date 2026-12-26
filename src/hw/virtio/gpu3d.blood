@@ -1,0 +1,177 @@
+namespace virtio
+
+// VirtIO-GPU 3D (VirGL / GLES) command IDs.
+pub const GPU_CMD_GET_CAPSET_INFO: u32 = 0x0108
+pub const GPU_CMD_CTX_CREATE: u32 = 0x0200
+pub const GPU_CMD_CTX_DESTROY: u32 = 0x0201
+pub const GPU_CMD_RESOURCE_CREATE_3D: u32 = 0x0204
+pub const GPU_CMD_SUBMIT_3D: u32 = 0x0207
+
+// Typed Blood 3D command stream opcodes executed by `VirtioGpu3d`.
+pub const G3D_CLEAR: u32 = 1    // [op, argb]
+pub const G3D_DRAW_TRI: u32 = 2 // [op, x0,y0,z0,c0, x1,y1,z1,c1, x2,y2,z2,c2] (z in 0..65535)
+pub const G3D_PRESENT: u32 = 3  // [op]
+
+@derive(Copy)
+pub struct Vertex3d {
+    pub x: i32
+    pub y: i32
+    pub z: u32
+    pub argb: u32
+}
+
+pub struct Gpu3dContext {
+    pub id: u32
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub zbuf: Vec<u32>
+    pub draw_calls: u64 = 0
+}
+
+/// Software-rasterized VirtIO-GPU 3D backend supporting contexts, Z-buffering,
+/// and Gouraud-shaded triangle submission targeting `display.Framebuffer`.
+pub struct VirtioGpu3d {
+    pub contexts: Map<u32, Gpu3dContext>
+    pub submissions: u64 = 0
+    pub triangles_drawn: u64 = 0
+}
+
+pub fn VirtioGpu3d.new() -> VirtioGpu3d {
+    VirtioGpu3d { contexts: Map.new() }
+}
+
+pub fn VirtioGpu3d.create_context(mut g3d: VirtioGpu3d, id: u32, name: str, width: u32, height: u32) {
+    let total = width.to_u64() * height.to_u64()
+    g3d.contexts.insert(id, Gpu3dContext {
+        id
+        name: name.clone()
+        width
+        height
+        zbuf: Vec.filled<u32>(total, 0xFFFF_FFFF)
+    })
+}
+
+pub fn VirtioGpu3d.destroy_context(mut g3d: VirtioGpu3d, id: u32) {
+    let _ = g3d.contexts.remove(id)
+}
+
+priv fn edge_fn(ax: i32, ay: i32, bx: i32, by: i32, px: i32, py: i32) -> i64 {
+    (px - ax).to_i64() * (by - ay).to_i64() - (py - ay).to_i64() * (bx - ax).to_i64()
+}
+
+priv fn min3(a: i32, b: i32, c: i32) -> i32 {
+    let m = if a < b { a } else { b }
+    if m < c { m } else { c }
+}
+
+priv fn max3(a: i32, b: i32, c: i32) -> i32 {
+    let m = if a > b { a } else { b }
+    if m > c { m } else { c }
+}
+
+/// Rasterize a Gouraud-shaded triangle with integer depth-buffer occlusion testing.
+pub fn draw_triangle_shaded(
+    mut fb: display.Framebuffer,
+    mut zbuf: Vec<u32>,
+    v0: Vertex3d,
+    v1: Vertex3d,
+    v2: Vertex3d
+) -> bool {
+    let area = edge_fn(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y)
+    if area == 0 { return false }
+
+    let a_v0 = v0
+    let a_v1 = v1
+    let a_v2 = v2
+    let eff_area = area
+    if area < 0 {
+        a_v1 = v2
+        a_v2 = v1
+        eff_area = 0 - area
+    }
+
+    let min_x = min3(a_v0.x, a_v1.x, a_v2.x)
+    let max_x = max3(a_v0.x, a_v1.x, a_v2.x)
+    let min_y = min3(a_v0.y, a_v1.y, a_v2.y)
+    let max_y = max3(a_v0.y, a_v1.y, a_v2.y)
+
+    let x0 = if min_x < 0 { 0 } else { min_x }
+    let y0 = if min_y < 0 { 0 } else { min_y }
+    let x1 = if max_x >= fb.width.to_i32() { fb.width.to_i32() - 1 } else { max_x }
+    let y1 = if max_y >= fb.height.to_i32() { fb.height.to_i32() - 1 } else { max_y }
+    if x0 > x1 || y0 > y1 { return false }
+
+    let r0 = ((a_v0.argb >> 16) & 0xFF).to_i64()
+    let g0 = ((a_v0.argb >> 8) & 0xFF).to_i64()
+    let b0 = (a_v0.argb & 0xFF).to_i64()
+    let r1 = ((a_v1.argb >> 16) & 0xFF).to_i64()
+    let g1 = ((a_v1.argb >> 8) & 0xFF).to_i64()
+    let b1 = (a_v1.argb & 0xFF).to_i64()
+    let r2 = ((a_v2.argb >> 16) & 0xFF).to_i64()
+    let g2 = ((a_v2.argb >> 8) & 0xFF).to_i64()
+    let b2 = (a_v2.argb & 0xFF).to_i64()
+
+    let fw = fb.width.to_u64()
+    for py in y0..=y1 {
+        let row = py.to_u64() * fw
+        for px in x0..=x1 {
+            let w0 = edge_fn(a_v1.x, a_v1.y, a_v2.x, a_v2.y, px, py)
+            let w1 = edge_fn(a_v2.x, a_v2.y, a_v0.x, a_v0.y, px, py)
+            let w2 = edge_fn(a_v0.x, a_v0.y, a_v1.x, a_v1.y, px, py)
+            if w0 >= 0 && w1 >= 0 && w2 >= 0 {
+                let z = ((w0 * a_v0.z.to_i64() + w1 * a_v1.z.to_i64() + w2 * a_v2.z.to_i64()) / eff_area).to_u32()
+                let idx = row + px.to_u64()
+                if idx < zbuf.len() && z < zbuf[idx] {
+                    zbuf[idx] = z
+                    let r = ((w0 * r0 + w1 * r1 + w2 * r2) / eff_area).to_u32()
+                    let g = ((w0 * g0 + w1 * g1 + w2 * g2) / eff_area).to_u32()
+                    let b = ((w0 * b0 + w1 * b1 + w2 * b2) / eff_area).to_u32()
+                    fb.pixels[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Execute a `SUBMIT_3D` command stream against context `ctx_id`, rasterizing directly to `fb`.
+pub fn VirtioGpu3d.submit_commands(
+    mut g3d: VirtioGpu3d,
+    ctx_id: u32,
+    cmds: [u32],
+    mut fb: display.Framebuffer
+) -> u64 fails { arch.VmmError } {
+    let ctx = g3d.contexts.remove(ctx_id) ?? fail arch.VmmError.new("unknown 3D context ${ctx_id}")
+    g3d.submissions += 1
+    let drawn: u64 = 0
+    let pc: u64 = 0
+
+    while pc < cmds.len() {
+        let op = cmds[pc]
+        if op == G3D_CLEAR && pc + 1 < cmds.len() {
+            let color = cmds[pc + 1]
+            fb.clear(color)
+            for z in mut ctx.zbuf { z = 0xFFFF_FFFF }
+            pc += 2
+        } else if op == G3D_DRAW_TRI && pc + 12 < cmds.len() {
+            let v0 = Vertex3d { x: cmds[pc + 1].to_i32(), y: cmds[pc + 2].to_i32(), z: cmds[pc + 3], argb: cmds[pc + 4] }
+            let v1 = Vertex3d { x: cmds[pc + 5].to_i32(), y: cmds[pc + 6].to_i32(), z: cmds[pc + 7], argb: cmds[pc + 8] }
+            let v2 = Vertex3d { x: cmds[pc + 9].to_i32(), y: cmds[pc + 10].to_i32(), z: cmds[pc + 11], argb: cmds[pc + 12] }
+            if draw_triangle_shaded(mut fb, mut ctx.zbuf, v0, v1, v2) {
+                drawn += 1
+                ctx.draw_calls += 1
+                g3d.triangles_drawn += 1
+            }
+            pc += 13
+        } else if op == G3D_PRESENT {
+            fb.frame_count += 1
+            pc += 1
+        } else {
+            break
+        }
+    }
+
+    g3d.contexts.insert(ctx_id, move ctx)
+    drawn
+}

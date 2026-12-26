@@ -1,0 +1,32 @@
+namespace hw
+
+priv fn pci_read_dev_u32(mut pci: PciBus, dev: u32, reg: u32) -> u32 {
+    let addr = 0x8000_0000 | (dev << 11) | (reg & 0xFC)
+    pci.write_port(PCI_ADDR_PORT, 4, addr)
+    pci.read_port(PCI_DATA_PORT, 4)
+}
+
+test "PciBus exposes Intel 440FX host bridge, VirtIO-PCI devices, and Goldfish Pipe" {
+    let pci = PciBus.new()
+    assert pci_read_dev_u32(mut pci, 0, 0) == 0x1237_8086
+    assert pci_read_dev_u32(mut pci, 1, 0) == 0x1001_1AF4 // virtio-blk
+    assert pci_read_dev_u32(mut pci, 2, 0) == 0x1052_1AF4 // virtio-input
+    assert pci_read_dev_u32(mut pci, 3, 0) == 0x1003_1AF4 // virtio-console
+    assert pci_read_dev_u32(mut pci, 4, 0) == 0x1050_1AF4 // virtio-gpu
+    assert pci_read_dev_u32(mut pci, 5, 0) == 0x1000_1AF4 // virtio-net
+    assert pci_read_dev_u32(mut pci, 6, 0) == 0x1110_1AF4 // goldfish_pipe
+    assert pci_read_dev_u32(mut pci, 7, 0) == 0xFFFF_FFFF // empty slot
+}
+
+test "PciBus supports BAR0 size probing for MMIO devices" {
+    let pci = PciBus.new()
+    let bar0_addr = 0x8000_0000 | (1u32 << 11) | 0x10
+    pci.write_port(PCI_ADDR_PORT, 4, bar0_addr)
+    assert pci.read_port(PCI_DATA_PORT, 4) == 0xD000_0000
+    // Probe BAR size
+    pci.write_port(PCI_DATA_PORT, 4, 0xFFFF_FFFF)
+    assert pci.read_port(PCI_DATA_PORT, 4) == 0xFFFF_F000
+    // Restore base
+    pci.write_port(PCI_DATA_PORT, 4, 0xD000_0000)
+    assert pci.read_port(PCI_DATA_PORT, 4) == 0xD000_0000
+}

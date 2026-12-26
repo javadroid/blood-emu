@@ -1,32 +1,20 @@
 # blood-android-emu
 
-From-scratch **WHPX Hypervisor VMM**, **Android Emulator**, and **Blood Guest/Image Builder** written in [Blood](https://github.com/anomalyco/blood) (`0.0.23`) for Windows 11 x86-64.
+From-scratch **WHPX Hypervisor VMM**, **Android Emulator**, **Blood Guest/Image Builder**, and **Phase 3A PCI/Net/Goldfish-Pipe/GPU-3D stack** written in [Blood](https://github.com/anomalyco/blood) (`0.0.23`) for Windows 11 x86-64.
 
-Single native binary size: **~553 KB (`0.54 MB`)**.
+Single native binary size: **`598,016` bytes (`0.57 MB`)**.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the memory map, subsystem architecture, and Phase 3 roadmap (3D GPU + Play Store).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the memory map, subsystem architecture, and Phase 3B+ roadmap.
 
 ## Quick Start
 
 ```powershell
-# Host & SDK probe
 .\target\blood-android-emu.exe probe
-
-# Live WHPX 64-bit hypervisor self-test
 .\target\blood-android-emu.exe vmm-selftest
-
-# Pure-Blood software CPU + VirtIO-MMIO + CoW + Framebuffer self-test
 .\target\blood-android-emu.exe sw-selftest
-
-# Build a from-scratch Blood guest OS, Android Sparse disk, DEX, and APK bundle
+.\target\blood-android-emu.exe phase3-selftest
 .\target\blood-android-emu.exe build-image --out-dir target\blood-image
-
-# Boot the Blood-built 64-bit guest OS on WHPX (verifies CPUID "BloodVMM" & VirtIO-MMIO "virt")
 .\target\blood-android-emu.exe boot-guest --guest target\blood-image\blood-guest.bin
-
-# Boot real Android 14 (6.1.23-android14-4) kernel-ranchu in WHPX
-.\target\blood-android-emu.exe boot-kernel --ram-mb 512 --timeout-ms 8000 --cmdline "kfence.sample_interval=0 acpi=off"
-
-# Launch interactive emulator window running the Blood-built APK
+.\target\blood-android-emu.exe boot-kernel --image-dir "E:\Android\system-images\android-34\google_apis\x86_64" --ram-mb 512 --timeout-ms 8000
 .\target\blood-android-emu.exe run-emu --apk target\blood-image\blood-demo.apk --window
 ```

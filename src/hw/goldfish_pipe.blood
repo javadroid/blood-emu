@@ -1,0 +1,123 @@
+namespace hw
+
+// Goldfish Pipe v2 MMIO register offsets (slot at 0xD000_5000).
+pub const GPIPE_REG_CMD: u64 = 0x00
+pub const GPIPE_REG_SIGNAL_BUFFER_HIGH: u64 = 0x04
+pub const GPIPE_REG_SIGNAL_BUFFER: u64 = 0x08
+pub const GPIPE_REG_SIGNAL_BUFFER_COUNT: u64 = 0x0C
+pub const GPIPE_REG_VERSION: u64 = 0x24
+
+pub const GPIPE_VERSION_V2: u32 = 0x0002_0000
+
+/// Active virtual Android pipe channel (`pipe:qemud:boot-properties`, `pipe:qemud:adb`, `pipe:opengles`, etc.).
+pub struct PipeChannel {
+    pub id: u32
+    pub service_name: str
+    pub rx_bytes: Vec<u8> = []
+    pub tx_count: u64 = 0
+}
+
+/// Emulated Android Ranchu `goldfish_pipe` v2 host-guest multiplexing device.
+pub struct GoldfishPipe {
+    pub channels: Vec<PipeChannel> = []
+    pub next_id: u32 = 1
+    pub signal_buf_gpa: u64 = 0
+    pub signal_count: u32 = 0
+    pub last_cmd: u32 = 0
+    pub gles_submissions: u64 = 0
+    pub adb_commands: u64 = 0
+}
+
+pub fn GoldfishPipe.new() -> GoldfishPipe {
+    GoldfishPipe {}
+}
+
+priv fn default_boot_props() -> str {
+    "ro.kernel.qemu=1\nro.kernel.qemu.gles=1\nqemu.sf.lcd_density=420\nro.opengles.version=196610\nro.hardware.vulkan=pastel\nandroidboot.hardware=ranchu\n"
+}
+
+/// Open a named Android Ranchu pipe channel and return its channel ID.
+pub fn GoldfishPipe.open_pipe(mut gp: GoldfishPipe, service_name: str) -> u32 {
+    let id = gp.next_id
+    gp.next_id += 1
+    let ch = PipeChannel { id, service_name: service_name.clone() }
+    if service_name == "pipe:qemud:boot-properties" {
+        let props = std.bytes.of_str(default_boot_props())
+        for i in 0..props.len() { ch.rx_bytes.push(props[i]) }
+    }
+    gp.channels.push(move ch)
+    id
+}
+
+/// Write bytes from guest into an open pipe channel and synthesize service responses.
+pub fn GoldfishPipe.write_pipe(mut gp: GoldfishPipe, channel_id: u32, data: [u8]) -> u64 {
+    for i in 0..gp.channels.len() {
+        if gp.channels[i].id == channel_id {
+            gp.channels[i].tx_count += data.len()
+            let svc = gp.channels[i].service_name.clone()
+            if svc == "pipe:qemud:adb" {
+                gp.adb_commands += 1
+                let req = std.text.from_utf8_slice(data) ?? ""
+                let resp = if req.contains("host:version") {
+                    "OKAY00040029"
+                } else {
+                    "OKAY"
+                }
+                let rb = std.bytes.of_str(resp)
+                for k in 0..rb.len() { gp.channels[i].rx_bytes.push(rb[k]) }
+            } else if svc == "pipe:opengles" || svc == "pipe:gfxstream" {
+                gp.gles_submissions += 1
+                // Respond with 4-byte OK ack
+                gp.channels[i].rx_bytes.push(0)
+                gp.channels[i].rx_bytes.push(0)
+                gp.channels[i].rx_bytes.push(0)
+                gp.channels[i].rx_bytes.push(0)
+            }
+            return data.len()
+        }
+    }
+    0
+}
+
+/// Read up to `max_len` bytes from an open pipe channel's host->guest buffer.
+pub fn GoldfishPipe.read_pipe(mut gp: GoldfishPipe, channel_id: u32, max_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..gp.channels.len() {
+        if gp.channels[i].id == channel_id {
+            let take = if max_len < gp.channels[i].rx_bytes.len() {
+                max_len
+            } else {
+                gp.channels[i].rx_bytes.len()
+            }
+            for _k in 0..take {
+                let b = gp.channels[i].rx_bytes[0]
+                out.push(b)
+                let _ = gp.channels[i].rx_bytes.remove(0) catch {
+                    std.NotFound { .. } => break
+                }
+            }
+            return out
+        }
+    }
+    out
+}
+
+pub fn GoldfishPipe.read_reg(gp: GoldfishPipe, offset: u64) -> u32 {
+    if offset == GPIPE_REG_VERSION { return GPIPE_VERSION_V2 }
+    if offset == GPIPE_REG_CMD { return gp.last_cmd }
+    if offset == GPIPE_REG_SIGNAL_BUFFER_COUNT { return gp.signal_count }
+    0
+}
+
+pub fn GoldfishPipe.write_reg(mut gp: GoldfishPipe, offset: u64, val: u32) {
+    if offset == GPIPE_REG_CMD { gp.last_cmd = val; return }
+    if offset == GPIPE_REG_SIGNAL_BUFFER_HIGH {
+        gp.signal_buf_gpa = (gp.signal_buf_gpa & 0x0000_0000_FFFF_FFFF) | (val.to_u64() << 32)
+        return
+    }
+    if offset == GPIPE_REG_SIGNAL_BUFFER {
+        gp.signal_buf_gpa = (gp.signal_buf_gpa & 0xFFFF_FFFF_0000_0000) | val.to_u64()
+        return
+    }
+    if offset == GPIPE_REG_SIGNAL_BUFFER_COUNT { gp.signal_count = val; return }
+}

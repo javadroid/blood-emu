@@ -1,0 +1,180 @@
+namespace hw
+
+pub const PCI_ADDR_PORT: u32 = 0xCF8
+pub const PCI_DATA_PORT: u32 = 0xCFC
+
+/// Single PCI function with 256-byte configuration space and up to 6 MMIO BARs.
+pub struct PciDevice {
+    pub config: Vec<u8>
+    pub bar_sizes: [u32; 6]
+    pub bar_bases: [u32; 6]
+    pub bar_probing: [bool; 6]
+}
+
+priv fn write_cfg16(mut cfg: Vec<u8>, off: u64, v: u16) {
+    cfg[off] = (v & 0xFF).to_u8()
+    cfg[off + 1] = ((v >> 8) & 0xFF).to_u8()
+}
+
+priv fn write_cfg32(mut cfg: Vec<u8>, off: u64, v: u32) {
+    cfg[off] = (v & 0xFF).to_u8()
+    cfg[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    cfg[off + 2] = ((v >> 16) & 0xFF).to_u8()
+    cfg[off + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+priv fn build_pci_device(
+    vendor: u16,
+    device: u16,
+    subsys_vendor: u16,
+    subsys_id: u16,
+    class_code: u8,
+    subclass: u8,
+    prog_if: u8,
+    bar0_base: u32,
+    bar0_size: u32,
+    irq_line: u8
+) -> PciDevice {
+    let cfg = Vec.filled<u8>(256, 0)
+    write_cfg16(mut cfg, 0x00, vendor)
+    write_cfg16(mut cfg, 0x02, device)
+    write_cfg16(mut cfg, 0x04, 0x0007) // IO + Mem + BusMaster enabled
+    write_cfg16(mut cfg, 0x06, 0x0000) // Status
+    cfg[0x08] = 0x01 // Revision
+    cfg[0x09] = prog_if
+    cfg[0x0A] = subclass
+    cfg[0x0B] = class_code
+    cfg[0x0E] = 0x00 // Header type 0 (single-function)
+    if bar0_size > 0 {
+        write_cfg32(mut cfg, 0x10, bar0_base & 0xFFFF_FFF0)
+    }
+    write_cfg16(mut cfg, 0x2C, subsys_vendor)
+    write_cfg16(mut cfg, 0x2E, subsys_id)
+    cfg[0x3C] = irq_line
+    cfg[0x3D] = if irq_line > 0 { 1 } else { 0 } // INTA#
+    PciDevice {
+        config: cfg
+        bar_sizes: [bar0_size, 0, 0, 0, 0, 0]
+        bar_bases: [bar0_base & 0xFFFF_FFF0, 0, 0, 0, 0, 0]
+        bar_probing: [false, false, false, false, false, false]
+    }
+}
+
+/// PCI Configuration Mechanism #1 (ports `0xCF8`..`0xCFF`) exposing the Intel 440FX host bridge
+/// plus VirtIO-PCI devices (blk, input, console, gpu, net) and Ranchu `goldfish_pipe`.
+pub struct PciBus {
+    pub config_addr: u32 = 0
+    pub devices: Vec<PciDevice>
+}
+
+pub fn PciBus.new() -> PciBus {
+    let devs: Vec<PciDevice> = []
+    // 00:00.0 Intel 440FX Host Bridge
+    devs.push(build_pci_device(0x8086, 0x1237, 0x1AF4, 0x1100, 0x06, 0x00, 0x00, 0, 0, 0))
+    // 00:01.0 VirtIO-PCI Block
+    devs.push(build_pci_device(0x1AF4, 0x1001, 0x1AF4, 0x0002, 0x01, 0x00, 0x00, 0xD000_0000, 0x1000, 5))
+    // 00:02.0 VirtIO-PCI Input
+    devs.push(build_pci_device(0x1AF4, 0x1052, 0x1AF4, 0x0012, 0x09, 0x80, 0x00, 0xD000_1000, 0x1000, 6))
+    // 00:03.0 VirtIO-PCI Console
+    devs.push(build_pci_device(0x1AF4, 0x1003, 0x1AF4, 0x0003, 0x07, 0x80, 0x00, 0xD000_2000, 0x1000, 7))
+    // 00:04.0 VirtIO-PCI GPU
+    devs.push(build_pci_device(0x1AF4, 0x1050, 0x1AF4, 0x0010, 0x03, 0x00, 0x00, 0xD000_3000, 0x1000, 8))
+    // 00:05.0 VirtIO-PCI Net
+    devs.push(build_pci_device(0x1AF4, 0x1000, 0x1AF4, 0x0001, 0x02, 0x00, 0x00, 0xD000_4000, 0x1000, 9))
+    // 00:06.0 Android Ranchu Goldfish Pipe
+    devs.push(build_pci_device(0x1AF4, 0x1110, 0x1AF4, 0x1110, 0x00, 0xFF, 0x00, 0xD000_5000, 0x1000, 10))
+    PciBus { config_addr: 0, devices: devs }
+}
+
+pub fn PciBus.owns_port(port: u32) -> bool {
+    port >= 0xCF8 && port <= 0xCFF
+}
+
+@overflow(wrap)
+pub fn PciBus.read_port(bus: PciBus, port: u32, size: u32) -> u32 {
+    if port == PCI_ADDR_PORT {
+        return bus.config_addr
+    }
+    if port >= PCI_DATA_PORT && port <= 0xCFF {
+        if (bus.config_addr & 0x8000_0000) == 0 {
+            return 0xFFFF_FFFF
+        }
+        let pci_bus = (bus.config_addr >> 16) & 0xFF
+        let pci_dev = (bus.config_addr >> 11) & 0x1F
+        let pci_func = (bus.config_addr >> 8) & 0x07
+        let reg_base = bus.config_addr & 0xFC
+        let byte_off = (port - PCI_DATA_PORT)
+        let reg = (reg_base + byte_off).to_u64()
+
+        if pci_bus != 0 || pci_func != 0 || pci_dev.to_u64() >= bus.devices.len() {
+            return 0xFFFF_FFFF
+        }
+        let dev = bus.devices[pci_dev.to_u64()]
+        // Check if BAR0..BAR5 is currently in size-probe mode
+        if reg_base >= 0x10 && reg_base <= 0x24 {
+            let bar_idx = ((reg_base - 0x10) / 4).to_u64()
+            if dev.bar_probing[bar_idx] {
+                let sz = dev.bar_sizes[bar_idx]
+                let mask: u32 = if sz > 0 { (0 - sz) & 0xFFFF_FFF0 } else { 0 }
+                return (mask >> (byte_off * 8))
+            }
+        }
+        let nbytes: u64 = if size == 1 || size == 2 || size == 4 { size.to_u64() } else { 4 }
+        let out: u32 = 0
+        for i in 0..nbytes {
+            if reg + i < dev.config.len() {
+                out |= dev.config[reg + i].to_u32() << (i.to_u32() * 8)
+            } else {
+                out |= 0xFFu32 << (i.to_u32() * 8)
+            }
+        }
+        return out
+    }
+    0xFFFF_FFFF
+}
+
+pub fn PciBus.write_port(mut bus: PciBus, port: u32, size: u32, val: u32) {
+    if port == PCI_ADDR_PORT {
+        bus.config_addr = val & 0xFFFF_FFFC
+        return
+    }
+    if port >= PCI_DATA_PORT && port <= 0xCFF {
+        if (bus.config_addr & 0x8000_0000) == 0 {
+            return
+        }
+        let pci_bus = (bus.config_addr >> 16) & 0xFF
+        let pci_dev = (bus.config_addr >> 11) & 0x1F
+        let pci_func = (bus.config_addr >> 8) & 0x07
+        let reg_base = bus.config_addr & 0xFC
+        let byte_off = port - PCI_DATA_PORT
+        let reg = (reg_base + byte_off).to_u64()
+
+        if pci_bus != 0 || pci_func != 0 || pci_dev.to_u64() >= bus.devices.len() {
+            return
+        }
+        let d_idx = pci_dev.to_u64()
+        if reg_base >= 0x10 && reg_base <= 0x24 && byte_off == 0 && (size == 4 || size == 0) {
+            let bar_idx = ((reg_base - 0x10) / 4).to_u64()
+            let bar_sz = bus.devices[d_idx].bar_sizes[bar_idx]
+            if bar_sz > 0 {
+                if val == 0xFFFF_FFFF {
+                    bus.devices[d_idx].bar_probing[bar_idx] = true
+                    return
+                }
+                bus.devices[d_idx].bar_probing[bar_idx] = false
+                let new_base = val & 0xFFFF_FFF0
+                bus.devices[d_idx].bar_bases[bar_idx] = new_base
+                write_cfg32(mut bus.devices[d_idx].config, reg_base.to_u64(), new_base)
+                return
+            }
+        }
+        // Generic config write (skip read-only vendor/device ID at 0x00..0x03)
+        if reg < 4 { return }
+        let nbytes: u64 = if size == 1 || size == 2 || size == 4 { size.to_u64() } else { 4 }
+        for i in 0..nbytes {
+            if reg + i < bus.devices[d_idx].config.len() {
+                bus.devices[d_idx].config[reg + i] = ((val >> (i.to_u32() * 8)) & 0xFF).to_u8()
+            }
+        }
+    }
+}

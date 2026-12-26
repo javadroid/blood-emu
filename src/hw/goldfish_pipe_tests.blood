@@ -1,0 +1,20 @@
+namespace hw
+
+test "GoldfishPipe serves boot-properties and adb host:version handshake" {
+    let gp = GoldfishPipe.new()
+    assert gp.read_reg(GPIPE_REG_VERSION) == GPIPE_VERSION_V2
+
+    let prop_ch = gp.open_pipe("pipe:qemud:boot-properties")
+    let raw_props = gp.read_pipe(prop_ch, 512)
+    let text = std.text.from_utf8_slice(raw_props.view_of()) ?? ""
+    assert text.contains("ro.kernel.qemu=1")
+    assert text.contains("ro.opengles.version=196610")
+
+    let adb_ch = gp.open_pipe("pipe:qemud:adb")
+    let req = std.bytes.of_str("000Chost:version")
+    assert gp.write_pipe(adb_ch, req.view_of()) == req.len()
+    let resp_raw = gp.read_pipe(adb_ch, 64)
+    let resp = std.text.from_utf8_slice(resp_raw.view_of()) ?? ""
+    assert resp == "OKAY00040029"
+    assert gp.adb_commands == 1
+}

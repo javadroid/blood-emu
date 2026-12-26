@@ -1,0 +1,43 @@
+namespace virtio
+
+test "VirtioNet SLIRP responds to ARP request for gateway 10.0.2.2" {
+    let net = VirtioNet.new()
+    let arp = Vec.filled<u8>(42, 0)
+    // Broadcast dst
+    for i in 0..6u64 { arp[i] = 0xFF }
+    // Guest src MAC
+    arp[6] = 0x52; arp[7] = 0x54; arp[8] = 0x00; arp[9] = 0x12; arp[10] = 0x34; arp[11] = 0x56
+    arp[12] = 0x08; arp[13] = 0x06 // ARP
+    arp[15] = 1; arp[16] = 0x08; arp[18] = 6; arp[19] = 4; arp[21] = 1 // request
+    arp[28] = 10; arp[29] = 0; arp[30] = 2; arp[31] = 15 // sender IP
+    arp[38] = 10; arp[39] = 0; arp[40] = 2; arp[41] = 2  // target IP (gateway)
+
+    net.handle_tx_frame(arp.view_of())
+    assert net.arp_replies == 1
+    assert net.rx_frames.len() == 1
+    assert net.rx_frames[0][21] == 2 // ARP reply
+    assert net.rx_frames[0][28] == 10 && net.rx_frames[0][31] == 2
+}
+
+test "VirtioNet SLIRP responds to ICMP Echo Request with valid checksum" {
+    let net = VirtioNet.new()
+    let pkt = Vec.filled<u8>(42, 0)
+    pkt[12] = 0x08; pkt[13] = 0x00 // IPv4
+    pkt[14] = 0x45 // version 4, IHL 5 (20 bytes)
+    pkt[17] = 28   // total length 28
+    pkt[22] = 64   // TTL
+    pkt[23] = 1    // ICMP
+    // src 10.0.2.15 -> dst 10.0.2.2
+    pkt[26] = 10; pkt[27] = 0; pkt[28] = 2; pkt[29] = 15
+    pkt[30] = 10; pkt[31] = 0; pkt[32] = 2; pkt[33] = 2
+    // ICMP Echo Request (type 8)
+    pkt[34] = 8; pkt[35] = 0
+
+    net.handle_tx_frame(pkt.view_of())
+    assert net.icmp_replies == 1
+    assert net.rx_frames.len() == 1
+    let r = net.rx_frames[0].view_of()
+    assert r[34] == 0 // Echo Reply
+    assert internet_checksum(r[14..34]) == 0
+    assert internet_checksum(r[34..42]) == 0
+}

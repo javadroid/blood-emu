@@ -319,7 +319,7 @@ pub fn boot_android_kernel(
         fail arch.VmmError.new("WHvCreateVirtualProcessor failed (HRESULT=${vc_rc})")
     }
 
-    let base_cmd = "console=ttyS0,115200 earlyprintk=serial,0x3f8,115200 keep_bootcon nokaslr noapic lpj=1000000 androidboot.hardware=ranchu androidboot.selinux=permissive virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:8"
+    let base_cmd = "console=ttyS0,115200 earlyprintk=serial,0x3f8,115200 keep_bootcon nokaslr noapic kfence.sample_interval=0 acpi=off printk.devkmsg=on loglevel=7 androidboot.console=ttyS0 lpj=1000000 androidboot.hardware=ranchu androidboot.selinux=permissive virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:8 virtio_mmio.device=4K@0xd0004000:9"
     let cmdline = if extra_cmdline.is_empty() { base_cmd } else { "${base_cmd} ${extra_cmdline}" }
 
     let mem = GuestMemory.from_host(ram.raw_ptr(), ram_size)
