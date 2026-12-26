@@ -13,6 +13,8 @@ pub struct BootRunStats {
     pub blk_write_sectors: u64 = 0
     pub rng_bytes: u64 = 0
     pub hvc_bytes: u64 = 0
+    pub net_tx_frames: u64 = 0
+    pub net_rx_frames: u64 = 0
     pub irqs_injected: u64 = 0
     pub elapsed_ms: u64 = 0
     pub stop_reason: str = "unknown"
@@ -128,7 +130,7 @@ priv fn run_vcpu_loop(
                     bus.pio_out(port, size, value)
                     let _ = WhpxSys.vcpu_advance_rip(part, 0, rip + step_len)
                 }
-                if port >= 0xC000 && port < 0xC600 {
+                if port >= 0xC000 && port < 0xC700 {
                     bus.service_virtio_pci(mut mem, part)
                 }
                 if stream_serial {
@@ -224,6 +226,8 @@ priv fn run_vcpu_loop(
                               bus.pci_blk2.disk.write_sectors + bus.pci_blk3.disk.write_sectors
     stats.rng_bytes = bus.pci_rng.bytes_served
     stats.hvc_bytes = bus.pci_con.tx_bytes
+    stats.net_tx_frames = bus.pci_net.tx_frames
+    stats.net_rx_frames = bus.pci_net.rx_frames_sent
     stats.irqs_injected = bus.irqs_injected
     stats
 }

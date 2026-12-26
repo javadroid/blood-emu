@@ -13,7 +13,8 @@ pub struct IoBus {
     pub pci_blk2: virtio.VirtioPciBlk // 00:03.0 IO 0xC200 userdata.img (vdc)
     pub pci_con: virtio.VirtioPciConsole // 00:04.0 IO 0xC300 hvc0
     pub pci_rng: virtio.VirtioPciRng     // 00:05.0 IO 0xC400 rng
-    pub pci_blk3: virtio.VirtioPciBlk // 00:06.0 IO 0xC500 metadata/encryptionkey (vdd)
+    pub pci_blk3: virtio.VirtioPciBlk    // 00:06.0 IO 0xC500 metadata/encryptionkey (vdd)
+    pub pci_net: virtio.VirtioPciNet     // 00:08.0 IO 0xC600 eth0
     pub blk: virtio.VirtioBlk
     pub input: virtio.VirtioInput
     pub console: virtio.VirtioConsole
@@ -40,6 +41,7 @@ pub fn IoBus.new(fb_width: u32, fb_height: u32, move system_store: img.CowBlockS
         pci_con: virtio.VirtioPciConsole.new(19)
         pci_rng: virtio.VirtioPciRng.new(20)
         pci_blk3: virtio.VirtioPciBlk.new(img.FileCowDisk.empty(0, "blood-vdd"), 21)
+        pci_net: virtio.VirtioPciNet.new(23)
         blk: virtio.VirtioBlk.new(move system_store, "blood-system")
         input: virtio.VirtioInput.new()
         console: virtio.VirtioConsole.new()
@@ -70,6 +72,7 @@ pub fn IoBus.new_with_disks(
         pci_con: virtio.VirtioPciConsole.new(19)
         pci_rng: virtio.VirtioPciRng.new(20)
         pci_blk3: virtio.VirtioPciBlk.new(move vdd, 21)
+        pci_net: virtio.VirtioPciNet.new(23)
         blk: virtio.VirtioBlk.new(move empty_store, "blood-system")
         input: virtio.VirtioInput.new()
         console: virtio.VirtioConsole.new()
@@ -96,8 +99,8 @@ pub fn IoBus.pio_in(mut bus: IoBus, port: u32, size: u32) -> u32 {
     if PciBus.owns_port(port) {
         return bus.pci.read_port(port, size)
     }
-    // VirtIO-PCI Legacy I/O BAR0 ranges: 0xC000..0xC5FF (stride 0x100)
-    if port >= 0xC000 && port < 0xC600 {
+    // VirtIO-PCI Legacy I/O BAR0 ranges: 0xC000..0xC6FF (stride 0x100)
+    if port >= 0xC000 && port < 0xC700 {
         let slot = (port - 0xC000) / 0x100
         let off = (port - 0xC000) % 0x100
         if slot == 0 { return bus.pci_blk0.transport.read_port(off, size) }
@@ -106,6 +109,7 @@ pub fn IoBus.pio_in(mut bus: IoBus, port: u32, size: u32) -> u32 {
         if slot == 3 { return bus.pci_con.transport.read_port(off, size) }
         if slot == 4 { return bus.pci_rng.transport.read_port(off, size) }
         if slot == 5 { return bus.pci_blk3.transport.read_port(off, size) }
+        if slot == 6 { return bus.pci_net.transport.read_port(off, size) }
     }
     if PlatformDevices.owns_port(port) {
         return bus.platform.read_port(port)
@@ -124,7 +128,7 @@ pub fn IoBus.pio_out(mut bus: IoBus, port: u32, size: u32, val: u64) {
         bus.pci.write_port(port, size, v32)
         return
     }
-    if port >= 0xC000 && port < 0xC600 {
+    if port >= 0xC000 && port < 0xC700 {
         let slot = (port - 0xC000) / 0x100
         let off = (port - 0xC000) % 0x100
         if slot == 0 { bus.pci_blk0.transport.write_port(off, size, v32); return }
@@ -133,6 +137,7 @@ pub fn IoBus.pio_out(mut bus: IoBus, port: u32, size: u32, val: u64) {
         if slot == 3 { bus.pci_con.transport.write_port(off, size, v32); return }
         if slot == 4 { bus.pci_rng.transport.write_port(off, size, v32); return }
         if slot == 5 { bus.pci_blk3.transport.write_port(off, size, v32); return }
+        if slot == 6 { bus.pci_net.transport.write_port(off, size, v32); return }
     }
     if PlatformDevices.owns_port(port) {
         bus.platform.write_port(port, v32)
@@ -173,6 +178,11 @@ pub fn IoBus.service_virtio_pci(
     }
     if bus.pci_blk3.transport.notify_pending is .Some(_) {
         if bus.pci_blk3.process_host(mut mem) { inject_gsi(mut bus, part, bus.pci_blk3.irq_gsi) }
+    }
+    if bus.pci_net.transport.notify_pending is .Some(_) {
+        let tx_fired = bus.pci_net.process_tx_host(mut mem)
+        let rx_fired = bus.pci_net.flush_rx_host(mut mem)
+        if tx_fired || rx_fired { inject_gsi(mut bus, part, bus.pci_net.irq_gsi) }
     }
 }
 

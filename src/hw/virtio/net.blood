@@ -6,7 +6,7 @@ pub const VIRTIO_NET_F_MAC: u32 = 0x0020
 pub const VIRTIO_NET_F_STATUS: u32 = 0x010000
 
 /// VirtIO-MMIO v2 network device with built-in pure-Blood SLIRP micro-responder
-/// answering ARP requests and ICMP Echo (ping) requests for gateway `10.0.2.2`.
+/// answering ARP, ICMP Echo (ping), and DHCP Discover/Request for gateway `10.0.2.2`.
 pub struct VirtioNet {
     pub transport: MmioTransport
     pub mac: [u8; 6]
@@ -14,6 +14,7 @@ pub struct VirtioNet {
     pub tx_count: u64 = 0
     pub arp_replies: u64 = 0
     pub icmp_replies: u64 = 0
+    pub dhcp_replies: u64 = 0
 }
 
 pub fn VirtioNet.new() -> VirtioNet {
@@ -117,6 +118,78 @@ pub fn VirtioNet.handle_tx_frame(mut net: VirtioNet, frame: [u8]) {
             put_be16(mut reply, icmp_off + 2, icmp_ck)
             net.rx_frames.push(move reply)
             net.icmp_replies += 1
+            return
+        }
+
+        // IPv4 UDP DHCP Discover/Request (dst port 67) -> Offer/Ack (10.0.2.15)
+        let udp_off = icmp_off
+        if proto == 17 && frame.len() >= udp_off + 8 + 240 {
+            let src_port = be16(frame, udp_off)
+            let dst_port = be16(frame, udp_off + 2)
+            let dhcp_off = udp_off + 8
+            if src_port == 68 && dst_port == 67 &&
+               frame[dhcp_off + 236] == 0x63 && frame[dhcp_off + 237] == 0x82 &&
+               frame[dhcp_off + 238] == 0x53 && frame[dhcp_off + 239] == 0x63 {
+                // Find DHCP message type option (53): 1=DISCOVER -> 2=OFFER, 3=REQUEST -> 5=ACK
+                let msg_type: u8 = 0
+                let opt = dhcp_off + 240
+                while opt + 1 < frame.len() {
+                    let code = frame[opt]
+                    if code == 255 { break }
+                    if code == 0 { opt += 1; continue }
+                    let olen = frame[opt + 1].to_u64()
+                    if code == 53 && olen >= 1 && opt + 2 < frame.len() {
+                        msg_type = frame[opt + 2]
+                        break
+                    }
+                    opt += 2 + olen
+                }
+                let reply_type: u8 = if msg_type == 1 { 2 } else if msg_type == 3 { 5 } else { 0 }
+                if reply_type != 0 {
+                    let dhcp_len: u64 = 300
+                    let udp_len = 8 + dhcp_len
+                    let ip_len = 20 + udp_len
+                    let total_len = 14 + ip_len
+                    let r = Vec.filled<u8>(total_len, 0)
+                    // Ethernet broadcast/client dst, gw_mac src, IPv4
+                    for i in 0..6u64 {
+                        r[i] = frame[6 + i]
+                        r[6 + i] = gw_mac[i]
+                    }
+                    put_be16(mut r, 12, 0x0800)
+                    // IPv4 header
+                    r[14] = 0x45
+                    put_be16(mut r, 16, ip_len.to_u16())
+                    r[22] = 64; r[23] = 17
+                    r[26] = 10; r[27] = 0; r[28] = 2; r[29] = 2
+                    r[30] = 255; r[31] = 255; r[32] = 255; r[33] = 255
+                    let ip_ck = internet_checksum(r[14..34])
+                    put_be16(mut r, 24, ip_ck)
+                    // UDP header (67 -> 68, checksum 0 = optional for IPv4)
+                    put_be16(mut r, 34, 67)
+                    put_be16(mut r, 36, 68)
+                    put_be16(mut r, 38, udp_len.to_u16())
+                    // BOOTP reply
+                    let d = 42u64
+                    r[d + 0] = 2; r[d + 1] = 1; r[d + 2] = 6
+                    for i in 0..4u64 { r[d + 4 + i] = frame[dhcp_off + 4 + i] } // xid
+                    r[d + 16] = 10; r[d + 17] = 0; r[d + 18] = 2; r[d + 19] = 15 // yiaddr
+                    r[d + 20] = 10; r[d + 21] = 0; r[d + 22] = 2; r[d + 23] = 2  // siaddr
+                    for i in 0..6u64 { r[d + 28 + i] = frame[dhcp_off + 28 + i] } // chaddr
+                    // DHCP magic cookie
+                    r[d + 236] = 0x63; r[d + 237] = 0x82; r[d + 238] = 0x53; r[d + 239] = 0x63
+                    let o = d + 240
+                    r[o] = 53; r[o + 1] = 1; r[o + 2] = reply_type; o += 3
+                    r[o] = 54; r[o + 1] = 4; r[o + 2] = 10; r[o + 3] = 0; r[o + 4] = 2; r[o + 5] = 2; o += 6
+                    r[o] = 51; r[o + 1] = 4; r[o + 2] = 0; r[o + 3] = 1; r[o + 4] = 0x51; r[o + 5] = 0x80; o += 6 // 86400s
+                    r[o] = 1; r[o + 1] = 4; r[o + 2] = 255; r[o + 3] = 255; r[o + 4] = 255; r[o + 5] = 0; o += 6
+                    r[o] = 3; r[o + 1] = 4; r[o + 2] = 10; r[o + 3] = 0; r[o + 4] = 2; r[o + 5] = 2; o += 6
+                    r[o] = 6; r[o + 1] = 4; r[o + 2] = 10; r[o + 3] = 0; r[o + 4] = 2; r[o + 5] = 3; o += 6
+                    r[o] = 255
+                    net.rx_frames.push(move r)
+                    net.dhcp_replies += 1
+                }
+            }
         }
     }
 }

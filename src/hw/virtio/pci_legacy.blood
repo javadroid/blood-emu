@@ -293,6 +293,124 @@ pub fn VirtioPciConsole.process_tx_host(
     fired
 }
 
+/// Push host->guest bytes into the VirtIO-PCI Console RX virtqueue (queue 0).
+pub fn VirtioPciConsole.push_rx_host(
+    mut con: VirtioPciConsole,
+    mut mem: vmm.GuestMemory,
+    data: [u8]
+) -> bool needs { vmm.WhpxSys } {
+    if data.is_empty() || con.transport.queues.is_empty() { return false }
+    let q = con.transport.queues[0]
+    let head_opt = pop_legacy_avail_host(mem, mut q) catch { arch.VmmError { .. } => return false }
+    con.transport.queues[0] = q
+    let .Some(head) = head_opt else { return false }
+
+    let chain = read_legacy_chain_host(mem, con.transport.queues[0], head) catch {
+        arch.VmmError { .. } => return false
+    }
+    let copied: u64 = 0
+    for i in 0..chain.len() {
+        let d = chain[i]
+        if (d.flags & VRING_DESC_F_WRITE) != 0 && d.len > 0 && copied < data.len() {
+            let rem = data.len() - copied
+            let take = if d.len.to_u64() < rem { d.len.to_u64() } else { rem }
+            let _ = mem.write_bytes(d.addr, data[copied..copied + take]) catch { arch.VmmError { .. } => break }
+            copied += take
+        }
+    }
+    let _ = push_legacy_used_host(mut mem, con.transport.queues[0], head, copied.to_u32()) catch { arch.VmmError { .. } => () }
+    con.transport.isr |= 1
+    true
+}
+
+/// VirtIO-PCI Legacy 0.9.5 Network device (`eth0`) using 10-byte `virtio_net_hdr`
+/// backed by the pure-Blood SLIRP micro-responder (ARP, ICMP echo, DHCP).
+pub const VIRTIO_NET_LEGACY_HDR_LEN: u64 = 10
+
+pub struct VirtioPciNet {
+    pub transport: LegacyPciTransport
+    pub slirp: VirtioNet
+    pub irq_gsi: u32
+    pub tx_frames: u64 = 0
+    pub rx_frames_sent: u64 = 0
+}
+
+pub fn VirtioPciNet.new(irq_gsi: u32) -> VirtioPciNet {
+    let t = LegacyPciTransport.new(VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS, 2, 64, 16)
+    let slirp = VirtioNet.new()
+    for i in 0..6u64 { t.config[i] = slirp.mac[i] }
+    t.config[6] = 1 // VIRTIO_NET_S_LINK_UP
+    t.config[7] = 0
+    VirtioPciNet { transport: t, slirp, irq_gsi }
+}
+
+pub fn VirtioPciNet.process_tx_host(
+    mut net: VirtioPciNet,
+    mut mem: vmm.GuestMemory
+) -> bool needs { vmm.WhpxSys } {
+    let fired = false
+    net.transport.notify_pending = .None
+    if net.transport.queues.len() < 2 { return false }
+    loop {
+        let q = net.transport.queues[1]
+        let head_opt = pop_legacy_avail_host(mem, mut q) catch { arch.VmmError { .. } => return fired }
+        net.transport.queues[1] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_legacy_chain_host(mem, net.transport.queues[1], head) catch {
+            arch.VmmError { .. } => break
+        }
+        let pkt: Vec<u8> = []
+        for i in 0..chain.len() {
+            let d = chain[i]
+            if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
+                let seg = mem.read_vec(d.addr, d.len.to_u64()) catch { arch.VmmError { .. } => [] }
+                for k in 0..seg.len() { pkt.push(seg[k]) }
+            }
+        }
+        if pkt.len() > VIRTIO_NET_LEGACY_HDR_LEN {
+            net.slirp.handle_tx_frame(pkt[VIRTIO_NET_LEGACY_HDR_LEN..pkt.len()])
+            net.tx_frames += 1
+        }
+        let _ = push_legacy_used_host(mut mem, net.transport.queues[1], head, 0) catch { arch.VmmError { .. } => () }
+        net.transport.isr |= 1
+        fired = true
+    }
+    fired
+}
+
+pub fn VirtioPciNet.flush_rx_host(
+    mut net: VirtioPciNet,
+    mut mem: vmm.GuestMemory
+) -> bool needs { vmm.WhpxSys } {
+    let fired = false
+    if net.transport.queues.is_empty() { return false }
+    loop {
+        if net.slirp.rx_frames.is_empty() { break }
+        let q = net.transport.queues[0]
+        let head_opt = pop_legacy_avail_host(mem, mut q) catch { arch.VmmError { .. } => return fired }
+        net.transport.queues[0] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_legacy_chain_host(mem, net.transport.queues[0], head) catch {
+            arch.VmmError { .. } => break
+        }
+        let frame = net.slirp.rx_frames[0].clone()
+        let _ = net.slirp.rx_frames.remove(0) catch { std.NotFound { .. } => break }
+        let total = VIRTIO_NET_LEGACY_HDR_LEN + frame.len()
+        if chain.len() >= 1 && chain[0].len.to_u64() >= total {
+            let hdr = Vec.filled<u8>(VIRTIO_NET_LEGACY_HDR_LEN, 0)
+            let _ = mem.write_bytes(chain[0].addr, hdr.view_of()) catch { arch.VmmError { .. } => break }
+            let _ = mem.write_bytes(chain[0].addr + VIRTIO_NET_LEGACY_HDR_LEN, frame.view_of()) catch { arch.VmmError { .. } => break }
+            let _ = push_legacy_used_host(mut mem, net.transport.queues[0], head, total.to_u32()) catch { arch.VmmError { .. } => () }
+            net.transport.isr |= 1
+            net.rx_frames_sent += 1
+            fired = true
+        }
+    }
+    fired
+}
+
 /// VirtIO-PCI Legacy Entropy device (`virtio-rng`) preventing `/dev/urandom` boot stalls.
 pub struct VirtioPciRng {
     pub transport: LegacyPciTransport

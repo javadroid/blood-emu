@@ -359,6 +359,7 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, img.DiskSys, std
     println("  total_exits  : ${stats.total_exits} (io=${stats.io_exits}, mmio=${stats.mmio_exits}, cpuid=${stats.cpuid_exits}, msr=${stats.msr_exits})")
     println("  serial_bytes : ${stats.serial_bytes}")
     println("  blk_io       : read=${stats.blk_read_sectors} write=${stats.blk_write_sectors} sectors")
+    println("  net_io       : tx=${stats.net_tx_frames} rx=${stats.net_rx_frames} frames")
     println("  rng_hvc_irq  : rng=${stats.rng_bytes}B hvc=${stats.hvc_bytes}B irqs=${stats.irqs_injected}")
     println("  elapsed_ms   : ${stats.elapsed_ms}")
     println("  last_rip     : ${stats.last_rip}")
@@ -684,7 +685,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
-    provide { vmm.WhpxSys, display.WinDispSys, img.DiskSys } {
+    provide { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys } {
         let args = std.os.args()
         if args.is_empty() {
             return cmd_probe()

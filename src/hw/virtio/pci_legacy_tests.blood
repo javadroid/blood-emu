@@ -18,3 +18,41 @@ test "LegacyPciTransport configures QUEUE_PFN, aligns used ring, and clears ISR 
     t.write_port(LPCI_STATUS, 1, 0) // reset
     assert t.queues[0].pfn == 0
 }
+
+test "VirtioPciNet SLIRP answers ARP, ICMP echo, and DHCP Discover" {
+    let net = VirtioPciNet.new(23)
+    assert net.transport.config[0] == 0x52
+    assert net.transport.config[6] == 1 // link up
+
+    // ARP Request for 10.0.2.2
+    let arp = Vec.filled<u8>(42, 0)
+    for i in 0..6u64 { arp[i] = 0xFF }
+    arp[12] = 0x08; arp[13] = 0x06
+    arp[15] = 1; arp[16] = 0x08; arp[18] = 6; arp[19] = 4; arp[21] = 1
+    arp[28] = 10; arp[29] = 0; arp[30] = 2; arp[31] = 15
+    arp[38] = 10; arp[39] = 0; arp[40] = 2; arp[41] = 2
+    net.slirp.handle_tx_frame(arp.view_of())
+    assert net.slirp.arp_replies == 1
+
+    // DHCP Discover (UDP 68 -> 67, option 53 = 1)
+    let dhcp = Vec.filled<u8>(42 + 244, 0)
+    dhcp[12] = 0x08; dhcp[13] = 0x00; dhcp[14] = 0x45; dhcp[23] = 17
+    dhcp[34] = 0; dhcp[35] = 68; dhcp[36] = 0; dhcp[37] = 67
+    let d = 42u64
+    dhcp[d + 236] = 0x63; dhcp[d + 237] = 0x82; dhcp[d + 238] = 0x53; dhcp[d + 239] = 0x63
+    dhcp[d + 240] = 53; dhcp[d + 241] = 1; dhcp[d + 242] = 1; dhcp[d + 243] = 255
+    net.slirp.handle_tx_frame(dhcp.view_of())
+    assert net.slirp.dhcp_replies == 1
+    assert net.slirp.rx_frames.len() == 2
+    // Verify DHCP Offer assigns yiaddr = 10.0.2.15
+    let offer = net.slirp.rx_frames[1].view_of()
+    assert offer[42 + 16] == 10 && offer[42 + 17] == 0 && offer[42 + 18] == 2 && offer[42 + 19] == 15
+    assert offer[42 + 242] == 2 // DHCPOFFER
+}
+
+test "VirtioPciConsole configures RX and TX queues" {
+    let con = VirtioPciConsole.new(19)
+    assert con.transport.queues.len() == 2
+    assert con.transport.read_port(LPCI_CONFIG, 1) == 80
+    assert con.transport.read_port(LPCI_CONFIG + 2, 1) == 24
+}
