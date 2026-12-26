@@ -287,9 +287,22 @@ priv fn open_or_empty(image_dir: str, fname: str, label: str) -> img.FileCowDisk
     }
 }
 
+priv fn open_or_format_userdata(image_dir: str) -> img.FileCowDisk needs { img.DiskSys } {
+    let raw = open_or_empty(image_dir, "userdata.img", "android-userdata")
+    if raw.handle != 0 && raw.size_bytes >= 16 * 1024 * 1024 {
+        let magic_buf = raw.read_range(1080, 2)
+        if magic_buf.len() == 2 && magic_buf[0] == 0x53 && magic_buf[1] == 0xEF {
+            return raw
+        }
+    }
+    raw.close()
+    img.format_ext4_cow_disk(512, "android-userdata")
+}
+
 /// Boot real Android 14 `kernel-ranchu` + `ramdisk.img` with file-backed `system.img`,
-/// `vendor.img`, `userdata.img`, `encryptionkey.img` attached via VirtIO-PCI Legacy I/O
-/// (`00:01.0`..`00:06.0`), ACPI MADT + 24-entry IOAPIC, and WHPX hardware Local APIC timer.
+/// `vendor.img`, `userdata.img` (or pure-Blood formatted 512 MiB ext4 CoW disk when stubbed),
+/// and `encryptionkey.img` attached via VirtIO-PCI Legacy I/O (`00:01.0`..`00:06.0`),
+/// ACPI MADT + 24-entry IOAPIC, and WHPX hardware Local APIC timer.
 pub fn boot_android_kernel(
     image_dir: str,
     ram_mb: u64,
@@ -329,7 +342,7 @@ pub fn boot_android_kernel(
     // Open Android disk images read-only with 4 KiB CoW overlays (zero full-file RAM load)
     let vda = open_or_empty(image_dir, "system.img", "android-system")
     let vdb = open_or_empty(image_dir, "vendor.img", "android-vendor")
-    let vdc = open_or_empty(image_dir, "userdata.img", "android-userdata")
+    let vdc = open_or_format_userdata(image_dir)
     let vdd = open_or_empty(image_dir, "encryptionkey.img", "android-metadata")
 
     let vb_suffix = ""

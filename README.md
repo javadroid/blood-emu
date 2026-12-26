@@ -4,8 +4,8 @@ A from-scratch **WHPX Hypervisor VMM**, **Android Emulator**, **Blood Guest/Imag
 
 - **Single native executable:** `~0.66 MB` (`target\blood-android-emu.exe`)
 - **Live emulator window memory:** **`~10 MB` Working Set** (`5.38 MB` private, flat)
-- **Test suite:** **`28 / 28` passing** (`blood check`, `blood test`)
-- **Live Android 14 boot:** Boots `Linux 6.1.23-android14-4` (`kernel-ranchu`) with file-backed `system.img`/`vendor.img`/`userdata.img`/`encryptionkey.img` over VirtIO-PCI Legacy, mounts `/metadata`, `/system`, `/vendor`, `/product`, `/system_dlkm`, `/system_ext` (with `dm-verity`), and reaches **Android 14 Second-Stage Init** (`apexd-bootstrap`, `dlkm_loader`, `logd`, `lmkd`, `servicemanager`, `hwservicemanager`, `vold`, `keymint`) in **`~11.6 s`**
+- **Test suite:** **`29 / 29` passing** (`blood check`, `blood test`)
+- **Live Android 14 boot:** Boots `Linux 6.1.23-android14-4` (`kernel-ranchu`) with file-backed `system.img`/`vendor.img`/`encryptionkey.img` and a pure-Blood formatted 512 MiB sparse ext4 CoW `/data` disk (`vdc`), passes `dm-verity`, mounts `/metadata`, `/system`, `/vendor`, `/product`, `/system_dlkm`, `/system_ext`, and **`/data`**, decompresses all 34 APEXes, and launches **`zygote`**, **`adbd`**, **`surfaceflinger`**, **`vendor.hwcomposer-3`**, **`vendor.gralloc-3-0`**, **`netd`**, **`audioserver`**, **`cameraserver`**, and **`servicemanager`** (851K sectors read, 439K sectors written, 7,549 live VirtIO-PCI interrupts)
 
 ---
 

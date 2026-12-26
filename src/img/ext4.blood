@@ -1,0 +1,225 @@
+namespace img
+
+priv const EXT4_BLOCK_SIZE: u64 = 4096
+priv const EXT4_BLOCKS_PER_GROUP: u64 = 32768
+priv const EXT4_INODES_PER_GROUP: u64 = 8192
+priv const EXT4_INODE_SIZE: u64 = 256
+priv const EXT4_ITABLE_BLOCKS: u64 = 512 // 8192 * 256 / 4096
+priv const EXT4_MAGIC: u16 = 0xEF53
+priv const EXT4_EXTENT_MAGIC: u16 = 0xF30A
+
+priv fn put_u16(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = (v & 0xFF).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
+}
+
+priv fn put_u32(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFF).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFF).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+priv fn has_sparse_super(g: u64) -> bool {
+    g == 0 || g == 1 || g == 3 || g == 5 || g == 7 || g == 9
+}
+
+priv fn set_bit_range(mut bmap: Vec<u8>, count: u64) {
+    for i in 0..count {
+        let byte_idx = i / 8
+        let bit_idx = (i % 8).to_u8()
+        bmap[byte_idx] = bmap[byte_idx] | (1u8 << bit_idx)
+    }
+}
+
+priv fn build_superblock(
+    groups: u64,
+    group_nr: u16,
+    total_free_blocks: u32,
+    total_free_inodes: u32
+) -> Vec<u8> {
+    let sb = Vec.filled<u8>(EXT4_BLOCK_SIZE, 0)
+    // Primary superblock sits at byte offset 1024 inside block 0;
+    // backup superblocks sit at byte offset 0 inside their group's first block.
+    let base: u64 = if group_nr == 0 { 1024 } else { 0 }
+    let total_inodes = (groups * EXT4_INODES_PER_GROUP).to_u32()
+    let total_blocks = (groups * EXT4_BLOCKS_PER_GROUP).to_u32()
+
+    put_u32(mut sb, base + 0x00, total_inodes)
+    put_u32(mut sb, base + 0x04, total_blocks)
+    put_u32(mut sb, base + 0x08, 0) // s_r_blocks_count_lo
+    put_u32(mut sb, base + 0x0C, total_free_blocks)
+    put_u32(mut sb, base + 0x10, total_free_inodes)
+    put_u32(mut sb, base + 0x14, 0) // s_first_data_block (0 for 4 KiB blocks)
+    put_u32(mut sb, base + 0x18, 2) // s_log_block_size (4096)
+    put_u32(mut sb, base + 0x1C, 2) // s_log_cluster_size (4096)
+    put_u32(mut sb, base + 0x20, EXT4_BLOCKS_PER_GROUP.to_u32())
+    put_u32(mut sb, base + 0x24, EXT4_BLOCKS_PER_GROUP.to_u32())
+    put_u32(mut sb, base + 0x28, EXT4_INODES_PER_GROUP.to_u32())
+    put_u32(mut sb, base + 0x2C, 0) // s_mtime
+    put_u32(mut sb, base + 0x30, 1_700_000_000) // s_wtime
+    put_u16(mut sb, base + 0x34, 0) // s_mnt_count
+    put_u16(mut sb, base + 0x36, 0xFFFF) // s_max_mnt_count
+    put_u16(mut sb, base + 0x38, EXT4_MAGIC)
+    put_u16(mut sb, base + 0x3A, 1) // EXT4_VALID_FS
+    put_u16(mut sb, base + 0x3C, 1) // EXT4_ERRORS_CONTINUE
+    put_u16(mut sb, base + 0x3E, 0)
+    put_u32(mut sb, base + 0x40, 1_700_000_000) // s_lastcheck
+    put_u32(mut sb, base + 0x44, 0) // s_checkinterval
+    put_u32(mut sb, base + 0x48, 0) // s_creator_os (Linux)
+    put_u32(mut sb, base + 0x4C, 1) // s_rev_level (DYNAMIC_REV)
+    put_u16(mut sb, base + 0x50, 0) // s_def_resuid
+    put_u16(mut sb, base + 0x52, 0) // s_def_resgid
+    put_u32(mut sb, base + 0x54, 11) // s_first_ino
+    put_u16(mut sb, base + 0x58, EXT4_INODE_SIZE.to_u16())
+    put_u16(mut sb, base + 0x5A, group_nr)
+    // compat: EXT_ATTR (0x08) | DIR_INDEX (0x20)
+    put_u32(mut sb, base + 0x5C, 0x0028)
+    // incompat: FILETYPE (0x02) | EXTENTS (0x40) | ENCRYPT (0x10000)
+    put_u32(mut sb, base + 0x60, 0x10042)
+    // ro_compat: SPARSE_SUPER (0x01) | LARGE_FILE (0x02) | EXTRA_ISIZE (0x40) | VERITY (0x8000)
+    put_u32(mut sb, base + 0x64, 0x8043)
+
+    // Fixed deterministic 16-byte UUID
+    let uuid: [u8; 16] = [
+        0xB1, 0x00, 0xD0, 0xE4, 0x7A, 0x42, 0x4E, 0x11,
+        0x9B, 0xC0, 0xB1, 0x00, 0xD0, 0xDA, 0x7A, 0x01
+    ]
+    for i in 0..16u64 {
+        sb[base + 0x68 + i] = uuid[i]
+    }
+    let vol = std.bytes.of_str("userdata")
+    for i in 0..vol.len() {
+        sb[base + 0x78 + i] = vol[i]
+    }
+    sb[base + 0xFC] = 1 // s_def_hash_version (half MD4)
+    put_u16(mut sb, base + 0xFE, 32) // s_desc_size
+    put_u16(mut sb, base + 0x15C, 32) // s_min_extra_isize
+    put_u16(mut sb, base + 0x15E, 32) // s_want_extra_isize
+    put_u32(mut sb, base + 0x160, 1) // EXT2_FLAGS_SIGNED_HASH
+    sb
+}
+
+priv fn write_dir_inode(mut itable: Vec<u8>, ino: u64, mode: u16, links: u16, dir_blk: u32) {
+    // Inode 1 is at index 0 inside group 0's inode table
+    let off = (ino - 1) * EXT4_INODE_SIZE
+    put_u16(mut itable, off + 0x00, mode)
+    put_u16(mut itable, off + 0x02, 0) // uid
+    put_u32(mut itable, off + 0x04, EXT4_BLOCK_SIZE.to_u32()) // i_size_lo
+    put_u32(mut itable, off + 0x08, 1_700_000_000) // atime
+    put_u32(mut itable, off + 0x0C, 1_700_000_000) // ctime
+    put_u32(mut itable, off + 0x10, 1_700_000_000) // mtime
+    put_u16(mut itable, off + 0x1A, links)
+    put_u32(mut itable, off + 0x1C, 8) // 8 * 512B sectors = 4096 bytes
+    put_u32(mut itable, off + 0x20, 0x0008_0000) // EXT4_EXTENTS_FL
+    // ext4_extent_header at i_block (offset 0x28)
+    put_u16(mut itable, off + 0x28, EXT4_EXTENT_MAGIC)
+    put_u16(mut itable, off + 0x2A, 1) // eh_entries
+    put_u16(mut itable, off + 0x2C, 4) // eh_max
+    put_u16(mut itable, off + 0x2E, 0) // eh_depth
+    put_u32(mut itable, off + 0x30, 0) // eh_generation
+    // Single leaf extent mapping logical block 0 -> physical block dir_blk
+    put_u32(mut itable, off + 0x34, 0) // ee_block
+    put_u16(mut itable, off + 0x38, 1) // ee_len
+    put_u16(mut itable, off + 0x3A, 0) // ee_start_hi
+    put_u32(mut itable, off + 0x3C, dir_blk) // ee_start_lo
+    put_u16(mut itable, off + 0x80, 32) // i_extra_isize
+}
+
+priv fn write_dir_entry(mut blk: Vec<u8>, off: u64, ino: u32, rec_len: u16, file_type: u8, name: str) {
+    let nb = std.bytes.of_str(name)
+    put_u32(mut blk, off, ino)
+    put_u16(mut blk, off + 4, rec_len)
+    blk[off + 6] = nb.len().to_u8()
+    blk[off + 7] = file_type
+    for i in 0..nb.len() {
+        blk[off + 8 + i] = nb[i]
+    }
+}
+
+/// Format an in-memory sparse `FileCowDisk` with a clean, mountable 4 KiB-block ext4
+/// filesystem (zero external tools, ~100 KiB RAM footprint for a 512 MiB disk).
+pub fn format_ext4_cow_disk(size_mb: u64, label: str) -> FileCowDisk {
+    let clamped_mb = if size_mb < 256 { 256 } else { size_mb }
+    // Each block group is 32768 * 4096 = 128 MiB
+    let groups = (clamped_mb + 127) / 128
+    let total_bytes = groups * EXT4_BLOCKS_PER_GROUP * EXT4_BLOCK_SIZE
+    let disk = FileCowDisk.empty(total_bytes, label)
+
+    let gdt = Vec.filled<u8>(EXT4_BLOCK_SIZE, 0)
+    let total_free_blocks: u64 = 0
+
+    for g in 0..groups {
+        let gbase = g * EXT4_BLOCKS_PER_GROUP
+        let has_sb = has_sparse_super(g)
+        let bmap_blk = if has_sb { gbase + 2 } else { gbase }
+        let imap_blk = bmap_blk + 1
+        let itable_blk = imap_blk + 1
+        let used_blocks: u64 = (if has_sb { 4u64 } else { 2u64 }) + EXT4_ITABLE_BLOCKS + (if g == 0 { 2u64 } else { 0u64 })
+        let free_blocks = EXT4_BLOCKS_PER_GROUP - used_blocks
+        let used_inodes: u64 = if g == 0 { 11 } else { 0 }
+        let free_inodes = EXT4_INODES_PER_GROUP - used_inodes
+        let used_dirs: u16 = if g == 0 { 2 } else { 0 }
+        total_free_blocks += free_blocks
+
+        // Block bitmap
+        let bmap = Vec.filled<u8>(EXT4_BLOCK_SIZE, 0)
+        set_bit_range(mut bmap, used_blocks)
+        disk.dirty_blocks.insert(bmap_blk, move bmap)
+
+        // Inode bitmap (inodes 1..11 reserved in group 0)
+        let imap = Vec.filled<u8>(EXT4_BLOCK_SIZE, 0)
+        if g == 0 {
+            set_bit_range(mut imap, 11)
+        }
+        disk.dirty_blocks.insert(imap_blk, move imap)
+
+        // Group descriptor entry (32 bytes)
+        let doff = g * 32
+        put_u32(mut gdt, doff + 0x00, bmap_blk.to_u32())
+        put_u32(mut gdt, doff + 0x04, imap_blk.to_u32())
+        put_u32(mut gdt, doff + 0x08, itable_blk.to_u32())
+        put_u16(mut gdt, doff + 0x0C, free_blocks.to_u16())
+        put_u16(mut gdt, doff + 0x0E, free_inodes.to_u16())
+        put_u16(mut gdt, doff + 0x10, used_dirs)
+    }
+
+    let total_free_inodes = (groups * EXT4_INODES_PER_GROUP - 11).to_u32()
+
+    // Install primary & sparse-backup superblocks and GDTs
+    for g in 0..groups {
+        if has_sparse_super(g) {
+            let gbase = g * EXT4_BLOCKS_PER_GROUP
+            let sb = build_superblock(groups, g.to_u16(), total_free_blocks.to_u32(), total_free_inodes)
+            disk.dirty_blocks.insert(gbase, move sb)
+            let gdt_copy = Vec.with_capacity<u8>(EXT4_BLOCK_SIZE)
+            for i in 0..EXT4_BLOCK_SIZE { gdt_copy.push(gdt[i]) }
+            disk.dirty_blocks.insert(gbase + 1, move gdt_copy)
+        }
+    }
+
+    // Group 0 inode table block 0 holds inodes 1..16 (including "/" = 2 and "lost+found" = 11)
+    let itable0_blk: u64 = 4
+    let root_dir_blk: u32 = (itable0_blk + EXT4_ITABLE_BLOCKS).to_u32() // 516
+    let lf_dir_blk: u32 = root_dir_blk + 1 // 517
+
+    let itable0 = Vec.filled<u8>(EXT4_BLOCK_SIZE, 0)
+    write_dir_inode(mut itable0, 2, 0x41ED, 3, root_dir_blk) // "/" (040755)
+    write_dir_inode(mut itable0, 11, 0x41C0, 2, lf_dir_blk)  // "lost+found" (040700)
+    disk.dirty_blocks.insert(itable0_blk, move itable0)
+
+    // Root directory data block (516)
+    let root_dir = Vec.filled<u8>(EXT4_BLOCK_SIZE, 0)
+    write_dir_entry(mut root_dir, 0, 2, 12, 2, ".")
+    write_dir_entry(mut root_dir, 12, 2, 12, 2, "..")
+    write_dir_entry(mut root_dir, 24, 11, (EXT4_BLOCK_SIZE - 24).to_u16(), 2, "lost+found")
+    disk.dirty_blocks.insert(root_dir_blk.to_u64(), move root_dir)
+
+    // lost+found directory data block (517)
+    let lf_dir = Vec.filled<u8>(EXT4_BLOCK_SIZE, 0)
+    write_dir_entry(mut lf_dir, 0, 11, 12, 2, ".")
+    write_dir_entry(mut lf_dir, 12, 2, (EXT4_BLOCK_SIZE - 12).to_u16(), 2, "..")
+    disk.dirty_blocks.insert(lf_dir_blk.to_u64(), move lf_dir)
+
+    disk
+}
