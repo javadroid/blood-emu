@@ -1,0 +1,84 @@
+namespace emu
+
+priv fn push_u16_zip(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+}
+
+priv fn push_u32_zip(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+    v.push(((x >> 16) & 0xFF).to_u8())
+    v.push(((x >> 24) & 0xFF).to_u8())
+}
+
+priv fn push_str_zip(mut v: Vec<u8>, s: str) {
+    let bs = std.bytes.of_str(s)
+    for i in 0..bs.len() { v.push(bs[i]) }
+}
+
+test "parse_apk reads Central Directory even when LFH comp_size is zero (data descriptor)" {
+    let dx = dex.build_demo_dex("14", "34", "test")
+    let lib_stub = [0x7Fu8, 'E', 'L', 'F']
+    let zip: Vec<u8> = []
+
+    // LFH 0: classes.dex with comp_size=0 in LFH (simulating Gradle data descriptor!)
+    let lfh0: u32 = 0
+    push_u32_zip(mut zip, 0x0403_4B50)
+    push_u16_zip(mut zip, 20); push_u16_zip(mut zip, 8); push_u16_zip(mut zip, 0)
+    push_u16_zip(mut zip, 0); push_u16_zip(mut zip, 0)
+    push_u32_zip(mut zip, 0); push_u32_zip(mut zip, 0); push_u32_zip(mut zip, 0)
+    push_u16_zip(mut zip, 11); push_u16_zip(mut zip, 0)
+    push_str_zip(mut zip, "classes.dex")
+    for i in 0..dx.len() { zip.push(dx[i]) }
+
+    // LFH 1: lib/arm64-v8a/libflutter.so
+    let lfh1 = zip.len().to_u32()
+    push_u32_zip(mut zip, 0x0403_4B50)
+    push_u16_zip(mut zip, 20); push_u16_zip(mut zip, 0); push_u16_zip(mut zip, 0)
+    push_u16_zip(mut zip, 0); push_u16_zip(mut zip, 0)
+    push_u32_zip(mut zip, 0); push_u32_zip(mut zip, 4); push_u32_zip(mut zip, 4)
+    push_u16_zip(mut zip, 27); push_u16_zip(mut zip, 0)
+    push_str_zip(mut zip, "lib/arm64-v8a/libflutter.so")
+    for i in 0..4u64 { zip.push(lib_stub[i]) }
+
+    // Central Directory
+    let cd_off = zip.len().to_u32()
+    // CD 0
+    push_u32_zip(mut zip, 0x0201_4B50)
+    push_u16_zip(mut zip, 20); push_u16_zip(mut zip, 20); push_u16_zip(mut zip, 8); push_u16_zip(mut zip, 0)
+    push_u16_zip(mut zip, 0); push_u16_zip(mut zip, 0); push_u32_zip(mut zip, 0)
+    push_u32_zip(mut zip, dx.len().to_u32()); push_u32_zip(mut zip, dx.len().to_u32())
+    push_u16_zip(mut zip, 11); push_u16_zip(mut zip, 0); push_u16_zip(mut zip, 0)
+    push_u16_zip(mut zip, 0); push_u16_zip(mut zip, 0); push_u32_zip(mut zip, 0)
+    push_u32_zip(mut zip, lfh0)
+    push_str_zip(mut zip, "classes.dex")
+    // CD 1
+    push_u32_zip(mut zip, 0x0201_4B50)
+    push_u16_zip(mut zip, 20); push_u16_zip(mut zip, 20); push_u16_zip(mut zip, 0); push_u16_zip(mut zip, 0)
+    push_u16_zip(mut zip, 0); push_u16_zip(mut zip, 0); push_u32_zip(mut zip, 0)
+    push_u32_zip(mut zip, 4); push_u32_zip(mut zip, 4)
+    push_u16_zip(mut zip, 27); push_u16_zip(mut zip, 0); push_u16_zip(mut zip, 0)
+    push_u16_zip(mut zip, 0); push_u16_zip(mut zip, 0); push_u32_zip(mut zip, 0)
+    push_u32_zip(mut zip, lfh1)
+    push_str_zip(mut zip, "lib/arm64-v8a/libflutter.so")
+    let cd_sz = zip.len().to_u32() - cd_off
+
+    // EOCD
+    push_u32_zip(mut zip, 0x0605_4B50)
+    push_u16_zip(mut zip, 0); push_u16_zip(mut zip, 0)
+    push_u16_zip(mut zip, 2); push_u16_zip(mut zip, 2)
+    push_u32_zip(mut zip, cd_sz); push_u32_zip(mut zip, cd_off)
+    push_u16_zip(mut zip, 0)
+
+    let apk = parse_apk(move zip)?
+    let sum = apk.summarize()
+    assert sum.total_entries == 2
+    assert sum.dex_count == 1
+    assert sum.has_flutter
+    assert sum.abis.len() == 1 && sum.abis[0] == "arm64-v8a"
+    let dex_bytes = apk.extract_classes_dex()?
+    let dsum = dex.parse_dex_summary(dex_bytes.view_of())?
+    assert dsum.header.version == "035"
+    assert dsum.header.string_ids_size == 17
+}

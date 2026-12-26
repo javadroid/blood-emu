@@ -199,6 +199,76 @@ pub fn DexFile.find_method(d: DexFile, class_desc: str, name: str) -> Option<u64
     .None
 }
 
+/// Fast header + class-descriptor summary for large multi-DEX production APKs.
+pub struct DexSummary {
+    pub header: DexHeader
+    pub sample_classes: Vec<str>
+    pub has_flutter_activity: bool
+}
+
+/// Parse DEX header metadata and sample application/Flutter class descriptors on demand
+/// without allocating the entire string table (fast even on 10+ MB `classes.dex`).
+pub fn parse_dex_summary(raw: [u8]) -> DexSummary fails { arch.VmmError } {
+    if raw.len() < 112 {
+        fail arch.VmmError.new("DEX buffer too small (${raw.len()} bytes)")
+    }
+    if raw[0] != 'd' || raw[1] != 'e' || raw[2] != 'x' || raw[3] != '\n' || raw[7] != 0 {
+        fail arch.VmmError.new("invalid DEX magic")
+    }
+    let ver_bytes = [raw[4], raw[5], raw[6]]
+    let ver_str = std.text.from_utf8_slice(ver_bytes[0..3]) ?? "035"
+
+    let hdr = DexHeader {
+        version: ver_str
+        file_size: read_u32_le(raw, 32)
+        string_ids_size: read_u32_le(raw, 56)
+        string_ids_off: read_u32_le(raw, 60)
+        type_ids_size: read_u32_le(raw, 64)
+        type_ids_off: read_u32_le(raw, 68)
+        proto_ids_size: read_u32_le(raw, 72)
+        proto_ids_off: read_u32_le(raw, 76)
+        field_ids_size: read_u32_le(raw, 80)
+        field_ids_off: read_u32_le(raw, 84)
+        method_ids_size: read_u32_le(raw, 88)
+        method_ids_off: read_u32_le(raw, 92)
+        class_defs_size: read_u32_le(raw, 96)
+        class_defs_off: read_u32_le(raw, 100)
+    }
+
+    let sample_classes: Vec<str> = []
+    let has_flutter_activity = false
+    let max_scan: u64 = if hdr.class_defs_size.to_u64() < 4096 { hdr.class_defs_size.to_u64() } else { 4096 }
+
+    for c in 0..max_scan {
+        let cd_off = hdr.class_defs_off.to_u64() + c * 32
+        if cd_off + 4 > raw.len() { break }
+        let class_idx = read_u32_le(raw, cd_off).to_u64()
+        let tid_off = hdr.type_ids_off.to_u64() + class_idx * 4
+        if tid_off + 4 > raw.len() { continue }
+        let str_idx = read_u32_le(raw, tid_off).to_u64()
+        let sid_off = hdr.string_ids_off.to_u64() + str_idx * 4
+        if sid_off + 4 > raw.len() { continue }
+        let sdata_off = read_u32_le(raw, sid_off).to_u64()
+        if sdata_off >= raw.len() { continue }
+        let desc = read_mutf8_string(raw, sdata_off) ?? ""
+        if desc.contains("Flutter") || desc.contains("MainActivity") {
+            has_flutter_activity = true
+        }
+        if sample_classes.len() < 10 {
+            let is_boring = desc.starts_with("Ljava/") || desc.starts_with("Landroidx/") ||
+                            desc.starts_with("Lkotlin/") || desc.starts_with("Landroid/support/")
+            if !is_boring && !desc.is_empty() {
+                sample_classes.push(desc)
+            }
+        }
+        if sample_classes.len() >= 10 && has_flutter_activity {
+            break
+        }
+    }
+
+    DexSummary { header: hdr, sample_classes, has_flutter_activity }
+}
+
 /// Extract 16-bit Dalvik instruction code units from a `code_item` offset.
 pub fn DexFile.read_code_units(d: DexFile, code_off: u32) -> (u16, Vec<u16>) fails { arch.VmmError } {
     let off = code_off.to_u64()

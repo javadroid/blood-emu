@@ -368,6 +368,15 @@ priv fn hit_rect(x: i32, y: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
     x >= rx && x < rx + rw && y >= ry && y < ry + rh
 }
 
+priv fn apk_label_from_path(p: str) -> str {
+    let norm = p.replace("\\", "/")
+    let parts = norm.split("/")
+    if parts.len() >= 1 {
+        return parts[parts.len() - 1].clone()
+    }
+    p.clone()
+}
+
 priv fn cmd_run_emu(args: [str]) -> u8 needs { display.WinDispSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let model = "sdk_gphone64_x86_64"
     let ver = "14"
@@ -379,43 +388,160 @@ priv fn cmd_run_emu(args: [str]) -> u8 needs { display.WinDispSys, std.sys.Stdio
         sdk = info.sdk_level
     }
 
-    let dex_bytes: Vec<u8> = if flag_value(args, "--dex") is .Some(p) {
-        std.sys.Fs.read(p) catch {
+    let app_label = "blood-demo.apk"
+    let apk_size_bytes: u64 = 0
+    let is_inspector = false
+    let dex_bytes: Vec<u8> = []
+    let apk_sum = ApkSummary {
+        total_entries: 0, dex_count: 0, dex_total_bytes: 0,
+        classes_dex_comp: 0, classes_dex_uncomp: 0,
+        native_lib_count: 0, has_flutter: false, has_manifest: false,
+        abis: [], sample_libs: []
+    }
+
+    if flag_value(args, "--dex") is .Some(p) {
+        app_label = apk_label_from_path(p)
+        dex_bytes = std.sys.Fs.read(p) catch {
             std.sys.IoError { .. } => {
                 println("ERROR: failed to read DEX at ${p}")
                 return 1
             }
         }
-    } else if flag_value(args, "--apk") is .Some(p) {
+        apk_size_bytes = dex_bytes.len()
+        if dex_bytes.len() > 262_144 { is_inspector = true }
+    } else if flag_value(args, "--apk") is .Some(orig_p) {
+        let p = resolve_apk_path(orig_p)
+        app_label = apk_label_from_path(orig_p)
         let raw = std.sys.Fs.read(p) catch {
             std.sys.IoError { .. } => {
                 println("ERROR: failed to read APK at ${p}")
                 return 1
             }
         }
-        let apk = parse_apk(raw.view_of()) catch {
+        apk_size_bytes = raw.len()
+        println("Loaded APK: ${p} (${apk_size_bytes} bytes)")
+        let apk = parse_apk(move raw) catch {
             arch.VmmError { msg } => {
                 println("ERROR: ${msg}")
                 return 1
             }
         }
-        apk.extract_classes_dex() catch {
+        apk_sum = apk.summarize()
+        dex_bytes = apk.extract_classes_dex() catch {
             arch.VmmError { msg } => {
                 println("ERROR: ${msg}")
                 return 1
             }
+        }
+        if apk_sum.has_flutter || dex_bytes.len() > 262_144 {
+            is_inspector = true
         }
     } else {
-        dex.build_demo_dex(ver, sdk, model)
+        dex_bytes = dex.build_demo_dex(ver, sdk, model)
+        apk_size_bytes = dex_bytes.len()
     }
 
+    let fb = display.Framebuffer.new(412, 915, 0xFF0E_141B)
+
+    // Large multi-DEX / native Flutter APK path -> live interactive APK/DEX Inspector
+    if is_inspector {
+        let dex_sum = dex.parse_dex_summary(dex_bytes.view_of()) catch {
+            arch.VmmError { msg } => {
+                println("ERROR: DEX summary failed: ${msg}")
+                return 1
+            }
+        }
+        let abis_txt = std.text.join(apk_sum.abis, ", ")
+        println("APK/DEX Inspector Mode (${app_label})")
+        println("  entries      : ${apk_sum.total_entries}")
+        println("  dex_files    : ${apk_sum.dex_count} (${apk_sum.dex_total_bytes} bytes uncompressed)")
+        println("  classes.dex  : ${dex_sum.header.version} (${dex_bytes.len()} bytes; strings=${dex_sum.header.string_ids_size}, types=${dex_sum.header.type_ids_size}, methods=${dex_sum.header.method_ids_size}, classes=${dex_sum.header.class_defs_size})")
+        println("  native_libs  : ${apk_sum.native_lib_count} (abis=${abis_txt}, flutter=${apk_sum.has_flutter})")
+        println("  note         : Native Flutter/ARM64 UI (libflutter.so) requires full Android userspace (Phase 3B+).")
+
+        let active_tab: u32 = 0
+        let last_key = "NONE"
+        dex.draw_apk_inspector_screen(mut fb, app_label, apk_size_bytes, apk_sum, dex_sum, active_tab, last_key)
+
+        if flag_value(args, "--headless") is .Some(out_path) {
+            fb.write_ppm(out_path) catch {
+                std.sys.IoError { .. } => {
+                    println("ERROR: failed to write PPM frame to ${out_path}")
+                    return 1
+                }
+            }
+            println("Rendered headless inspector (${fb.width}x${fb.height}) -> ${out_path}")
+            return 0
+        }
+
+        let _want_win = has_flag(args, "--window")
+        let win = display.DisplayWindow.open("Blood Emulator — Inspector: ${app_label}", 412, 915) catch {
+            arch.VmmError { msg } => {
+                println("ERROR: ${msg}")
+                return 1
+            }
+        }
+        defer win.close()
+
+        while win.is_open() {
+            let dirty = false
+            loop {
+                let ev_opt = win.poll_event()
+                let .Some(ev) = ev_opt else { break }
+                match ev {
+                    .Quit => return 0
+                    .TouchDown { x, y } => {
+                        if hit_rect(x, y, 20, 198, 118, 42) {
+                            active_tab = 0
+                            dirty = true
+                        } else if hit_rect(x, y, 146, 198, 118, 42) {
+                            active_tab = 1
+                            dirty = true
+                        } else if hit_rect(x, y, 272, 198, 118, 42) {
+                            active_tab = 2
+                            dirty = true
+                        } else if hit_rect(x, y, 60, 865, 90, 50) {
+                            last_key = "BACK"
+                            dirty = true
+                        } else if hit_rect(x, y, 160, 865, 90, 50) {
+                            active_tab = 0
+                            last_key = "HOME"
+                            dirty = true
+                        } else if hit_rect(x, y, 260, 865, 90, 50) {
+                            last_key = "RECENTS"
+                            dirty = true
+                        }
+                    }
+                    .KeyDown(k) => {
+                        last_key = key_label(k)
+                        match k {
+                            .Char('1') => active_tab = 0
+                            .Char('2') => active_tab = 1
+                            .Char('3') => active_tab = 2
+                            .Home => active_tab = 0
+                            _ => ()
+                        }
+                        dirty = true
+                    }
+                    _ => ()
+                }
+            }
+            if dirty {
+                dex.draw_apk_inspector_screen(mut fb, app_label, apk_size_bytes, apk_sum, dex_sum, active_tab, last_key)
+            }
+            win.present(fb)
+            display.WinDispSys.sleep_ms(16)
+        }
+        return 0
+    }
+
+    // Runnable pure-DEX path (e.g. blood-demo.apk)
     let dex_file = dex.parse_dex(dex_bytes.view_of()) catch {
         arch.VmmError { msg } => {
             println("ERROR: DEX parse failed: ${msg}")
             return 1
         }
     }
-    let fb = display.Framebuffer.new(412, 915, 0xFF0E_141B)
     let vm = dex.DexVm.new()
     let entry_idx = dex_file.find_method("Lcom/blood/emu/DemoActivity;", "onDraw") ?? 0
     if dex_file.methods.len() > 0 && dex_file.methods[entry_idx].code_offset != 0 {

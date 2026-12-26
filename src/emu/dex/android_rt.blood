@@ -336,3 +336,115 @@ pub fn draw_emu_overlay(
         fb.draw_rect(last_touch_x - 8, last_touch_y - 8, 16, 16, 0xFFFF_FFFF)
     }
 }
+
+priv fn trunc_str(s: str, max_chars: u64) -> str {
+    if s.len() <= max_chars { return s.clone() }
+    s[0..max_chars].clone()
+}
+
+/// Render an interactive `412x915` Android-style APK/DEX Inspector screen for large
+/// multi-DEX / native Flutter APKs that require full Android userspace (Phase 3B+).
+pub fn draw_apk_inspector_screen(
+    mut fb: display.Framebuffer,
+    app_label: str,
+    apk_size_bytes: u64,
+    summary: emu.ApkSummary,
+    dex_sum: DexSummary,
+    active_tab: u32,
+    last_key: str
+) {
+    fb.clear(0xFF0E_141B)
+
+    // Status bar
+    fb.fill_rect(0, 0, 412, 32, 0xFF1A_2433)
+    fb.draw_text(14, 10, "12:00", 0xFFE6_EDF3, 2)
+    fb.draw_text(170, 10, "BLOOD EMU INSPECTOR", 0xFF3D_DC84, 1)
+
+    // Hero card
+    fb.fill_rect(20, 48, 372, 134, 0xFF1F_3A5F)
+    fb.fill_rect(20, 48, 6, 134, 0xFF3D_DC84)
+    let badge = if summary.has_flutter { "FLUTTER NATIVE APK" } else { "ANDROID MULTI-DEX APK" }
+    fb.draw_text(38, 62, badge, 0xFF3D_DC84, 2)
+    fb.draw_text(38, 92, trunc_str(app_label, 22), 0xFFFF_FFFF, 2)
+    let apk_mb = apk_size_bytes / (1024 * 1024)
+    fb.draw_text(38, 120, "SIZE: ${apk_mb} MB (${summary.total_entries} ENTRIES)", 0xFFC9_D6E5, 2)
+    fb.draw_text(38, 148, "STATUS: INSPECTOR (PHASE 3B+)", 0xFFFF_B74D, 1)
+
+    // Tab bar: [OVERVIEW] [DEX/CLS] [NATIVE]
+    let tab_labels = ["OVERVIEW", "DEX/CLS", "NATIVE"]
+    for t in 0..3u32 {
+        let tx = 20 + t.to_i32() * 126
+        let is_act = active_tab == t
+        let bg = if is_act { 0xFF1D_5C3F } else { 0xFF16_202E }
+        let bd = if is_act { 0xFF3D_DC84 } else { 0xFF2D_4460 }
+        let fg = if is_act { 0xFFFF_FFFF } else { 0xFF9F_B4CC }
+        fb.fill_rect(tx, 198, 118, 42, bg)
+        fb.draw_rect(tx, 198, 118, 42, bd)
+        fb.draw_text(tx + 12, 212, tab_labels[t.to_u64()], fg, 2)
+    }
+
+    // Content card
+    fb.fill_rect(20, 256, 372, 540, 0xFF16_202E)
+    fb.draw_rect(20, 256, 372, 540, 0xFF2D_4460)
+
+    if active_tab == 0 {
+        fb.draw_text(36, 278, "PACKAGE OVERVIEW", 0xFF3D_DC84, 2)
+        fb.draw_text(36, 314, "DEX FILES   : ${summary.dex_count}", 0xFFE6_EDF3, 2)
+        let dex_mb = summary.dex_total_bytes / (1024 * 1024)
+        fb.draw_text(36, 344, "DEX TOTAL   : ${dex_mb} MB", 0xFFE6_EDF3, 2)
+        fb.draw_text(36, 374, "MANIFEST    : ${summary.has_manifest}", 0xFFC9_D6E5, 2)
+        let fl_txt = if summary.has_flutter { "YES (libflutter.so)" } else { "NO" }
+        fb.draw_text(36, 404, "FLUTTER     : ${fl_txt}", 0xFF3D_DC84, 2)
+        fb.draw_text(36, 434, "NATIVE LIBS : ${summary.native_lib_count}", 0xFFC9_D6E5, 2)
+        let abi_str = if summary.abis.len() > 0 { summary.abis[0].clone() } else { "NONE" }
+        fb.draw_text(36, 464, "PRIMARY ABI : ${abi_str}", 0xFF6B_A6FF, 2)
+
+        fb.fill_rect(36, 506, 340, 1, 0xFF2D_4460)
+        fb.draw_text(36, 524, "CLASSES.DEX HEADER (${dex_sum.header.version})", 0xFF3D_DC84, 2)
+        fb.draw_text(36, 556, "STRINGS : ${dex_sum.header.string_ids_size}", 0xFFE6_EDF3, 2)
+        fb.draw_text(36, 584, "TYPES   : ${dex_sum.header.type_ids_size}", 0xFFE6_EDF3, 2)
+        fb.draw_text(36, 612, "METHODS : ${dex_sum.header.method_ids_size}", 0xFFE6_EDF3, 2)
+        fb.draw_text(36, 640, "CLASSES : ${dex_sum.header.class_defs_size}", 0xFFE6_EDF3, 2)
+
+        fb.fill_rect(36, 682, 340, 1, 0xFF2D_4460)
+        fb.draw_text(36, 700, "NOTE: NATIVE ARM64 ENGINE NEEDS", 0xFFFF_B74D, 1)
+        fb.draw_text(36, 718, "ART + BIONIC + JNI + GLES/VULKAN", 0xFFFF_B74D, 1)
+        fb.draw_text(36, 736, "(FULL USERSPACE = PHASE 3B+)", 0xFFC9_D6E5, 1)
+        fb.draw_text(36, 762, "LAST KEY: ${last_key}", 0xFF6B_A6FF, 1)
+    } else if active_tab == 1 {
+        fb.draw_text(36, 278, "DEX & SAMPLE CLASSES", 0xFF3D_DC84, 2)
+        fb.draw_text(36, 310, "VER: ${dex_sum.header.version}  SZ: ${dex_sum.header.file_size}", 0xFFC9_D6E5, 1)
+        fb.draw_text(36, 330, "STR:${dex_sum.header.string_ids_size} TYP:${dex_sum.header.type_ids_size} MTD:${dex_sum.header.method_ids_size}", 0xFFC9_D6E5, 1)
+        fb.fill_rect(36, 356, 340, 1, 0xFF2D_4460)
+        let y: i32 = 376
+        for i in 0..dex_sum.sample_classes.len() {
+            if y > 760 { break }
+            fb.draw_text(36, y, trunc_str(dex_sum.sample_classes[i], 50), 0xFFE6_EDF3, 1)
+            y += 28
+        }
+    } else {
+        fb.draw_text(36, 278, "NATIVE LIBRARIES (.SO)", 0xFF3D_DC84, 2)
+        fb.draw_text(36, 312, "COUNT: ${summary.native_lib_count}", 0xFFE6_EDF3, 2)
+        let ay: i32 = 346
+        for i in 0..summary.abis.len() {
+            fb.draw_text(36, ay, "ABI: ${summary.abis[i]}", 0xFF6B_A6FF, 2)
+            ay += 28
+        }
+        fb.fill_rect(36, ay + 8, 340, 1, 0xFF2D_4460)
+        let ly = ay + 26
+        for i in 0..summary.sample_libs.len() {
+            if ly > 760 { break }
+            fb.draw_text(36, ly, trunc_str(summary.sample_libs[i], 42), 0xFFE6_EDF3, 1)
+            ly += 26
+        }
+    }
+
+    // Hint bar
+    fb.draw_text(44, 818, "CLICK TABS OR PRESS 1/2/3  ESC=BACK", 0xFF9F_B4CC, 1)
+
+    // Bottom Android navigation bar
+    fb.fill_rect(0, 865, 412, 50, 0xFF0A_0E14)
+    fb.draw_text(88, 883, "<", 0xFFE6_EDF3, 2)
+    fb.draw_text(199, 883, "O", 0xFFFF_FFFF, 2)
+    fb.draw_text(302, 883, "[]", 0xFF9F_B4CC, 1)
+}

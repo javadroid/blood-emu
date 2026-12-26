@@ -24,7 +24,7 @@ test "build_blood_sparse_system_image roundtrips through parse_sparse_image" {
 test "build_stored_apk produces valid ZIP containing parseable classes.dex" {
     let dx = dex.build_demo_dex("14", "34", "blood_gphone64_x86_64")
     let apk_bytes = build_stored_apk(dx.view_of(), "<manifest/>")
-    let apk = emu.parse_apk(apk_bytes.view_of())?
+    let apk = emu.parse_apk(move apk_bytes)?
     assert apk.entries.len() == 2
     let extracted = apk.extract_classes_dex()?
     let parsed = dex.parse_dex(extracted.view_of())?

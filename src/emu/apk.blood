@@ -14,6 +14,20 @@ pub struct ApkArchive {
     pub raw: Vec<u8>
 }
 
+/// High-level summary of an Android `.apk` archive (multi-DEX & native ABI inventory).
+pub struct ApkSummary {
+    pub total_entries: u64
+    pub dex_count: u64
+    pub dex_total_bytes: u64
+    pub classes_dex_comp: u64
+    pub classes_dex_uncomp: u64
+    pub native_lib_count: u64
+    pub has_flutter: bool
+    pub has_manifest: bool
+    pub abis: Vec<str>
+    pub sample_libs: Vec<str>
+}
+
 priv fn u16_le(b: [u8], off: u64) -> u16 {
     b[off].to_u16() | (b[off + 1].to_u16() << 8)
 }
@@ -25,8 +39,59 @@ priv fn u32_le(b: [u8], off: u64) -> u32 {
     (b[off + 3].to_u32() << 24)
 }
 
-/// Parse local file headers of an `.apk` ZIP archive (supports stored entries directly).
-pub fn parse_apk(raw: [u8]) -> ApkArchive fails { arch.VmmError } {
+priv fn find_eocd(raw: [u8]) -> Option<u64> {
+    if raw.len() < 22 { return .None }
+    let min_pos: u64 = if raw.len() > 65557 { raw.len() - 65557 } else { 0 }
+    let pos = raw.len() - 22
+    loop {
+        if u32_le(raw, pos) == 0x0605_4B50 {
+            return .Some(pos)
+        }
+        if pos == min_pos { break }
+        pos -= 1
+    }
+    .None
+}
+
+priv fn parse_central_dir(raw: [u8], eocd_off: u64) -> Vec<ApkEntry> fails { arch.VmmError } {
+    let entries: Vec<ApkEntry> = []
+    let cd_entries = u16_le(raw, eocd_off + 10).to_u64()
+    let cd_offset = u32_le(raw, eocd_off + 16).to_u64()
+    let pos = cd_offset
+
+    for _i in 0..cd_entries {
+        if pos + 46 > raw.len() { break }
+        if u32_le(raw, pos) != 0x0201_4B50 { break }
+
+        let method = u16_le(raw, pos + 10)
+        let comp_size = u32_le(raw, pos + 20)
+        let uncomp_size = u32_le(raw, pos + 24)
+        let name_len = u16_le(raw, pos + 28).to_u64()
+        let extra_len = u16_le(raw, pos + 30).to_u64()
+        let comment_len = u16_le(raw, pos + 32).to_u64()
+        let lfh_off = u32_le(raw, pos + 42).to_u64()
+
+        if pos + 46 + name_len > raw.len() {
+            fail arch.VmmError.new("truncated APK central dir entry at ${pos}")
+        }
+        let name_bytes = raw[pos + 46..pos + 46 + name_len]
+        let name = std.text.from_utf8_slice(name_bytes) ?? ""
+
+        let data_off: u64 = if lfh_off + 30 <= raw.len() && u32_le(raw, lfh_off) == 0x0403_4B50 {
+            let lfh_name = u16_le(raw, lfh_off + 26).to_u64()
+            let lfh_extra = u16_le(raw, lfh_off + 28).to_u64()
+            lfh_off + 30 + lfh_name + lfh_extra
+        } else {
+            lfh_off + 30 + name_len
+        }
+
+        entries.push(ApkEntry { name, method, comp_size, uncomp_size, data_offset: data_off })
+        pos += 46 + name_len + extra_len + comment_len
+    }
+    entries
+}
+
+priv fn parse_local_headers(raw: [u8]) -> Vec<ApkEntry> fails { arch.VmmError } {
     let entries: Vec<ApkEntry> = []
     let pos: u64 = 0
     while pos + 30 <= raw.len() {
@@ -48,9 +113,18 @@ pub fn parse_apk(raw: [u8]) -> ApkArchive fails { arch.VmmError } {
         entries.push(ApkEntry { name, method, comp_size, uncomp_size, data_offset: data_off })
         pos = data_off + comp_size.to_u64()
     }
-    let owned = Vec.with_capacity<u8>(raw.len())
-    for i in 0..raw.len() { owned.push(raw[i]) }
-    ApkArchive { entries, raw: owned }
+    entries
+}
+
+/// Zero-copy APK parser taking ownership of `raw`: prefers ZIP Central Directory
+/// (supporting Gradle data-descriptor APKs) and falls back to sequential local headers.
+pub fn parse_apk(move raw: Vec<u8>) -> ApkArchive fails { arch.VmmError } {
+    let entries = if find_eocd(raw.view_of()) is .Some(eocd) {
+        parse_central_dir(raw.view_of(), eocd)?
+    } else {
+        parse_local_headers(raw.view_of())?
+    }
+    ApkArchive { entries, raw }
 }
 
 /// Extract `classes.dex` bytes from an APK archive (stored or raw-deflate compressed).
@@ -60,7 +134,7 @@ pub fn ApkArchive.extract_classes_dex(apk: ApkArchive) -> Vec<u8> fails { arch.V
         if e.name == "classes.dex" {
             let end = e.data_offset + e.comp_size.to_u64()
             if end > apk.raw.len() {
-                fail arch.VmmError.new("classes.dex exceeds APK buffer")
+                fail arch.VmmError.new("classes.dex exceeds APK buffer (${end} > ${apk.raw.len()})")
             }
             if e.method == 0 {
                 let out = Vec.with_capacity<u8>(e.comp_size.to_u64())
@@ -69,7 +143,11 @@ pub fn ApkArchive.extract_classes_dex(apk: ApkArchive) -> Vec<u8> fails { arch.V
             }
             if e.method == 8 {
                 let deflated = apk.raw[e.data_offset..end]
-                return std.compress.deflate.inflate(deflated, std.compress.deflate.Options { max_out: 64 * 1024 * 1024 }) catch {
+                let opts = std.compress.deflate.Options {
+                    max_out: 64 * 1024 * 1024
+                    size_hint: e.uncomp_size.to_u64()
+                }
+                return std.compress.deflate.inflate(deflated, opts) catch {
                     _ => fail arch.VmmError.new("deflate inflate failed for classes.dex")
                 }
             }
@@ -77,4 +155,88 @@ pub fn ApkArchive.extract_classes_dex(apk: ApkArchive) -> Vec<u8> fails { arch.V
         }
     }
     fail arch.VmmError.new("APK does not contain classes.dex")
+}
+
+priv fn contains_str(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+/// Build a concise inventory of all DEX files, native `.so` ABIs, and Flutter markers in `apk`.
+pub fn ApkArchive.summarize(apk: ApkArchive) -> ApkSummary {
+    let dex_count: u64 = 0
+    let dex_total_bytes: u64 = 0
+    let classes_dex_comp: u64 = 0
+    let classes_dex_uncomp: u64 = 0
+    let native_lib_count: u64 = 0
+    let has_flutter = false
+    let has_manifest = false
+    let abis: Vec<str> = []
+    let sample_libs: Vec<str> = []
+
+    for i in 0..apk.entries.len() {
+        let name = apk.entries[i].name
+        if name == "AndroidManifest.xml" {
+            has_manifest = true
+        }
+        if name.ends_with(".dex") {
+            dex_count += 1
+            dex_total_bytes += apk.entries[i].uncomp_size.to_u64()
+            if name == "classes.dex" {
+                classes_dex_comp = apk.entries[i].comp_size.to_u64()
+                classes_dex_uncomp = apk.entries[i].uncomp_size.to_u64()
+            }
+        }
+        if name.starts_with("lib/") && name.ends_with(".so") {
+            native_lib_count += 1
+            let rest = name[4..name.len()]
+            if (try rest.find("/")) is .Ok(slash) {
+                let abi = rest[0..slash].clone()
+                if !contains_str(abis.view_of(), abi) {
+                    abis.push(abi)
+                }
+                let so_name = rest[slash + 1..rest.len()].clone()
+                if so_name == "libflutter.so" {
+                    has_flutter = true
+                }
+                if sample_libs.len() < 8 && !contains_str(sample_libs.view_of(), so_name) {
+                    sample_libs.push(so_name)
+                }
+            }
+        }
+    }
+
+    ApkSummary {
+        total_entries: apk.entries.len()
+        dex_count
+        dex_total_bytes
+        classes_dex_comp
+        classes_dex_uncomp
+        native_lib_count
+        has_flutter
+        has_manifest
+        abis
+        sample_libs
+    }
+}
+
+/// Resolve either a direct `.apk` path or a Flutter/Android project directory to its built APK.
+pub fn resolve_apk_path(input: str) -> str needs { std.sys.Fs } {
+    if input.ends_with(".apk") || input.ends_with(".dex") {
+        return input.clone()
+    }
+    let candidates = [
+        std.path.join(input, "build\\app\\outputs\\flutter-apk\\app-debug.apk"),
+        std.path.join(input, "build\\app\\outputs\\apk\\debug\\app-debug.apk"),
+        std.path.join(input, "build\\app\\outputs\\flutter-apk\\app-release.apk")
+    ]
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        if (std.sys.Fs.exists(p) ?? false) {
+            return p.clone()
+        }
+    }
+    input.clone()
 }
