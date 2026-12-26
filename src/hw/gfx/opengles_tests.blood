@@ -29,12 +29,12 @@ test "GoldfishGlesHost handles renderControl handshake, ColorBuffer update, and 
     let fb = display.Framebuffer.new(8, 8, 0xFF00_0000)
     host.open_gles_stream(100)
 
-    // clientFlags (4 bytes) + rcGetRendererVersion + rcGetEGLVersion + rcGetFBParam(0)
+    // clientFlags (4 bytes) + rcGetRendererVersion + rcGetEGLVersion + rcGetFBParam(1=FB_WIDTH)
     let stream: Vec<u8> = []
     append_u32(mut stream, 0) // clientFlags
     append_u32(mut stream, OP_RC_GET_RENDERER_VERSION); append_u32(mut stream, 8)
     append_u32(mut stream, OP_RC_GET_EGL_VERSION); append_u32(mut stream, 8)
-    append_u32(mut stream, OP_RC_GET_FB_PARAM); append_u32(mut stream, 12); append_u32(mut stream, 0)
+    append_u32(mut stream, OP_RC_GET_FB_PARAM); append_u32(mut stream, 12); append_u32(mut stream, 1)
     let rep = host.feed_gles_bytes(100, stream.view_of(), mut fb)
     assert rep.len() == 20
     assert read_u32(rep.view_of(), 0) == 1  // renderer version
@@ -63,7 +63,97 @@ test "GoldfishGlesHost handles renderControl handshake, ColorBuffer update, and 
     append_u32(mut c2, OP_RC_FB_POST); append_u32(mut c2, 12); append_u32(mut c2, cb_id)
 
     let ur = host.feed_gles_bytes(100, c2.view_of(), mut fb)
-    assert read_u32(ur.view_of(), 0) == 0
+    assert ur.len() == 0 // rcUpdateColorBuffer and rcFBPost are both void
     assert host.fb_posts == 1
     assert fb.get_pixel(0, 0) == 0xFF3D_DC84
+}
+
+test "GoldfishGlesHost handles rcChooseConfig NULL query and 0-based index reply" {
+    let host = GoldfishGlesHost.new(8, 8)
+    let fb = display.Framebuffer.new(8, 8, 0)
+    host.open_gles_stream(200)
+
+    // clientFlags + rcChooseConfig(attribs=[EGL_NONE], attribs_size=4, configs=NULL, configs_byte_size=0, configs_size=0)
+    let q1: Vec<u8> = []
+    append_u32(mut q1, 0) // clientFlags
+    append_u32(mut q1, OP_RC_CHOOSE_CONFIG); append_u32(mut q1, 8 + 20)
+    append_u32(mut q1, 4)      // attribs_size
+    append_u32(mut q1, 0x3038) // EGL_NONE
+    append_u32(mut q1, 4)      // attribs_size (repeated)
+    append_u32(mut q1, 0)      // configs_byte_size = 0 (NULL)
+    append_u32(mut q1, 0)      // configs_size = 0
+    let r1 = host.feed_gles_bytes(200, q1.view_of(), mut fb)
+    assert r1.len() == 4
+    assert read_u32(r1.view_of(), 0) == 2
+
+    // rcChooseConfig with configs_byte_size=8 (2 uint32 slots) -> returns [0, 1, 2]
+    let q2: Vec<u8> = []
+    append_u32(mut q2, OP_RC_CHOOSE_CONFIG); append_u32(mut q2, 8 + 20)
+    append_u32(mut q2, 4)
+    append_u32(mut q2, 0x3038)
+    append_u32(mut q2, 4)
+    append_u32(mut q2, 8) // configs_byte_size = 8
+    append_u32(mut q2, 2) // configs_size = 2
+    let r2 = host.feed_gles_bytes(200, q2.view_of(), mut fb)
+    assert r2.len() == 12
+    assert read_u32(r2.view_of(), 0) == 0
+    assert read_u32(r2.view_of(), 4) == 1
+    assert read_u32(r2.view_of(), 8) == 2
+}
+
+test "GoldfishGlesHost returns GLSL ES 3.00 version for GL_SHADING_LANGUAGE_VERSION" {
+    let host = GoldfishGlesHost.new(8, 8)
+    let fb = display.Framebuffer.new(8, 8, 0)
+    host.open_gles_stream(300)
+
+    let q: Vec<u8> = []
+    append_u32(mut q, 0) // clientFlags
+    append_u32(mut q, OP_RC_GET_GL_STRING); append_u32(mut q, 8 + 8)
+    append_u32(mut q, 0x8B8C) // GL_SHADING_LANGUAGE_VERSION
+    append_u32(mut q, 0)      // buf_len = 0 (query required length)
+    let r_len = host.feed_gles_bytes(300, q.view_of(), mut fb)
+    assert r_len.len() == 4
+    assert read_u32(r_len.view_of(), 0) == 0xFFFF_FFE9 // -23 = -(len("OpenGL ES GLSL ES 3.00") + 1)
+
+    let q2: Vec<u8> = []
+    append_u32(mut q2, OP_RC_GET_GL_STRING); append_u32(mut q2, 8 + 8)
+    append_u32(mut q2, 0x8B8C)
+    append_u32(mut q2, 23)
+    let r2 = host.feed_gles_bytes(300, q2.view_of(), mut fb)
+    assert r2.len() == 27
+    let s = std.text.from_utf8_slice(r2[0..22]) ?? ""
+    assert s == "OpenGL ES GLSL ES 3.00"
+    assert read_u32(r2.view_of(), 23) == 23
+}
+
+test "GoldfishGlesHost handles renderControl display and compose opcodes" {
+    let host = GoldfishGlesHost.new(480, 856)
+    let fb = display.Framebuffer.new(480, 856, 0)
+    host.open_gles_stream(400)
+
+    let q: Vec<u8> = []
+    append_u32(mut q, 0) // clientFlags
+    // rcCreateDisplayById(0) -> 4B (0)
+    append_u32(mut q, OP_RC_CREATE_DISPLAY_BY_ID); append_u32(mut q, 12); append_u32(mut q, 0)
+    // rcSetDisplayPoseDpi(0, 0, 0, 480, 856, 240) -> 4B (0)
+    append_u32(mut q, OP_RC_SET_DISPLAY_POSE_DPI); append_u32(mut q, 32)
+    append_u32(mut q, 0); append_u32(mut q, 0); append_u32(mut q, 0)
+    append_u32(mut q, 480); append_u32(mut q, 856); append_u32(mut q, 240)
+    // rcCreateDisplay -> 8B (display_id=1, status=0)
+    append_u32(mut q, OP_RC_CREATE_DISPLAY); append_u32(mut q, 8)
+    // rcSetDisplayColorBuffer(0, 7) -> 4B (0)
+    append_u32(mut q, OP_RC_SET_DISPLAY_COLOR_BUFFER); append_u32(mut q, 16)
+    append_u32(mut q, 0); append_u32(mut q, 7)
+    // rcCompose(buf_size=0) -> 4B (0)
+    append_u32(mut q, OP_RC_COMPOSE); append_u32(mut q, 12); append_u32(mut q, 0)
+
+    let rep = host.feed_gles_bytes(400, q.view_of(), mut fb)
+    assert rep.len() == 24
+    assert read_u32(rep.view_of(), 0) == 0   // rcCreateDisplayById
+    assert read_u32(rep.view_of(), 4) == 0   // rcSetDisplayPoseDpi
+    assert read_u32(rep.view_of(), 8) == 1   // rcCreateDisplay id
+    assert read_u32(rep.view_of(), 12) == 0  // rcCreateDisplay status
+    assert read_u32(rep.view_of(), 16) == 0  // rcSetDisplayColorBuffer
+    assert read_u32(rep.view_of(), 20) == 0  // rcCompose
+    assert host.display0_cb == 7
 }

@@ -21,7 +21,17 @@ test "PciBus exposes Intel 440FX, VirtIO-PCI legacy devices, and Goldfish Pipe" 
     assert pci_read_dev_u32(mut pci, 10, 0) == 0x1052_1AF4 // virtio-input (modern)
     assert pci_read_dev_u32(mut pci, 11, 0) == 0x1003_1AF4 // virtio-console hvc1 (logcat)
     assert pci_read_dev_u32(mut pci, 12, 0) == 0x1053_1AF4 // virtio-vsock (modern)
-    assert pci_read_dev_u32(mut pci, 13, 0) == 0xFFFF_FFFF
+    assert pci_read_dev_u32(mut pci, 13, 0) == 0xF153_607D // goldfish_address_space
+    assert (pci_read_dev_u32(mut pci, 13, 0x08) & 0xFF) == 1 // rev 1
+    assert pci_read_dev_u32(mut pci, 14, 0) == 0xFFFF_FFFF
+
+    // Probe BAR1 size of goldfish_address_space (64 MiB -> 0xFC00_0000)
+    let as_bar1 = 0x8000_0000 | (13u32 << 11) | 0x14
+    pci.write_port(PCI_ADDR_PORT, 4, as_bar1)
+    assert pci.read_port(PCI_DATA_PORT, 4) == 0xE000_0000
+    pci.write_port(PCI_DATA_PORT, 4, 0xFFFF_FFFF)
+    assert pci.read_port(PCI_DATA_PORT, 4) == 0xFC00_0000
+    pci.write_port(PCI_DATA_PORT, 4, 0xE000_0000)
 }
 
 test "PciBus supports I/O and MMIO BAR0 size probing" {

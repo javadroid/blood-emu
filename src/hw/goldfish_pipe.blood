@@ -130,7 +130,7 @@ priv fn dispatch_v2_service(
     payload: [u8],
     mut gles: gfx.GoldfishGlesHost,
     mut fb: display.Framebuffer
-) {
+) needs { gfx.GlSys } {
     if payload.is_empty() { return }
     let svc = gp.channels[ch_idx].service_name.clone()
     let stream_id = pipe_id + 0x10000
@@ -139,7 +139,7 @@ priv fn dispatch_v2_service(
         for i in 0..rep.len() { gp.channels[ch_idx].rx_bytes.push(rep[i]) }
     } else if svc == "pipe:opengles" {
         gp.gles_submissions += 1
-        let rep = gles.feed_gles_bytes(stream_id, payload, mut fb)
+        let rep = gles.feed_gles_bytes_host(stream_id, payload, mut fb)
         for i in 0..rep.len() { gp.channels[ch_idx].rx_bytes.push(rep[i]) }
     } else if svc == "pipe:qemud:boot-properties" {
         let req = std.text.from_utf8_slice(payload) ?? ""
@@ -202,7 +202,7 @@ pub fn GoldfishPipe.service_cmd_host(
     mut mem: vmm.GuestMemory,
     mut gles: gfx.GoldfishGlesHost,
     mut fb: display.Framebuffer
-) -> bool needs { vmm.WhpxSys } {
+) -> bool needs { vmm.WhpxSys, gfx.GlSys } {
     if !gp.cmd_pending { return false }
     gp.cmd_pending = false
     let pipe_id = gp.last_cmd

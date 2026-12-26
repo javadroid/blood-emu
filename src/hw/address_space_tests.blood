@@ -1,0 +1,28 @@
+namespace hw
+
+test "GoldfishAddressSpace handles GEN_HANDLE, TELL_PING_INFO_ADDR, ALLOCATE_BLOCK, and DESTROY_HANDLE" {
+    let asd = GoldfishAddressSpace.new()
+    assert asd.read_reg(AS_REG_PHYS_START_LO) == 0xE000_0000
+
+    asd.write_reg(AS_REG_COMMAND, AS_CMD_GEN_HANDLE)
+    assert asd.read_reg(AS_REG_STATUS) == 0
+    let h = asd.read_reg(AS_REG_HANDLE)
+    assert h == 1
+
+    asd.write_reg(AS_REG_PING_GPA_LO, 0x0020_0000)
+    asd.write_reg(AS_REG_PING_GPA_HI, 0)
+    asd.write_reg(AS_REG_COMMAND, AS_CMD_TELL_PING_INFO_ADDR)
+    assert asd.handles[0].ping_gpa == 0x0020_0000
+
+    asd.write_reg(AS_REG_BLK_SZ_LO, 5000)
+    asd.write_reg(AS_REG_BLK_SZ_HI, 0)
+    asd.write_reg(AS_REG_COMMAND, AS_CMD_ALLOCATE_BLOCK)
+    assert asd.read_reg(AS_REG_STATUS) == 0
+    assert asd.read_reg(AS_REG_BLK_OFF_LO) == 0x1000
+    assert asd.read_reg(AS_REG_BLK_SZ_LO) == 8192
+    assert asd.alloc_count == 1
+
+    asd.write_reg(AS_REG_HANDLE, h)
+    asd.write_reg(AS_REG_COMMAND, AS_CMD_DESTROY_HANDLE)
+    assert asd.handles.is_empty()
+}

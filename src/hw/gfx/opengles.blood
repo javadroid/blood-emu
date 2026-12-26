@@ -35,12 +35,36 @@ pub const OP_RC_CLIENT_WAIT_SYNC_KHR: u32 = 10030
 pub const OP_RC_FLUSH_WINDOW_COLOR_BUFFER_ASYNC: u32 = 10031
 pub const OP_RC_DESTROY_SYNC_KHR: u32 = 10032
 pub const OP_RC_SET_PUID: u32 = 10033
+pub const OP_RC_UPDATE_COLOR_BUFFER_DMA: u32 = 10034
+pub const OP_RC_CREATE_COLOR_BUFFER_DMA: u32 = 10035
 pub const OP_RC_WAIT_SYNC_KHR: u32 = 10036
+pub const OP_RC_COMPOSE: u32 = 10037
+pub const OP_RC_CREATE_DISPLAY: u32 = 10038
+pub const OP_RC_DESTROY_DISPLAY: u32 = 10039
+pub const OP_RC_SET_DISPLAY_COLOR_BUFFER: u32 = 10040
+pub const OP_RC_GET_DISPLAY_COLOR_BUFFER: u32 = 10041
+pub const OP_RC_GET_COLOR_BUFFER_DISPLAY: u32 = 10042
+pub const OP_RC_GET_DISPLAY_POSE: u32 = 10043
+pub const OP_RC_SET_DISPLAY_POSE: u32 = 10044
+pub const OP_RC_SET_COLOR_BUFFER_VULKAN_MODE: u32 = 10045
 pub const OP_RC_IS_SYNC_SIGNALED: u32 = 10047
 pub const OP_RC_CREATE_COLOR_BUFFER_WITH_HANDLE: u32 = 10048
+pub const OP_RC_CREATE_BUFFER: u32 = 10049
+pub const OP_RC_CLOSE_BUFFER: u32 = 10050
+pub const OP_RC_SET_COLOR_BUFFER_VULKAN_MODE2: u32 = 10051
+pub const OP_RC_MAP_GPA_TO_BUFFER_HANDLE: u32 = 10052
+pub const OP_RC_CREATE_BUFFER2: u32 = 10053
+pub const OP_RC_MAP_GPA_TO_BUFFER_HANDLE2: u32 = 10054
 pub const OP_RC_FLUSH_WINDOW_COLOR_BUFFER_ASYNC_FN: u32 = 10055
+pub const OP_RC_SET_TRACING_FOR_PUID: u32 = 10056
 pub const OP_RC_MAKE_CURRENT_ASYNC: u32 = 10057
+pub const OP_RC_COMPOSE_ASYNC: u32 = 10058
 pub const OP_RC_DESTROY_SYNC_KHR_ASYNC: u32 = 10059
+pub const OP_RC_COMPOSE_WITHOUT_POST: u32 = 10060
+pub const OP_RC_COMPOSE_ASYNC_WITHOUT_POST: u32 = 10061
+pub const OP_RC_CREATE_DISPLAY_BY_ID: u32 = 10062
+pub const OP_RC_SET_DISPLAY_POSE_DPI: u32 = 10063
+pub const OP_RC_READ_COLOR_BUFFER_DMA: u32 = 10064
 pub const OP_RC_GET_FB_DISPLAY_CONFIGS_COUNT: u32 = 10065
 pub const OP_RC_GET_FB_DISPLAY_CONFIGS_PARAM: u32 = 10066
 pub const OP_RC_GET_FB_DISPLAY_ACTIVE_CONFIG: u32 = 10067
@@ -52,6 +76,7 @@ pub struct ColorBuffer {
     pub width: u32
     pub height: u32
     pub internal_format: u32
+    pub open_count: u32 = 1
     pub pixels: Vec<u8>
 }
 
@@ -64,6 +89,7 @@ pub struct WindowSurface {
 
 pub struct GlesStreamState {
     pub conn_id: u32
+    pub ctx_id: u32 = 0
     pub got_flags: bool = false
     pub rx_buf: Vec<u8> = []
 }
@@ -83,6 +109,11 @@ pub struct GoldfishGlesHost {
     pub unknown_ops: u64 = 0
     pub first_unknown_op: u32 = 0
     pub recent_ops: Vec<u32> = []
+    pub unknown_op_list: Vec<u32> = []
+    pub active_ctx_id: u32 = 0
+    pub gl_hw_mode: i32 = -1
+    pub display0_cb: u32 = 0
+    pub next_display_id: u32 = 1
 }
 
 pub fn GoldfishGlesHost.new(fb_width: u32, fb_height: u32) -> GoldfishGlesHost {
@@ -135,13 +166,15 @@ priv fn push_rc_string_reply(mut out: Vec<u8>, text: str, buf_len: u32) {
 }
 
 priv fn fb_param_value(host: view GoldfishGlesHost, param: u32) -> u32 {
-    if param == 0 { return host.fb_width }
-    if param == 1 { return host.fb_height }
-    if param == 2 { return host.fb_dpi }
+    // Goldfish renderControl FBParam enum is 1-based:
+    // 1=WIDTH, 2=HEIGHT, 3=XDPI, 4=YDPI, 5=FPS, 6=MIN_SWAP_INTERVAL, 7=MAX_SWAP_INTERVAL
+    if param == 1 { return host.fb_width }
+    if param == 2 { return host.fb_height }
     if param == 3 { return host.fb_dpi }
-    if param == 4 { return 60 }
-    if param == 5 { return 1 }
+    if param == 4 { return host.fb_dpi }
+    if param == 5 { return 60 }
     if param == 6 { return 1 }
+    if param == 7 { return 1 }
     0
 }
 
@@ -153,7 +186,7 @@ priv fn alloc_handle(mut host: GoldfishGlesHost) -> u32 {
 
 priv fn record_op(mut host: GoldfishGlesHost, op: u32) {
     host.ops_handled += 1
-    if host.recent_ops.len() < 32 {
+    if host.recent_ops.len() < 128 {
         let seen = false
         for i in 0..host.recent_ops.len() {
             if host.recent_ops[i] == op { seen = true; break }
@@ -212,22 +245,25 @@ priv fn build_configs_payload(buf_size: u32) -> Vec<u8> {
     let attribs = [
         0x3020u32, 0x3021u32, 0x3022u32, 0x3023u32, 0x3024u32, 0x3025u32,
         0x3026u32, 0x3027u32, 0x3028u32, 0x3029u32, 0x302Au32, 0x302Bu32,
-        0x302Cu32, 0x302Du32, 0x302Eu32, 0x3033u32, 0x3040u32, 0x3042u32
+        0x302Cu32, 0x302Du32, 0x302Eu32, 0x3033u32, 0x3040u32, 0x3042u32,
+        0x303Fu32, 0x3032u32, 0x3031u32, 0x3142u32
     ]
     let cfg1 = [
         32u32, 8u32, 8u32, 8u32, 8u32, 24u32,
         8u32, 0x3038u32, 1u32, 0u32, 4096u32, 16777216u32,
-        4096u32, 0u32, 1u32, 0x0005u32, 0x0045u32, 0x0045u32
+        4096u32, 0u32, 1u32, 0x0005u32, 0x0045u32, 0x0045u32,
+        0x308Eu32, 0u32, 0u32, 1u32
     ]
     let cfg2 = [
         32u32, 0u32, 8u32, 8u32, 8u32, 24u32,
         8u32, 0x3038u32, 2u32, 0u32, 4096u32, 16777216u32,
-        4096u32, 0u32, 2u32, 0x0005u32, 0x0045u32, 0x0045u32
+        4096u32, 0u32, 2u32, 0x0005u32, 0x0045u32, 0x0045u32,
+        0x308Eu32, 0u32, 0u32, 1u32
     ]
-    let raw = Vec.with_capacity<u8>(216)
-    for i in 0..18u64 { push_u32(mut raw, attribs[i]) }
-    for i in 0..18u64 { push_u32(mut raw, cfg1[i]) }
-    for i in 0..18u64 { push_u32(mut raw, cfg2[i]) }
+    let raw = Vec.with_capacity<u8>(264)
+    for i in 0..22u64 { push_u32(mut raw, attribs[i]) }
+    for i in 0..22u64 { push_u32(mut raw, cfg1[i]) }
+    for i in 0..22u64 { push_u32(mut raw, cfg2[i]) }
 
     let out = Vec.filled<u8>(buf_size.to_u64(), 0)
     let copy_len = if raw.len() < out.len() { raw.len() } else { out.len() }
@@ -269,9 +305,10 @@ priv fn dispatch_rc_packet(
         let name = rd_u32(args, 0)
         let buf_len = rd_u32(args, 4)
         let s = if name == 0x1F00 { "Blood-Emu" }
-                else if name == 0x1F01 { "Blood-Emu Software GLES" }
-                else if name == 0x1F02 { "OpenGL ES 3.0 Blood-Emu" }
-                else if name == 0x1F03 { "GL_OES_EGL_image GL_OES_EGL_image_external " }
+                else if name == 0x1F01 { "Blood-Emu OpenGL ES 3.0" }
+                else if name == 0x1F02 { "OpenGL ES 3.0 (Blood-Emu)" }
+                else if name == 0x8B8C { "OpenGL ES GLSL ES 3.00" }
+                else if name == 0x1F03 { "GL_OES_EGL_image GL_OES_EGL_image_external GL_OES_EGL_image_external_essl3 GL_OES_depth24 GL_OES_packed_depth_stencil GL_OES_rgb8_rgba8 GL_EXT_texture_format_BGRA8888 GL_OES_vertex_array_object GL_EXT_discard_framebuffer GL_EXT_read_format_bgra GL_OES_standard_derivatives GL_OES_texture_npot GL_EXT_color_buffer_half_float GL_EXT_color_buffer_float GL_OES_mapbuffer GL_EXT_map_buffer_range GL_EXT_blend_minmax GL_EXT_unpack_subimage GL_EXT_robustness " }
                 else { "" }
         push_rc_string_reply(mut out, s, buf_len)
         return
@@ -282,7 +319,7 @@ priv fn dispatch_rc_packet(
         return
     }
     if op == OP_RC_GET_NUM_CONFIGS {
-        push_u32(mut out, 18) // numAttribs
+        push_u32(mut out, 22) // numAttribs
         push_u32(mut out, 2)  // numConfigs
         return
     }
@@ -295,11 +332,18 @@ priv fn dispatch_rc_packet(
     }
     if op == OP_RC_CHOOSE_CONFIG {
         let attribs_size = rd_u32(args, 0).to_u64()
-        let configs_size = rd_u32(args, 4 + attribs_size)
-        if configs_size >= 1 { push_u32(mut out, 1) }
-        if configs_size >= 2 { push_u32(mut out, 2) }
-        for _i in 2..configs_size { push_u32(mut out, 0) }
-        let ret_n: u32 = if configs_size >= 2 { 2 } else { configs_size }
+        let configs_byte_size = rd_u32(args, 8 + attribs_size)
+        let num_write = configs_byte_size / 4
+        if num_write >= 1 { push_u32(mut out, 0) }
+        if num_write >= 2 { push_u32(mut out, 1) }
+        for _i in 2..num_write { push_u32(mut out, 0) }
+        let ret_n: u32 = if configs_byte_size == 0 {
+            2
+        } else if num_write >= 2 {
+            2
+        } else {
+            num_write
+        }
         push_u32(mut out, ret_n)
         return
     }
@@ -325,12 +369,88 @@ priv fn dispatch_rc_packet(
         push_u32(mut out, alloc_handle(mut host))
         return
     }
-    if op == OP_RC_DESTROY_CONTEXT || op == OP_RC_OPEN_COLOR_BUFFER ||
-       op == OP_RC_CLOSE_COLOR_BUFFER || op == OP_RC_FB_SET_SWAP_INTERVAL ||
-       op == OP_RC_SELECT_CHECKSUM_HELPER || op == OP_RC_SET_PUID ||
-       op == OP_RC_WAIT_SYNC_KHR || op == OP_RC_CREATE_COLOR_BUFFER_WITH_HANDLE ||
-       op == OP_RC_MAKE_CURRENT_ASYNC || op == OP_RC_DESTROY_SYNC_KHR_ASYNC ||
-       op == OP_RC_SET_PROCESS_METADATA {
+    if op == OP_RC_OPEN_COLOR_BUFFER {
+        let cid = rd_u32(args, 0)
+        if host.color_buffers.remove(cid) is .Some(cb) {
+            cb.open_count += 1
+            host.color_buffers.insert(cid, move cb)
+        }
+        return
+    }
+    if op == OP_RC_CLOSE_COLOR_BUFFER {
+        let cid = rd_u32(args, 0)
+        if host.color_buffers.remove(cid) is .Some(cb) {
+            if cb.open_count > 1 {
+                cb.open_count -= 1
+                host.color_buffers.insert(cid, move cb)
+            }
+        }
+        return
+    }
+    if op == OP_RC_DESTROY_CONTEXT || op == OP_RC_DESTROY_WINDOW_SURFACE ||
+       op == OP_RC_FB_SET_SWAP_INTERVAL || op == OP_RC_BIND_TEXTURE ||
+       op == OP_RC_BIND_RENDERBUFFER || op == OP_RC_SELECT_CHECKSUM_HELPER ||
+       op == OP_RC_SET_PUID || op == OP_RC_WAIT_SYNC_KHR ||
+       op == OP_RC_CREATE_COLOR_BUFFER_WITH_HANDLE || op == OP_RC_CLOSE_BUFFER ||
+       op == OP_RC_SET_TRACING_FOR_PUID || op == OP_RC_MAKE_CURRENT_ASYNC ||
+       op == OP_RC_COMPOSE_ASYNC || op == OP_RC_DESTROY_SYNC_KHR_ASYNC ||
+       op == OP_RC_COMPOSE_ASYNC_WITHOUT_POST || op == OP_RC_SET_PROCESS_METADATA {
+        if op == OP_RC_DESTROY_WINDOW_SURFACE {
+            let sid = rd_u32(args, 0)
+            let _ = host.surfaces.remove(sid)
+        }
+        return
+    }
+    if op == OP_RC_CREATE_DISPLAY {
+        let did = host.next_display_id
+        host.next_display_id += 1
+        push_u32(mut out, did)
+        push_u32(mut out, 0)
+        return
+    }
+    if op == OP_RC_SET_DISPLAY_COLOR_BUFFER {
+        let display_id = rd_u32(args, 0)
+        let cb_id = rd_u32(args, 4)
+        if display_id == 0 {
+            host.display0_cb = cb_id
+            if host.color_buffers.get_view(cb_id) is .Some(cb) {
+                blit_cb_to_fb(cb, mut fb)
+                host.fb_posts += 1
+            }
+        }
+        push_u32(mut out, 0)
+        return
+    }
+    if op == OP_RC_GET_DISPLAY_COLOR_BUFFER {
+        push_u32(mut out, host.display0_cb)
+        push_u32(mut out, 0)
+        return
+    }
+    if op == OP_RC_GET_COLOR_BUFFER_DISPLAY {
+        push_u32(mut out, 0)
+        push_u32(mut out, 0)
+        return
+    }
+    if op == OP_RC_GET_DISPLAY_POSE {
+        push_u32(mut out, 0)
+        push_u32(mut out, 0)
+        push_u32(mut out, host.fb_width)
+        push_u32(mut out, host.fb_height)
+        push_u32(mut out, 0)
+        return
+    }
+    if op == OP_RC_UPDATE_COLOR_BUFFER_DMA ||
+       op == OP_RC_COMPOSE || op == OP_RC_DESTROY_DISPLAY ||
+       op == OP_RC_SET_DISPLAY_POSE || op == OP_RC_SET_COLOR_BUFFER_VULKAN_MODE ||
+       op == OP_RC_SET_COLOR_BUFFER_VULKAN_MODE2 || op == OP_RC_MAP_GPA_TO_BUFFER_HANDLE ||
+       op == OP_RC_MAP_GPA_TO_BUFFER_HANDLE2 || op == OP_RC_COMPOSE_WITHOUT_POST ||
+       op == OP_RC_CREATE_DISPLAY_BY_ID || op == OP_RC_SET_DISPLAY_POSE_DPI ||
+       op == OP_RC_READ_COLOR_BUFFER_DMA {
+        push_u32(mut out, 0)
+        return
+    }
+    if op == OP_RC_CREATE_BUFFER || op == OP_RC_CREATE_BUFFER2 {
+        push_u32(mut out, alloc_handle(mut host))
         return
     }
     if op == OP_RC_CREATE_WINDOW_SURFACE {
@@ -341,13 +461,7 @@ priv fn dispatch_rc_packet(
         push_u32(mut out, sid)
         return
     }
-    if op == OP_RC_DESTROY_WINDOW_SURFACE {
-        let sid = rd_u32(args, 0)
-        let _ = host.surfaces.remove(sid)
-        push_u32(mut out, 1)
-        return
-    }
-    if op == OP_RC_CREATE_COLOR_BUFFER {
+    if op == OP_RC_CREATE_COLOR_BUFFER || op == OP_RC_CREATE_COLOR_BUFFER_DMA {
         let w = rd_u32(args, 0)
         let h = rd_u32(args, 4)
         let fmt = rd_u32(args, 8)
@@ -360,8 +474,16 @@ priv fn dispatch_rc_packet(
         push_u32(mut out, cid)
         return
     }
-    if op == OP_RC_OPEN_COLOR_BUFFER2 || op == OP_RC_BIND_TEXTURE ||
-       op == OP_RC_BIND_RENDERBUFFER || op == OP_RC_COLOR_BUFFER_CACHE_FLUSH ||
+    if op == OP_RC_OPEN_COLOR_BUFFER2 {
+        let cid = rd_u32(args, 0)
+        if host.color_buffers.remove(cid) is .Some(cb) {
+            cb.open_count += 1
+            host.color_buffers.insert(cid, move cb)
+        }
+        push_u32(mut out, 0)
+        return
+    }
+    if op == OP_RC_COLOR_BUFFER_CACHE_FLUSH ||
        op == OP_RC_DESTROY_CLIENT_IMAGE {
         push_u32(mut out, 0)
         return
@@ -438,7 +560,6 @@ priv fn dispatch_rc_packet(
             }
             host.color_buffers.insert(cid, move cb)
         }
-        push_u32(mut out, 0)
         return
     }
     if op == OP_RC_READ_COLOR_BUFFER {
@@ -451,6 +572,13 @@ priv fn dispatch_rc_packet(
     host.unknown_ops += 1
     if host.first_unknown_op == 0 {
         host.first_unknown_op = op
+    }
+    if host.unknown_op_list.len() < 64 {
+        let seen = false
+        for i in 0..host.unknown_op_list.len() {
+            if host.unknown_op_list[i] == op { seen = true; break }
+        }
+        if !seen { host.unknown_op_list.push(op) }
     }
 }
 
@@ -500,6 +628,331 @@ pub fn GoldfishGlesHost.feed_gles_bytes(
         host.streams[sidx].rx_buf = rem
 
         dispatch_rc_packet(mut host, op, args.view_of(), mut fb, mut out)
+    }
+    out
+}
+
+priv fn blit_rgba_to_fb(rgba: [u8], w: u32, h: u32, mut fb: display.Framebuffer) {
+    let cw = if w < fb.width { w } else { fb.width }
+    let ch = if h < fb.height { h } else { fb.height }
+    for y in 0..ch {
+        for x in 0..cw {
+            let si = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            if si + 3 >= rgba.len() { break }
+            let r = rgba[si + 0].to_u32()
+            let g = rgba[si + 1].to_u32()
+            let b = rgba[si + 2].to_u32()
+            fb.set_pixel(x.to_i32(), y.to_i32(), 0xFF00_0000 | (r << 16) | (g << 8) | b)
+        }
+    }
+    fb.frame_count += 1
+}
+
+priv fn post_cb_to_fb_host(mut host: GoldfishGlesHost, cb_id: u32, mut fb: display.Framebuffer) needs { GlSys } {
+    if cb_id == 0 { return }
+    if host.color_buffers.remove(cb_id) is .Some(cb) {
+        let need = cb.width.to_u64() * cb.height.to_u64() * 4
+        if cb.pixels.len() >= need && need > 0 {
+            let read_n = GlSys.read_color_buffer(cb_id, mut cb.pixels.slice_mut(0, need), need.to_u32())
+            if read_n > 0 {
+                blit_rgba_to_fb(cb.pixels.view_of(), cb.width, cb.height, mut fb)
+            } else {
+                blit_cb_to_fb(cb, mut fb)
+            }
+            host.fb_posts += 1
+        }
+        host.color_buffers.insert(cb_id, move cb)
+    }
+}
+
+priv fn dispatch_rc_packet_host(
+    mut host: GoldfishGlesHost,
+    sidx: u64,
+    op: u32,
+    args: [u8],
+    mut fb: display.Framebuffer,
+    mut out: Vec<u8>
+) needs { GlSys } {
+    // Handle glGetProgramBinary (2370) directly so arbitrary bufSize never truncates at 64 KiB
+    if op == 2370 {
+        record_op(mut host, op)
+        let lsz = rd_u32(args, 8).to_u64()
+        let fsz = rd_u32(args, 12).to_u64()
+        let bsz = rd_u32(args, 16).to_u64()
+        let tot = lsz + fsz + bsz
+        let safe_tot = if tot > 4 * 1024 * 1024 { 0u64 } else { tot }
+        for _i in 0..safe_tot { out.push(0) }
+        return
+    }
+    // Handle glMapBufferRangeAEMU (2263) directly so large mapped VBOs never truncate at 64 KiB
+    if op == 2263 {
+        record_op(mut host, op)
+        let msz = rd_u32(args, 16).to_u64()
+        let safe_msz = if msz > 16 * 1024 * 1024 { 0u64 } else { msz }
+        for _i in 0..safe_msz { out.push(0) }
+        return
+    }
+    // Route GLESv2 / GLESv3 opcodes (2048..9999) straight to GlSys (WGL ES 3.0 or CPU fallback)
+    if op >= 2048 && op < 10000 {
+        record_op(mut host, op)
+        let reply_buf = Vec.filled<u8>(65536, 0)
+        let s_ctx = host.streams[sidx].ctx_id
+        let rc = GlSys.exec_packet(s_ctx, op, args, args.len().to_u32(), mut reply_buf.slice_mut(0, 65536), 65536)
+        if rc >= 0 {
+            let n = rc.to_u64()
+            for i in 0..n { out.push(reply_buf[i]) }
+            return
+        }
+        host.unknown_ops += 1
+        if host.first_unknown_op == 0 {
+            host.first_unknown_op = op
+        }
+        if host.unknown_op_list.len() < 64 {
+            let seen = false
+            for i in 0..host.unknown_op_list.len() {
+                if host.unknown_op_list[i] == op { seen = true; break }
+            }
+            if !seen { host.unknown_op_list.push(op) }
+        }
+        return
+    }
+
+    if op == OP_RC_CREATE_CONTEXT {
+        record_op(mut host, op)
+        let cid = alloc_handle(mut host)
+        let _ = GlSys.create_context(cid)
+        push_u32(mut out, cid)
+        return
+    }
+    if op == OP_RC_DESTROY_CONTEXT {
+        record_op(mut host, op)
+        let cid = rd_u32(args, 0)
+        GlSys.destroy_context(cid)
+        return
+    }
+    if op == OP_RC_CREATE_COLOR_BUFFER || op == OP_RC_CREATE_COLOR_BUFFER_DMA {
+        record_op(mut host, op)
+        let w = rd_u32(args, 0)
+        let h = rd_u32(args, 4)
+        let fmt = rd_u32(args, 8)
+        let cid = alloc_handle(mut host)
+        let cap = w.to_u64() * h.to_u64() * 4
+        let safe_cap = if cap > 16 * 1024 * 1024 { 0u64 } else { cap }
+        host.color_buffers.insert(cid, ColorBuffer {
+            id: cid, width: w, height: h, internal_format: fmt, pixels: Vec.filled<u8>(safe_cap, 0)
+        })
+        let _ = GlSys.create_color_buffer(cid, w, h, fmt)
+        push_u32(mut out, cid)
+        return
+    }
+    if op == OP_RC_SET_WINDOW_COLOR_BUFFER {
+        record_op(mut host, op)
+        let sid = rd_u32(args, 0)
+        let cid = rd_u32(args, 4)
+        if host.surfaces.remove(sid) is .Some(s) {
+            s.color_buffer_id = cid
+            host.surfaces.insert(sid, move s)
+        }
+        GlSys.bind_window_cb(sid, cid)
+        return
+    }
+    if op == OP_RC_MAKE_CURRENT || op == OP_RC_MAKE_CURRENT_ASYNC {
+        record_op(mut host, op)
+        // Goldfish renderControl.in: rcMakeCurrent(uint32_t context, uint32_t drawSurf, uint32_t readSurf)
+        let ctx = rd_u32(args, 0)
+        let draw_surf = rd_u32(args, 4)
+        let read_surf = rd_u32(args, 8)
+        host.streams[sidx].ctx_id = ctx
+        host.active_ctx_id = ctx
+        let ok = GlSys.make_current(ctx, draw_surf, read_surf)
+        if op == OP_RC_MAKE_CURRENT {
+            push_u32(mut out, if ok != 0 { 1 } else { 1 })
+        }
+        return
+    }
+    if op == OP_RC_BIND_TEXTURE {
+        record_op(mut host, op)
+        let cid = rd_u32(args, 0)
+        let s_ctx = host.streams[sidx].ctx_id
+        let _ = GlSys.bind_cb_texture(s_ctx, cid)
+        return
+    }
+    if op == OP_RC_BIND_RENDERBUFFER {
+        record_op(mut host, op)
+        let cid = rd_u32(args, 0)
+        let s_ctx = host.streams[sidx].ctx_id
+        let _ = GlSys.bind_cb_renderbuffer(s_ctx, cid)
+        return
+    }
+    if op == OP_RC_UPDATE_COLOR_BUFFER {
+        record_op(mut host, op)
+        let cid = rd_u32(args, 0)
+        let x = rd_u32(args, 4)
+        let y = rd_u32(args, 8)
+        let w = rd_u32(args, 12)
+        let h = rd_u32(args, 16)
+        let fmt = rd_u32(args, 20)
+        let typ = rd_u32(args, 24)
+        let psize = rd_u32(args, 28).to_u64()
+        let pbase: u64 = 32
+        if pbase + psize <= args.len() {
+            let _ = GlSys.update_color_buffer(cid, x, y, w, h, fmt, typ, args[pbase..pbase + psize], psize.to_u32())
+        }
+        return
+    }
+    if op == OP_RC_CREATE_COLOR_BUFFER_WITH_HANDLE {
+        record_op(mut host, op)
+        let w = rd_u32(args, 0)
+        let h = rd_u32(args, 4)
+        let fmt = rd_u32(args, 8)
+        let cid = rd_u32(args, 12)
+        if cid != 0 {
+            let cap = w.to_u64() * h.to_u64() * 4
+            let safe_cap = if cap > 16 * 1024 * 1024 { 0u64 } else { cap }
+            host.color_buffers.insert(cid, ColorBuffer {
+                id: cid, width: w, height: h, internal_format: fmt, pixels: Vec.filled<u8>(safe_cap, 0)
+            })
+            let _ = GlSys.create_color_buffer(cid, w, h, fmt)
+        }
+        return
+    }
+    if op == OP_RC_SET_DISPLAY_COLOR_BUFFER {
+        record_op(mut host, op)
+        let display_id = rd_u32(args, 0)
+        let cb_id = rd_u32(args, 4)
+        if display_id == 0 {
+            host.display0_cb = cb_id
+            if cb_id != 0 {
+                post_cb_to_fb_host(mut host, cb_id, mut fb)
+            }
+        }
+        push_u32(mut out, 0)
+        return
+    }
+    if op == OP_RC_COMPOSE || op == OP_RC_COMPOSE_ASYNC ||
+       op == OP_RC_COMPOSE_WITHOUT_POST || op == OP_RC_COMPOSE_ASYNC_WITHOUT_POST {
+        record_op(mut host, op)
+        let buf_size = rd_u32(args, 0).to_u64()
+        if buf_size >= 16 && args.len() >= 4 + buf_size {
+            let _ = GlSys.compose(args[4..4 + buf_size], buf_size.to_u32())
+            let ver = rd_u32(args, 4)
+            let target_cb: u32 = if ver == 1 {
+                rd_u32(args, 8)
+            } else if ver == 2 {
+                rd_u32(args, 12)
+            } else {
+                0
+            }
+            if (op == OP_RC_COMPOSE || op == OP_RC_COMPOSE_ASYNC) && target_cb != 0 {
+                post_cb_to_fb_host(mut host, target_cb, mut fb)
+            }
+        }
+        if op == OP_RC_COMPOSE || op == OP_RC_COMPOSE_WITHOUT_POST {
+            push_u32(mut out, 0)
+        }
+        return
+    }
+    if op == OP_RC_FLUSH_WINDOW_COLOR_BUFFER || op == OP_RC_FLUSH_WINDOW_COLOR_BUFFER_ASYNC ||
+       op == OP_RC_FLUSH_WINDOW_COLOR_BUFFER_ASYNC_FN {
+        record_op(mut host, op)
+        let sid = rd_u32(args, 0)
+        let s_ctx = host.streams[sidx].ctx_id
+        GlSys.flush_window_cb(s_ctx, sid)
+        if op == OP_RC_FLUSH_WINDOW_COLOR_BUFFER {
+            push_u32(mut out, 0)
+        }
+        return
+    }
+    if op == OP_RC_FB_POST {
+        record_op(mut host, op)
+        let cb_id = rd_u32(args, 0)
+        post_cb_to_fb_host(mut host, cb_id, mut fb)
+        return
+    }
+    if op == OP_RC_OPEN_COLOR_BUFFER {
+        record_op(mut host, op)
+        let cid = rd_u32(args, 0)
+        if host.color_buffers.remove(cid) is .Some(cb) {
+            cb.open_count += 1
+            host.color_buffers.insert(cid, move cb)
+        }
+        return
+    }
+    if op == OP_RC_OPEN_COLOR_BUFFER2 {
+        record_op(mut host, op)
+        let cid = rd_u32(args, 0)
+        if host.color_buffers.remove(cid) is .Some(cb) {
+            cb.open_count += 1
+            host.color_buffers.insert(cid, move cb)
+        }
+        push_u32(mut out, 0)
+        return
+    }
+    if op == OP_RC_CLOSE_COLOR_BUFFER {
+        record_op(mut host, op)
+        let cid = rd_u32(args, 0)
+        if host.color_buffers.remove(cid) is .Some(cb) {
+            if cb.open_count > 1 {
+                cb.open_count -= 1
+                host.color_buffers.insert(cid, move cb)
+            } else {
+                GlSys.destroy_color_buffer(cid)
+            }
+        } else {
+            GlSys.destroy_color_buffer(cid)
+        }
+        return
+    }
+
+    dispatch_rc_packet(mut host, op, args, mut fb, mut out)
+}
+
+/// Host-accelerated version of `feed_gles_bytes` routing GLESv2/v3 opcodes through `GlSys`.
+pub fn GoldfishGlesHost.feed_gles_bytes_host(
+    mut host: GoldfishGlesHost,
+    conn_id: u32,
+    data: [u8],
+    mut fb: display.Framebuffer
+) -> Vec<u8> needs { GlSys } {
+    if host.gl_hw_mode < 0 {
+        host.gl_hw_mode = GlSys.init()
+    }
+    let sidx: u64 = if find_stream_idx(host, conn_id) is .Some(i) {
+        i
+    } else {
+        host.open_gles_stream(conn_id)
+        host.streams.len() - 1
+    }
+    for i in 0..data.len() {
+        host.streams[sidx].rx_buf.push(data[i])
+    }
+    if !host.streams[sidx].got_flags {
+        if host.streams[sidx].rx_buf.len() < 4 { return [] }
+        for _k in 0..4u64 {
+            let _ = host.streams[sidx].rx_buf.remove(0) catch { std.NotFound { .. } => break }
+        }
+        host.streams[sidx].got_flags = true
+    }
+
+    let out: Vec<u8> = []
+    loop {
+        let blen = host.streams[sidx].rx_buf.len()
+        if blen < 8 { break }
+        let op = rd_u32(host.streams[sidx].rx_buf.view_of(), 0)
+        let pkt_len = rd_u32(host.streams[sidx].rx_buf.view_of(), 4).to_u64()
+        if pkt_len < 8 || blen < pkt_len { break }
+
+        let args = Vec.with_capacity<u8>(pkt_len - 8)
+        for i in 8..pkt_len {
+            args.push(host.streams[sidx].rx_buf[i])
+        }
+        let rem = Vec.with_capacity<u8>(blen - pkt_len)
+        for i in pkt_len..blen {
+            rem.push(host.streams[sidx].rx_buf[i])
+        }
+        host.streams[sidx].rx_buf = rem
+
+        dispatch_rc_packet_host(mut host, sidx, op, args.view_of(), mut fb, mut out)
     }
     out
 }

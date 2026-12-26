@@ -8,11 +8,12 @@ Package {
             "win_disp_*",
             "disk_*",
             "net_*",
+            "gl_shim_*",
         ]
         windows: Link {
-            c_sources: ["c/whpx_shim.c", "c/win_display.c", "c/disk_shim.c", "c/net_shim.c"]
+            c_sources: ["c/whpx_shim.c", "c/win_display.c", "c/disk_shim.c", "c/net_shim.c", "c/gl_shim.c"]
             include_dirs: ["c"]
-            libs: ["WinHvPlatform", "user32", "gdi32", "ws2_32"]
+            libs: ["WinHvPlatform", "user32", "gdi32", "ws2_32", "opengl32"]
         }
     }
 }

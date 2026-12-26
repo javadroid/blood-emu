@@ -119,6 +119,18 @@ priv fn build_modern_virtio_pci_device(
     dev
 }
 
+priv fn build_address_space_pci_device() -> PciDevice {
+    let dev = build_pci_device(0x607D, 0xF153, 0x607D, 0xF153, 0x05, 0x80, 0x00, 0xD001_4000, 0x1000, false, 0)
+    dev.config[0x08] = 0x01 // Revision 1 required by goldfish_address_space.ko
+    let bar1_base: u32 = 0xE000_0000
+    let bar1_size: u32 = 0x0400_0000 // 64 MiB shared aperture
+    write_cfg32(mut dev.config, 0x14, bar1_base)
+    dev.bar_bases[1] = bar1_base
+    dev.bar_sizes[1] = bar1_size
+    dev.bar_is_io[1] = false
+    dev
+}
+
 /// PCI Configuration Mechanism #1 (ports `0xCF8`..`0xCFF`) exposing Intel 440FX host bridge
 /// plus VirtIO-PCI Legacy I/O & Modern 1.0 MMIO devices matching Android 14 `fstab.ranchu`:
 ///   00:00.0 Host Bridge (8086:1237)
@@ -134,6 +146,7 @@ priv fn build_modern_virtio_pci_device(
 ///   00:0A.0 virtio-input (Modern 1.0)           MEM 0xD000_C000 (16 KiB) IRQ 10
 ///   00:0B.0 virtio-console hvc1 (logcat)        IO  0xC700 IRQ 14
 ///   00:0C.0 virtio-vsock (Modern 1.0)           MEM 0xD001_0000 (16 KiB) IRQ 15
+///   00:0D.0 goldfish_address_space (rev 1)      MEM 0xD001_4000 + BAR1 0xE000_0000 (64 MiB)
 pub struct PciBus {
     pub config_addr: u32 = 0
     pub devices: Vec<PciDevice>
@@ -154,6 +167,7 @@ pub fn PciBus.new() -> PciBus {
     devs.push(build_modern_virtio_pci_device(0x1AF4, 0x1052, 0x1AF4, 0x1052, 0x09, 0x80, 0x00, 0xD000_C000, 0x4000, 10))
     devs.push(build_pci_device(0x1AF4, 0x1003, 0x1AF4, 0x0003, 0x07, 0x80, 0x00, 0xC700, 0x100, true, 14))
     devs.push(build_modern_virtio_pci_device(0x1AF4, 0x1053, 0x1AF4, 0x1053, 0x02, 0x80, 0x00, 0xD001_0000, 0x4000, 15))
+    devs.push(build_address_space_pci_device())
     PciBus { config_addr: 0, devices: devs }
 }
 

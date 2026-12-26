@@ -269,7 +269,8 @@ pub fn VirtioPciVsock.handle_tx_packet(
         if !vs.conns[idx].opened {
             let svc = trim_nul_str(payload)
             if svc == "pipe:qemud:boot-properties" || svc == "pipe:QemuMiscPipe" ||
-               svc == "pipe:qemud:adb" || svc == "pipe:GLProcessPipe" || svc == "pipe:opengles" {
+               svc == "pipe:qemud:adb" || svc == "pipe:GLProcessPipe" || svc == "pipe:opengles" ||
+               svc == "pipe:qemud:sensors" {
                 vs.conns[idx].service = svc.clone()
                 vs.conns[idx].opened = true
                 if svc == "pipe:qemud:adb" {
@@ -316,6 +317,17 @@ pub fn VirtioPciVsock.handle_tx_packet(
             let ov = Vec.with_capacity<u8>(6)
             for i in 0..6u64 { ov.push(ok[i]) }
             push_rw(mut vs, dst_port, src_port, fwd, move ov)
+        } else if svc == "pipe:qemud:sensors" {
+            let req = trim_nul_str(payload)
+            let is_len_hdr = req.len() == 4 && !req.contains("list-sensors") && !req.contains(":") && !req.contains("wake")
+            if !is_len_hdr && req.len() > 0 {
+                let rep = if req.contains("list-sensors") {
+                    std.bytes.of_str("00010")
+                } else {
+                    std.bytes.of_str("0002OK")
+                }
+                push_rw(mut vs, dst_port, src_port, fwd, move rep)
+            }
         } else if vs.conns[idx].is_adb_bridge && take > 0 {
             let copy = Vec.with_capacity<u8>(take)
             for i in 0..take { copy.push(payload[i]) }
@@ -323,6 +335,39 @@ pub fn VirtioPciVsock.handle_tx_packet(
             vs.adb_tx_queue.push(move copy)
         }
     }
+}
+
+/// Process a raw guest->host `virtio_vsock` packet using `gfx.GlSys` for `pipe:opengles`.
+pub fn VirtioPciVsock.handle_tx_packet_host(
+    mut vs: VirtioPciVsock,
+    raw: [u8],
+    mut gles: gfx.GoldfishGlesHost,
+    mut fb: display.Framebuffer
+) needs { gfx.GlSys } {
+    if raw.len() < VSOCK_HDR_LEN { return }
+    let src_port = get_le32(raw, 16)
+    let dst_port = get_le32(raw, 20)
+    let plen = get_le32(raw, 24).to_u64()
+    let op = get_le16(raw, 30)
+    if op == VSOCK_OP_RW {
+        if find_conn_idx(vs, src_port, dst_port) is .Some(idx) {
+            if vs.conns[idx].opened && vs.conns[idx].service == "pipe:opengles" {
+                let avail = raw.len() - VSOCK_HDR_LEN
+                let take = if plen < avail { plen } else { avail }
+                let payload = raw[VSOCK_HDR_LEN..VSOCK_HDR_LEN + take]
+                vs.tx_packets += 1
+                vs.conns[idx].rx_cnt += take.to_u32()
+                let fwd = vs.conns[idx].rx_cnt
+                push_ctrl(mut vs, dst_port, src_port, VSOCK_OP_CREDIT_UPDATE, fwd)
+                let rep = gles.feed_gles_bytes_host(src_port, payload, mut fb)
+                if rep.len() > 0 {
+                    push_rw_chunked(mut vs, dst_port, src_port, fwd, rep.view_of())
+                }
+                return
+            }
+        }
+    }
+    vs.handle_tx_packet(raw, mut gles, mut fb)
 }
 
 /// Queue a host-initiated connection to guest `adbd` (vsock port 5555).
@@ -360,7 +405,7 @@ pub fn VirtioPciVsock.process_tx_host(
     mut mem: vmm.GuestMemory,
     mut gles: gfx.GoldfishGlesHost,
     mut fb: display.Framebuffer
-) -> bool needs { vmm.WhpxSys } {
+) -> bool needs { vmm.WhpxSys, gfx.GlSys } {
     let fired = false
     vs.transport.notify_pending = .None
     if vs.transport.queues.len() < 2 { return false }
@@ -380,7 +425,7 @@ pub fn VirtioPciVsock.process_tx_host(
             }
         }
         if pkt_bytes.len() >= VSOCK_HDR_LEN {
-            vs.handle_tx_packet(pkt_bytes.view_of(), mut gles, mut fb)
+            vs.handle_tx_packet_host(pkt_bytes.view_of(), mut gles, mut fb)
         }
         let _ = push_modern_used_host(mut mem, vs.transport.queues[1], head, 0) catch { arch.VmmError { .. } => () }
         vs.transport.isr |= 1

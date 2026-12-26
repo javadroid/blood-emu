@@ -25,6 +25,7 @@ pub struct IoBus {
     pub gpu: virtio.VirtioGpu
     pub net: virtio.VirtioNet
     pub gpipe: GoldfishPipe
+    pub addr_space: GoldfishAddressSpace
     pub gles: gfx.GoldfishGlesHost
     pub gpu3d: virtio.VirtioGpu3d
     pub fb: display.Framebuffer
@@ -57,6 +58,7 @@ pub fn IoBus.new(fb_width: u32, fb_height: u32, move system_store: img.CowBlockS
         gpu: virtio.VirtioGpu.new(fb_width, fb_height)
         net: virtio.VirtioNet.new()
         gpipe: GoldfishPipe.new()
+        addr_space: GoldfishAddressSpace.new()
         gles: gfx.GoldfishGlesHost.new(fb_width, fb_height)
         gpu3d: virtio.VirtioGpu3d.new()
         fb: display.Framebuffer.new(fb_width, fb_height, 0xFF0E_141B)
@@ -93,6 +95,7 @@ pub fn IoBus.new_with_disks(
         gpu: virtio.VirtioGpu.new(fb_width, fb_height)
         net: virtio.VirtioNet.new()
         gpipe: GoldfishPipe.new()
+        addr_space: GoldfishAddressSpace.new()
         gles: gfx.GoldfishGlesHost.new(fb_width, fb_height)
         gpu3d: virtio.VirtioGpu3d.new()
         fb: display.Framebuffer.new(fb_width, fb_height, 0xFF0E_141B)
@@ -211,7 +214,7 @@ pub fn IoBus.service_virtio_modern(
     mut bus: IoBus,
     mut mem: vmm.GuestMemory,
     part: u64
-) needs { vmm.WhpxSys } {
+) needs { vmm.WhpxSys, gfx.GlSys } {
     if bus.pci_gpu.transport.notify_pending is .Some(_) {
         if bus.pci_gpu.process_ctrl_host(mut mem, mut bus.fb) {
             inject_gsi(mut bus, part, bus.pci_gpu.irq_gsi)
@@ -234,11 +237,21 @@ pub fn IoBus.service_goldfish_pipe(
     mut bus: IoBus,
     mut mem: vmm.GuestMemory,
     part: u64
-) needs { vmm.WhpxSys } {
+) needs { vmm.WhpxSys, gfx.GlSys } {
     if bus.gpipe.cmd_pending {
         if bus.gpipe.service_cmd_host(mut mem, mut bus.gles, mut bus.fb) {
             inject_gsi(mut bus, part, 11)
         }
+    }
+}
+
+/// Service pending `goldfish_address_space` ping commands (`0xD001_4000..0xD001_4FFF`).
+pub fn IoBus.service_address_space(
+    mut bus: IoBus,
+    mut mem: vmm.GuestMemory
+) needs { vmm.WhpxSys } {
+    if bus.addr_space.ping_pending {
+        bus.addr_space.service_ping_host(mut mem)
     }
 }
 
@@ -317,6 +330,9 @@ pub fn IoBus.mmio_read(mut bus: IoBus, gpa: u64, size: u32) -> u64 {
     if gpa >= 0xD001_0000 && gpa < 0xD001_4000 {
         return bus.pci_vsock.transport.read_mmio(gpa - 0xD001_0000, size)
     }
+    if gpa >= AS_BAR0_BASE && gpa < AS_BAR0_BASE + AS_BAR0_SIZE {
+        return bus.addr_space.read_reg(gpa - AS_BAR0_BASE).to_u64()
+    }
     if gpa >= vmm.VIRTIO_MMIO_BASE && gpa < vmm.VIRTIO_MMIO_BASE + vmm.VIRTIO_MMIO_STRIDE * 6 {
         let rel = gpa - vmm.VIRTIO_MMIO_BASE
         let slot = rel / vmm.VIRTIO_MMIO_STRIDE
@@ -353,6 +369,10 @@ pub fn IoBus.mmio_write(mut bus: IoBus, gpa: u64, size: u32, val: u64) {
     }
     if gpa >= 0xD001_0000 && gpa < 0xD001_4000 {
         bus.pci_vsock.transport.write_mmio(gpa - 0xD001_0000, size, val)
+        return
+    }
+    if gpa >= AS_BAR0_BASE && gpa < AS_BAR0_BASE + AS_BAR0_SIZE {
+        bus.addr_space.write_reg(gpa - AS_BAR0_BASE, v32)
         return
     }
     if gpa >= vmm.VIRTIO_MMIO_BASE && gpa < vmm.VIRTIO_MMIO_BASE + vmm.VIRTIO_MMIO_STRIDE * 6 {

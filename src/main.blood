@@ -61,7 +61,7 @@ priv fn cmd_probe() -> u8 needs { vmm.WhpxSys, std.sys.Stdio, std.sys.Env, std.s
     0
 }
 
-priv fn cmd_selftest() -> u8 needs { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, std.sys.Stdio } {
+priv fn cmd_selftest() -> u8 needs { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio } {
     println("Running live WHPX 64-bit guest self-test...")
     let stats = vmm.run_whpx_selftest() catch {
         arch.VmmError { msg } => {
@@ -240,7 +240,7 @@ priv fn cmd_build_image(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     0
 }
 
-priv fn cmd_boot_guest(args: [str]) -> u8 needs { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_boot_guest(args: [str]) -> u8 needs { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Fs, std.sys.Stdio } {
     let gpath = flag_value(args, "--guest") ?? "target\\blood-image\\blood-guest.bin"
     let timeout_ms: u64 = if flag_value(args, "--timeout-ms") is .Some(s) {
         std.num.parse_u64(s) ?? 5000
@@ -317,7 +317,7 @@ priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.s
     0
 }
 
-priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let dir_opt = flag_value(args, "--image-dir")
     let dir = if dir_opt is .Some(d) {
         d
@@ -371,8 +371,14 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, display.WinDispS
     println("  gpu_flushes  : ${stats.gpu_flushes}")
     println("  vsock_io     : tx=${stats.vsock_tx} rx=${stats.vsock_rx} props_served=${stats.props_served}")
     println("  gpipe_v2     : opens=${stats.gpipe_opens} cmds=${stats.gpipe_cmds}")
+    println("  addr_space   : allocs=${stats.as_allocs} pings=${stats.as_pings}")
+    let gl_mode = if stats.gl_hw_mode > 0 { "hw_wgl_es3" } else if stats.gl_hw_mode == 0 { "cpu_fallback" } else { "uninit" }
+    println("  gl_backend   : ${gl_mode}")
     println("  gles_rc      : ops=${stats.gles_ops} fb_posts=${stats.gles_fb_posts} unknown=${stats.gles_unknown_ops} first_unk=${stats.gles_first_unknown}")
     println("  gles_ops_seen: [${stats.gles_recent_ops}]")
+    if !stats.gles_unknown_list.is_empty() {
+        println("  gles_unk_seen: [${stats.gles_unknown_list}]")
+    }
     println("  rng_hvc_irq  : rng=${stats.rng_bytes}B hvc=${stats.hvc_bytes}B irqs=${stats.irqs_injected}")
     println("  elapsed_ms   : ${stats.elapsed_ms}")
     println("  last_rip     : ${stats.last_rip}")
@@ -682,6 +688,71 @@ priv fn cmd_run_emu(args: [str]) -> u8 needs { display.WinDispSys, std.sys.Stdio
     0
 }
 
+priv fn push_u32_le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+    v.push(((x >> 16) & 0xFF).to_u8())
+    v.push(((x >> 24) & 0xFF).to_u8())
+}
+
+priv fn cmd_gl_selftest() -> u8 needs { gfx.GlSys, std.sys.Stdio } {
+    println("Running GlSys WGL ES 3.0 / CPU fallback self-test...")
+    let is_hw = gfx.GlSys.init()
+    defer gfx.GlSys.shutdown()
+    let mode_lbl = if is_hw != 0 { "hw_wgl_es3" } else { "cpu_fallback" }
+    let cb_rc = gfx.GlSys.create_color_buffer(1, 64, 64, 0x1908)
+    gfx.GlSys.bind_window_cb(1, 1)
+    let mc_rc = gfx.GlSys.make_current(1, 1, 1)
+
+    let reply = Vec.filled<u8>(64, 0)
+    // glGetError (2108)
+    let empty: [u8; 0] = []
+    let e_len = gfx.GlSys.exec_packet(1, 2108, empty[0..0], 0, mut reply.slice_mut(0, 64), 64)
+    let gl_err: u32 = if e_len == 4 {
+        reply[0].to_u32() | (reply[1].to_u32() << 8) | (reply[2].to_u32() << 16) | (reply[3].to_u32() << 24)
+    } else { 999 }
+
+    // glViewport(0, 0, 64, 64) (2189)
+    let vp: Vec<u8> = []
+    push_u32_le(mut vp, 0); push_u32_le(mut vp, 0); push_u32_le(mut vp, 64); push_u32_le(mut vp, 64)
+    let _ = gfx.GlSys.exec_packet(1, 2189, vp.view_of(), vp.len().to_u32(), mut reply.slice_mut(0, 64), 64)
+
+    // glClearColor(0.24, 0.86, 0.52, 1.0) IEEE-754 bits (2064)
+    let cc: Vec<u8> = []
+    push_u32_le(mut cc, 0x3E75_C28F) // 0.24f -> ~61
+    push_u32_le(mut cc, 0x3F5C_28F6) // 0.86f -> ~219
+    push_u32_le(mut cc, 0x3F05_1EB8) // 0.52f -> ~133
+    push_u32_le(mut cc, 0x3F80_0000) // 1.00f -> 255
+    let _ = gfx.GlSys.exec_packet(1, 2064, cc.view_of(), cc.len().to_u32(), mut reply.slice_mut(0, 64), 64)
+
+    // glClear(GL_COLOR_BUFFER_BIT = 0x4000) (2063)
+    let cl: Vec<u8> = []
+    push_u32_le(mut cl, 0x4000)
+    let _ = gfx.GlSys.exec_packet(1, 2063, cl.view_of(), cl.len().to_u32(), mut reply.slice_mut(0, 64), 64)
+
+    // glFinishRoundTrip (2255)
+    let rt_len = gfx.GlSys.exec_packet(1, 2255, empty[0..0], 0, mut reply.slice_mut(0, 64), 64)
+
+    let rgba = Vec.filled<u8>(64 * 64 * 4, 0)
+    let read_n = gfx.GlSys.read_color_buffer(1, mut rgba.slice_mut(0, 64 * 64 * 4), 64 * 64 * 4)
+    let r = rgba[0].to_u32()
+    let g = rgba[1].to_u32()
+    let b = rgba[2].to_u32()
+    let a = rgba[3].to_u32()
+    let color_ok = r >= 55 && r <= 67 && g >= 213 && g <= 225 && b >= 127 && b <= 139 && a == 255
+
+    println("  gl_backend   : ${mode_lbl} (is_hw=${is_hw})")
+    println("  cb_mc_err    : cb=${cb_rc} mc=${mc_rc} gl_err=${gl_err} rt_len=${rt_len}")
+    println("  readback     : bytes=${read_n} rgba=(${r}, ${g}, ${b}, ${a})")
+
+    if cb_rc == 0 && mc_rc == 1 && gl_err == 0 && rt_len == 4 && read_n == 16384 && color_ok {
+        println("GL-SELFTEST: PASS")
+        return 0
+    }
+    println("GL-SELFTEST: FAIL")
+    1
+}
+
 priv fn print_usage() needs { std.sys.Stdio } {
     println("blood-android-emu — From-Scratch WHPX VMM & Android Emulator in Blood")
     println("")
@@ -690,6 +761,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     println("  blood-android-emu vmm-selftest")
     println("  blood-android-emu sw-selftest")
     println("  blood-android-emu phase3-selftest")
+    println("  blood-android-emu gl-selftest")
     println("  blood-android-emu build-image [--out-dir <dir>]")
     println("  blood-android-emu boot-guest [--guest <path>] [--timeout-ms 5000]")
     println("  blood-android-emu inspect-image [--image-dir <path>]")
@@ -698,7 +770,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
-    provide { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys } {
+    provide { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys } {
         let args = std.os.args()
         if args.is_empty() {
             return cmd_probe()
@@ -709,6 +781,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         if sub == "vmm-selftest" { return cmd_selftest() }
         if sub == "sw-selftest" { return cmd_sw_selftest() }
         if sub == "phase3-selftest" { return cmd_phase3_selftest() }
+        if sub == "gl-selftest" { return cmd_gl_selftest() }
         if sub == "build-image" { return cmd_build_image(rest) }
         if sub == "boot-guest" { return cmd_boot_guest(rest) }
         if sub == "inspect-image" { return cmd_inspect(rest) }
