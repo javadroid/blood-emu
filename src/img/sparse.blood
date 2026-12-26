@@ -1,0 +1,174 @@
+namespace img
+
+/// Android Sparse Image header magic (`0xED26FF3A`).
+pub const SPARSE_MAGIC: u32 = 0xED26_FF3A
+pub const CHUNK_RAW: u16 = 0xCAC1
+pub const CHUNK_FILL: u16 = 0xCAC2
+pub const CHUNK_DONT_CARE: u16 = 0xCAC3
+pub const CHUNK_CRC32: u16 = 0xCAC4
+
+/// Parsed Android Sparse Image header (28 bytes).
+@derive(Copy)
+pub struct SparseHeader {
+    pub major_version: u16
+    pub minor_version: u16
+    pub file_hdr_sz: u16
+    pub chunk_hdr_sz: u16
+    pub blk_sz: u32
+    pub total_blks: u32
+    pub total_chunks: u32
+    pub image_checksum: u32
+}
+
+/// Indexed chunk descriptor inside a sparse image.
+@derive(Copy)
+pub struct SparseChunk {
+    pub chunk_type: u16
+    pub out_blk_start: u64
+    pub out_blk_count: u64
+    pub data_offset: u64
+    pub data_size: u64
+    pub fill_word: u32
+}
+
+/// Random-access Android Sparse Image index backed by either raw bytes or a file size.
+pub struct SparseImage {
+    pub header: SparseHeader
+    pub chunks: Vec<SparseChunk>
+    pub total_bytes: u64
+    pub data: Vec<u8>
+}
+
+priv fn le16(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+priv fn le32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() |
+    (b[off + 1].to_u32() << 8) |
+    (b[off + 2].to_u32() << 16) |
+    (b[off + 3].to_u32() << 24)
+}
+
+/// Check whether a 28+ byte buffer begins with the Android Sparse Image magic.
+pub fn is_sparse_image(bytes: [u8]) -> bool {
+    bytes.len() >= 28 && le32(bytes, 0) == SPARSE_MAGIC
+}
+
+/// Parse the 28-byte Android Sparse Image header.
+pub fn parse_sparse_header(bytes: [u8]) -> SparseHeader fails { arch.VmmError } {
+    if bytes.len() < 28 {
+        fail arch.VmmError.new("sparse header too short: ${bytes.len()}")
+    }
+    let magic = le32(bytes, 0)
+    if magic != SPARSE_MAGIC {
+        fail arch.VmmError.new("invalid sparse magic: ${magic}")
+    }
+    SparseHeader {
+        major_version: le16(bytes, 4)
+        minor_version: le16(bytes, 6)
+        file_hdr_sz: le16(bytes, 8)
+        chunk_hdr_sz: le16(bytes, 10)
+        blk_sz: le32(bytes, 12)
+        total_blks: le32(bytes, 16)
+        total_chunks: le32(bytes, 20)
+        image_checksum: le32(bytes, 24)
+    }
+}
+
+/// Parse an in-memory Android Sparse Image into an indexed `SparseImage`.
+pub fn parse_sparse_image(raw: [u8]) -> SparseImage fails { arch.VmmError } {
+    let hdr = parse_sparse_header(raw)?
+    let chunks: Vec<SparseChunk> = []
+    let pos: u64 = hdr.file_hdr_sz.to_u64()
+    let out_blk: u64 = 0
+    let c_hdr_sz: u64 = hdr.chunk_hdr_sz.to_u64()
+    let blk_sz: u64 = hdr.blk_sz.to_u64()
+
+    for _i in 0..hdr.total_chunks {
+        if pos + c_hdr_sz > raw.len() {
+            fail arch.VmmError.new("truncated sparse chunk header at offset ${pos}")
+        }
+        let ctype = le16(raw, pos)
+        let chunk_blks = le32(raw, pos + 4).to_u64()
+        let total_sz = le32(raw, pos + 8).to_u64()
+        if total_sz < c_hdr_sz || pos + total_sz > raw.len() {
+            fail arch.VmmError.new("invalid sparse chunk size ${total_sz} at offset ${pos}")
+        }
+        let data_off = pos + c_hdr_sz
+        let data_sz = total_sz - c_hdr_sz
+        let fill_word: u32 = if ctype == CHUNK_FILL && data_sz >= 4 {
+            le32(raw, data_off)
+        } else {
+            0
+        }
+        chunks.push(SparseChunk {
+            chunk_type: ctype
+            out_blk_start: out_blk
+            out_blk_count: chunk_blks
+            data_offset: data_off
+            data_size: data_sz
+            fill_word
+        })
+        if ctype != CHUNK_CRC32 {
+            out_blk += chunk_blks
+        }
+        pos += total_sz
+    }
+
+    let owned = Vec.with_capacity<u8>(raw.len())
+    for i in 0..raw.len() {
+        owned.push(raw[i])
+    }
+    SparseImage {
+        header: hdr
+        chunks
+        total_bytes: hdr.total_blks.to_u64() * blk_sz
+        data: owned
+    }
+}
+
+/// Read an arbitrary logical byte range `[offset .. offset + len)` without inflating the whole image.
+pub fn SparseImage.read_at(img: SparseImage, offset: u64, len: u64) -> Vec<u8> fails { arch.VmmError } {
+    if offset > img.total_bytes || len > img.total_bytes - offset {
+        fail arch.VmmError.new("sparse read OOB: offset=${offset} len=${len} total=${img.total_bytes}")
+    }
+    let out = Vec.filled<u8>(len, 0)
+    let blk_sz = img.header.blk_sz.to_u64()
+    if len == 0 || blk_sz == 0 { return out }
+
+    let end = offset + len
+    for i in 0..img.chunks.len() {
+        let ch = img.chunks[i]
+        if ch.chunk_type == CHUNK_CRC32 || ch.chunk_type == CHUNK_DONT_CARE {
+            continue
+        }
+        let c_start = ch.out_blk_start * blk_sz
+        let c_end = c_start + ch.out_blk_count * blk_sz
+        if c_end <= offset || c_start >= end {
+            continue
+        }
+        let lo = if c_start > offset { c_start } else { offset }
+        let hi = if c_end < end { c_end } else { end }
+        if ch.chunk_type == CHUNK_RAW {
+            for p in lo..hi {
+                let rel = p - c_start
+                if rel < ch.data_size {
+                    out[p - offset] = img.data[ch.data_offset + rel]
+                }
+            }
+        } else if ch.chunk_type == CHUNK_FILL {
+            let fw = ch.fill_word
+            let f0 = (fw & 0xFF).to_u8()
+            let f1 = ((fw >> 8) & 0xFF).to_u8()
+            let f2 = ((fw >> 16) & 0xFF).to_u8()
+            let f3 = ((fw >> 24) & 0xFF).to_u8()
+            for p in lo..hi {
+                let m = (p - c_start) % 4
+                let b = if m == 0 { f0 } else if m == 1 { f1 } else if m == 2 { f2 } else { f3 }
+                out[p - offset] = b
+            }
+        }
+    }
+    out
+}

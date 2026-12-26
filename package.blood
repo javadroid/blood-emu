@@ -1,0 +1,16 @@
+Package {
+    name: "blood_android_emu"
+    src: "src"
+    entry: "emu.main"
+    ffi: Ffi {
+        symbols: [
+            "whpx_*",
+            "win_disp_*",
+        ]
+        windows: Link {
+            c_sources: ["c/whpx_shim.c", "c/win_display.c"]
+            include_dirs: ["c"]
+            libs: ["WinHvPlatform", "user32", "gdi32"]
+        }
+    }
+}

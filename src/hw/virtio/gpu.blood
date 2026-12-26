@@ -1,0 +1,151 @@
+namespace virtio
+
+// VirtIO-GPU 2D command and response types (VirtIO 1.2 spec §5.7).
+pub const GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100
+pub const GPU_CMD_RESOURCE_CREATE_2D: u32 = 0x0101
+pub const GPU_CMD_RESOURCE_UNREF: u32 = 0x0102
+pub const GPU_CMD_SET_SCANOUT: u32 = 0x0103
+pub const GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104
+pub const GPU_CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105
+pub const GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106
+pub const GPU_CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107
+
+pub const GPU_RESP_OK_NODATA: u32 = 0x1100
+pub const GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101
+pub const GPU_RESP_ERR_UNSPEC: u32 = 0x1200
+
+/// Guest-allocated 2D resource surface tracked by `VirtioGpu`.
+pub struct GpuResource2d {
+    pub id: u32
+    pub width: u32
+    pub height: u32
+    pub backing_gpa: u64 = 0
+    pub backing_len: u32 = 0
+    pub pixels: Vec<u8>
+}
+
+/// VirtIO-MMIO 2D GPU device (Device ID 16) blitting guest resources to `display.Framebuffer`.
+pub struct VirtioGpu {
+    pub transport: MmioTransport
+    pub resources: Map<u32, GpuResource2d>
+    pub scanout_res_id: u32 = 0
+    pub width: u32
+    pub height: u32
+    pub flush_count: u64 = 0
+}
+
+pub fn VirtioGpu.new(width: u32, height: u32) -> VirtioGpu {
+    let t = MmioTransport.new(DEV_GPU, 0, 2, 64, 16)
+    // Config: num_scanouts = 1 at offset 8
+    t.config[8] = 1
+    VirtioGpu {
+        transport: t
+        resources: Map.new()
+        width
+        height
+    }
+}
+
+/// Process pending VirtIO-GPU 2D control queue commands (queue 0) against owned `GuestMemory`.
+pub fn VirtioGpu.process_ctrl_owned(
+    mut gpu: VirtioGpu,
+    mut mem: vmm.GuestMemory,
+    mut fb: display.Framebuffer
+) -> u32 fails { arch.VmmError } {
+    if gpu.transport.queues.is_empty() { return 0 }
+    let handled: u32 = 0
+    loop {
+        let q = gpu.transport.queues[0]
+        let head_opt = pop_avail_owned(mem, mut q)?
+        gpu.transport.queues[0] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_desc_chain_owned(mem, gpu.transport.queues[0], head)?
+        let written: u32 = 0
+        if chain.len() >= 2 {
+            let cmd_addr = chain[0].addr
+            let resp_desc = chain[chain.len() - 1]
+            let cmd_type = mem.read_u32_owned(cmd_addr)?
+            let resp_type: u32 = GPU_RESP_OK_NODATA
+
+            if cmd_type == GPU_CMD_GET_DISPLAY_INFO {
+                resp_type = GPU_RESP_OK_DISPLAY_INFO
+                if resp_desc.len >= 48 {
+                    // Header (24 bytes) + pmode[0] (rect x,y,w,h + enabled + flags)
+                    mem.write_u32_owned(resp_desc.addr + 24, 0)?
+                    mem.write_u32_owned(resp_desc.addr + 28, 0)?
+                    mem.write_u32_owned(resp_desc.addr + 32, gpu.width)?
+                    mem.write_u32_owned(resp_desc.addr + 36, gpu.height)?
+                    mem.write_u32_owned(resp_desc.addr + 40, 1)?
+                    written = 48
+                }
+            } else if cmd_type == GPU_CMD_RESOURCE_CREATE_2D {
+                let res_id = mem.read_u32_owned(cmd_addr + 24)?
+                let w = mem.read_u32_owned(cmd_addr + 32)?
+                let h = mem.read_u32_owned(cmd_addr + 36)?
+                let cap = w.to_u64() * h.to_u64() * 4
+                gpu.resources.insert(res_id, GpuResource2d {
+                    id: res_id, width: w, height: h, pixels: Vec.filled<u8>(cap, 0)
+                })
+            } else if cmd_type == GPU_CMD_RESOURCE_UNREF {
+                let res_id = mem.read_u32_owned(cmd_addr + 24)?
+                let _ = gpu.resources.remove(res_id)
+            } else if cmd_type == GPU_CMD_RESOURCE_ATTACH_BACKING {
+                let res_id = mem.read_u32_owned(cmd_addr + 24)?
+                let entry_gpa = mem.read_u64_owned(cmd_addr + 32)?
+                let entry_len = mem.read_u32_owned(cmd_addr + 40)?
+                if gpu.resources.get_view(res_id) is .Some(_) {
+                    let existing = gpu.resources.remove(res_id)
+                    if existing is .Some(r) {
+                        r.backing_gpa = entry_gpa
+                        r.backing_len = entry_len
+                        gpu.resources.insert(res_id, move r)
+                    }
+                }
+            } else if cmd_type == GPU_CMD_TRANSFER_TO_HOST_2D {
+                let res_id = mem.read_u32_owned(cmd_addr + 48)?
+                if gpu.resources.remove(res_id) is .Some(r) {
+                    if r.backing_gpa != 0 && r.backing_len > 0 {
+                        let copy_len = if r.backing_len.to_u64() < r.pixels.len() {
+                            r.backing_len.to_u64()
+                        } else {
+                            r.pixels.len()
+                        }
+                        let src = mem.read_vec_owned(r.backing_gpa, copy_len)?
+                        for i in 0..copy_len {
+                            r.pixels[i] = src[i]
+                        }
+                    }
+                    gpu.resources.insert(res_id, move r)
+                }
+            } else if cmd_type == GPU_CMD_SET_SCANOUT {
+                let res_id = mem.read_u32_owned(cmd_addr + 44)?
+                gpu.scanout_res_id = res_id
+            } else if cmd_type == GPU_CMD_RESOURCE_FLUSH {
+                let res_id = mem.read_u32_owned(cmd_addr + 40)?
+                if gpu.resources.get_view(res_id) is .Some(r) {
+                    fb.blit_bytes(0, 0, r.width, r.height, r.pixels.view_of())
+                    fb.frame_count += 1
+                    gpu.flush_count += 1
+                }
+            } else if cmd_type == GPU_CMD_RESOURCE_DETACH_BACKING {
+                let res_id = mem.read_u32_owned(cmd_addr + 24)?
+                if gpu.resources.remove(res_id) is .Some(r) {
+                    r.backing_gpa = 0
+                    r.backing_len = 0
+                    gpu.resources.insert(res_id, move r)
+                }
+            } else {
+                resp_type = GPU_RESP_ERR_UNSPEC
+            }
+
+            mem.write_u32_owned(resp_desc.addr, resp_type)?
+            if written < 24 { written = 24 }
+        }
+        push_used_owned(mut mem, gpu.transport.queues[0], head, written)?
+        gpu.transport.raise_irq()
+        handled += 1
+    }
+    gpu.transport.notify_pending = .None
+    handled
+}

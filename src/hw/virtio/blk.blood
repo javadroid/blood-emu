@@ -1,0 +1,83 @@
+namespace virtio
+
+pub const BLK_T_IN: u32 = 0
+pub const BLK_T_OUT: u32 = 1
+pub const BLK_T_FLUSH: u32 = 4
+pub const BLK_T_GET_ID: u32 = 8
+
+pub const BLK_S_OK: u8 = 0
+pub const BLK_S_IOERR: u8 = 1
+pub const BLK_S_UNSUPP: u8 = 2
+
+pub const SECTOR_SIZE: u64 = 512
+
+/// VirtIO-MMIO block device (Device ID 2) backed by a non-destructive `CowBlockStore`.
+pub struct VirtioBlk {
+    pub transport: MmioTransport
+    pub store: img.CowBlockStore
+    pub id_str: str
+}
+
+pub fn VirtioBlk.new(move store: img.CowBlockStore, id_str: str) -> VirtioBlk {
+    let t = MmioTransport.new(DEV_BLK, 0, 1, 64, 8)
+    let sectors = store.size_bytes() / SECTOR_SIZE
+    for i in 0..8u64 {
+        t.config[i] = ((sectors >> (i * 8)) & 0xFF).to_u8()
+    }
+    VirtioBlk { transport: t, store, id_str: id_str.clone() }
+}
+
+/// Process any pending requests on queue 0 against an owned `GuestMemory`.
+pub fn VirtioBlk.process_queue_owned(mut blk: VirtioBlk, mut mem: vmm.GuestMemory) -> u32 fails { arch.VmmError } {
+    if blk.transport.queues.is_empty() { return 0 }
+    let handled: u32 = 0
+    loop {
+        let q = blk.transport.queues[0]
+        let head_opt = pop_avail_owned(mem, mut q)?
+        blk.transport.queues[0] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_desc_chain_owned(mem, blk.transport.queues[0], head)?
+        let written: u32 = 0
+        if chain.len() >= 2 {
+            let hdr_desc = chain[0]
+            let req_type = mem.read_u32_owned(hdr_desc.addr)?
+            let sector = mem.read_u64_owned(hdr_desc.addr + 8)?
+            let status_desc = chain[chain.len() - 1]
+            let status: u8 = BLK_S_OK
+
+            if req_type == BLK_T_IN && chain.len() >= 3 {
+                let data_desc = chain[1]
+                let off = sector * SECTOR_SIZE
+                let buf = blk.store.read_range(off, data_desc.len.to_u64())
+                mem.write_bytes_owned(data_desc.addr, buf.view_of())?
+                written += data_desc.len
+            } else if req_type == BLK_T_OUT && chain.len() >= 3 {
+                let data_desc = chain[1]
+                let off = sector * SECTOR_SIZE
+                let data = mem.read_vec_owned(data_desc.addr, data_desc.len.to_u64())?
+                blk.store.write_range(off, data.view_of())
+            } else if req_type == BLK_T_FLUSH {
+                status = BLK_S_OK
+            } else if req_type == BLK_T_GET_ID && chain.len() >= 3 {
+                let data_desc = chain[1]
+                let idb = std.bytes.of_str(blk.id_str)
+                let out = Vec.filled<u8>(data_desc.len.to_u64(), 0)
+                let copy_n = if idb.len() < out.len() { idb.len() } else { out.len() }
+                for i in 0..copy_n { out[i] = idb[i] }
+                mem.write_bytes_owned(data_desc.addr, out.view_of())?
+                written += data_desc.len
+            } else {
+                status = BLK_S_UNSUPP
+            }
+
+            mem.write_u8_owned(status_desc.addr, status)?
+            written += 1
+        }
+        push_used_owned(mut mem, blk.transport.queues[0], head, written)?
+        blk.transport.raise_irq()
+        handled += 1
+    }
+    blk.transport.notify_pending = .None
+    handled
+}

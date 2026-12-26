@@ -1,0 +1,86 @@
+namespace vmm
+
+/// GPA mapping permission flags matching `c/whpx_shim.h`.
+pub const MAP_READ: u32 = 1
+pub const MAP_WRITE: u32 = 2
+pub const MAP_EXECUTE: u32 = 4
+pub const MAP_RWX: u32 = 7
+
+/// Foreign interface to `c/whpx_shim.c` (Windows Hypervisor Platform).
+pub extern service WhpxSys {
+    fn is_present() -> i32 = "whpx_is_present";
+    fn get_features() -> u64 = "whpx_get_features";
+    fn get_ext_exits() -> u64 = "whpx_get_ext_exits";
+    fn monotonic_ms() -> u64 = "whpx_monotonic_ms";
+    fn last_hresult() -> i32 = "whpx_last_hresult";
+
+    fn alloc_ram(size: u64) -> u64 = "whpx_alloc_ram";
+    fn free_ram(host_ptr: u64) = "whpx_free_ram";
+    fn ram_write(host_ptr: u64, ram_size: u64, offset: u64, @ptr src: [u8], len: u64) -> i32 = "whpx_ram_write";
+    fn ram_read(host_ptr: u64, ram_size: u64, offset: u64, @ptr mut dst: [u8], len: u64) -> i32 = "whpx_ram_read";
+    fn ram_zero(host_ptr: u64, ram_size: u64, offset: u64, len: u64) -> i32 = "whpx_ram_zero";
+
+    fn partition_create(vcpu_count: u32, enable_apic: u32) -> u64 = "whpx_partition_create";
+    fn partition_destroy(part: u64) = "whpx_partition_destroy";
+    fn map_gpa(part: u64, host_ptr: u64, gpa: u64, size: u64, flags: u32) -> i32 = "whpx_map_gpa";
+    fn vcpu_create(part: u64, vp: u32) -> i32 = "whpx_vcpu_create";
+    fn vcpu_set_regs(part: u64, vp: u32, regs: arch.X64Regs) -> i32 = "whpx_vcpu_set_regs";
+    fn vcpu_get_regs(part: u64, vp: u32, mut regs: arch.X64Regs) -> i32 = "whpx_vcpu_get_regs";
+    fn vcpu_run(part: u64, vp: u32, mut out_exit: arch.WhpxExitRaw) -> i32 = "whpx_vcpu_run";
+    fn vcpu_complete_io_in(part: u64, vp: u32, rip_next: u64, access_size: u32, val: u64) -> i32 = "whpx_vcpu_complete_io_in";
+    fn vcpu_complete_io_string(part: u64, vp: u32, rip_next: u64, new_addr: u64, new_rcx: u64) -> i32 = "whpx_vcpu_complete_io_string";
+    fn vcpu_advance_rip(part: u64, vp: u32, rip_next: u64) -> i32 = "whpx_vcpu_advance_rip";
+    fn vcpu_complete_mmio_read(part: u64, vp: u32, rip_next: u64, reg_idx: u32, access_size: u32, val: u64) -> i32 = "whpx_vcpu_complete_mmio_read";
+    fn vcpu_complete_cpuid(part: u64, vp: u32, rip_next: u64, eax: u32, ebx: u32, ecx: u32, edx: u32) -> i32 = "whpx_vcpu_complete_cpuid";
+    fn vcpu_complete_msr_read(part: u64, vp: u32, rip_next: u64, val: u64) -> i32 = "whpx_vcpu_complete_msr_read";
+    fn request_irq(part: u64, vector: u32, dest_apic: u32) -> i32 = "whpx_request_irq";
+    fn watchdog_start(part: u64, vp: u32, timeout_ms: u64, irq_vector: u32, irq_period_ms: u32) -> u64 = "whpx_watchdog_start";
+    fn watchdog_stop(wd: u64) = "whpx_watchdog_stop";
+}
+
+/// Linear handle guaranteeing a WHPX partition is destroyed exactly once.
+pub linear struct WhpxPartition {
+    priv handle: u64
+}
+
+pub fn WhpxPartition.open(vcpu_count: u32, enable_apic: bool) -> WhpxPartition needs { WhpxSys } fails { arch.VmmError } {
+    let apic_flag: u32 = if enable_apic { 1 } else { 0 }
+    let h = WhpxSys.partition_create(vcpu_count, apic_flag)
+    if h == 0 {
+        let hr = WhpxSys.last_hresult()
+        fail arch.VmmError.new("WHvCreatePartition/Setup failed (HRESULT=${hr})")
+    }
+    WhpxPartition { handle: h }
+}
+
+pub fn WhpxPartition.raw(p: WhpxPartition) -> u64 {
+    p.handle
+}
+
+pub fn WhpxPartition.close(move p: WhpxPartition) needs { WhpxSys } {
+    let WhpxPartition { handle } = move p
+    WhpxSys.partition_destroy(handle)
+}
+
+/// Linear handle guaranteeing `VirtualAlloc` guest RAM is released exactly once.
+pub linear struct HostRam {
+    priv ptr: u64
+    pub size: u64
+}
+
+pub fn HostRam.alloc(size: u64) -> HostRam needs { WhpxSys } fails { arch.VmmError } {
+    let ptr = WhpxSys.alloc_ram(size)
+    if ptr == 0 {
+        fail arch.VmmError.new("VirtualAlloc failed for guest RAM (${size} bytes)")
+    }
+    HostRam { ptr, size }
+}
+
+pub fn HostRam.raw_ptr(r: HostRam) -> u64 {
+    r.ptr
+}
+
+pub fn HostRam.free(move r: HostRam) needs { WhpxSys } {
+    let HostRam { ptr, .. } = move r
+    WhpxSys.free_ram(ptr)
+}

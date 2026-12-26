@@ -1,0 +1,23 @@
+namespace dex
+
+test "parse_dex and DexVm execute DemoActivity.onDraw onto Framebuffer" {
+    let raw = build_demo_dex("14", "34", "sdk_gphone64_x86_64")
+    let parsed = parse_dex(raw.view_of())?
+    assert parsed.header.version == "035"
+    assert parsed.methods.len() == 5
+
+    let entry = parsed.find_method("Lcom/blood/emu/DemoActivity;", "onDraw")
+    assert entry is .Some(0)
+
+    let fb = display.Framebuffer.new(412, 915, 0)
+    let vm = DexVm.new()
+    let _ = vm.exec_method(parsed, 0, mut fb, 5000)?
+
+    assert vm.logs.len() == 1
+    assert vm.steps > 10
+    // Background color written by Dalvik Canvas.drawColor
+    assert fb.get_pixel(5, 500) == 0xFF0E_141B
+    // Android green accent bar written by Dalvik Canvas.drawRect
+    assert fb.get_pixel(22, 100) == 0xFF3D_DC84
+    assert fb.frame_count >= 1
+}

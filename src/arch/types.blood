@@ -1,0 +1,208 @@
+namespace arch
+
+/// Target execution architecture supported by the emulator abstraction.
+@derive(Copy, Eq)
+pub enum ArchKind {
+    X86_64
+    Arm64
+    DalvikSw
+}
+
+/// Error returned by VMM, memory, boot, and device operations.
+pub struct VmmError {
+    pub msg: str
+}
+
+pub fn VmmError.new(move msg: str) -> VmmError {
+    VmmError { msg }
+}
+
+/// Flat C-ABI x86-64 segment register matching `WhpxSegReg` in `c/whpx_shim.h`.
+@repr(C) @derive(Copy)
+pub struct SegReg {
+    pub base: u64 = 0
+    pub limit: u32 = 0
+    pub selector: u16 = 0
+    pub attributes: u16 = 0
+}
+
+pub fn SegReg.zero() -> SegReg {
+    SegReg {}
+}
+
+/// 64-bit flat code segment descriptor (L=1, P=1, S=1, DPL=0, code read/exec).
+pub fn SegReg.code64(selector: u16) -> SegReg {
+    SegReg { base: 0, limit: 0xFFFF_FFFF, selector, attributes: 0xA09B }
+}
+
+/// 64-bit flat data segment descriptor (G=1, D/B=1, P=1, S=1, DPL=0, data r/w).
+pub fn SegReg.data64(selector: u16) -> SegReg {
+    SegReg { base: 0, limit: 0xFFFF_FFFF, selector, attributes: 0xC093 }
+}
+
+/// 64-bit TSS descriptor (present, available 64-bit TSS).
+pub fn SegReg.tss64(base: u64, limit: u32, selector: u16) -> SegReg {
+    SegReg { base, limit, selector, attributes: 0x008B }
+}
+
+/// Flat C-ABI descriptor table register matching `WhpxTableReg` in `c/whpx_shim.h`.
+@repr(C) @derive(Copy)
+pub struct TableReg {
+    pub base: u64 = 0
+    pub limit: u16 = 0
+    pub pad0: u16 = 0
+    pub pad1: u32 = 0
+}
+
+/// Flat C-ABI x86-64 register bank matching `WhpxRegs` in `c/whpx_shim.h`.
+@repr(C) @derive(Copy)
+pub struct X64Regs {
+    pub rax: u64 = 0
+    pub rbx: u64 = 0
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub rsi: u64 = 0
+    pub rdi: u64 = 0
+    pub rsp: u64 = 0
+    pub rbp: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub r10: u64 = 0
+    pub r11: u64 = 0
+    pub r12: u64 = 0
+    pub r13: u64 = 0
+    pub r14: u64 = 0
+    pub r15: u64 = 0
+    pub rip: u64 = 0
+    pub rflags: u64 = 2
+    pub cr0: u64 = 0
+    pub cr2: u64 = 0
+    pub cr3: u64 = 0
+    pub cr4: u64 = 0
+    pub efer: u64 = 0
+    pub cs: SegReg = SegReg {}
+    pub ds: SegReg = SegReg {}
+    pub es: SegReg = SegReg {}
+    pub fs: SegReg = SegReg {}
+    pub gs: SegReg = SegReg {}
+    pub ss: SegReg = SegReg {}
+    pub tr: SegReg = SegReg {}
+    pub ldtr: SegReg = SegReg {}
+    pub gdtr: TableReg = TableReg {}
+    pub idtr: TableReg = TableReg {}
+}
+
+/// Flat C-ABI exit payload matching `WhpxExit` in `c/whpx_shim.h`.
+@repr(C) @derive(Copy)
+pub struct WhpxExitRaw {
+    pub reason: u32 = 0
+    pub inst_len: u32 = 0
+    pub rip: u64 = 0
+    pub gpa: u64 = 0
+    pub value: u64 = 0
+    pub port: u32 = 0
+    pub access_size: u32 = 0
+    pub is_write: u32 = 0
+    pub cpuid_leaf: u32 = 0
+    pub cpuid_subleaf: u32 = 0
+    pub msr_number: u32 = 0
+    pub msr_value: u64 = 0
+    pub mmio_reg: u32 = 0
+    pub flags: u32 = 0
+}
+
+/// Normalized exit reason constants matching `c/whpx_shim.h`.
+pub const EXIT_IO_IN: u32 = 1
+pub const EXIT_IO_OUT: u32 = 2
+pub const EXIT_MMIO_READ: u32 = 3
+pub const EXIT_MMIO_WRITE: u32 = 4
+pub const EXIT_HALT: u32 = 5
+pub const EXIT_CPUID: u32 = 6
+pub const EXIT_MSR_READ: u32 = 7
+pub const EXIT_MSR_WRITE: u32 = 8
+pub const EXIT_EXCEPTION: u32 = 9
+pub const EXIT_CANCELED: u32 = 10
+pub const EXIT_UNRECOVERABLE: u32 = 11
+
+/// High-level VM exit decoded from the active hypervisor or software backend.
+@derive(Copy)
+pub enum VmExit {
+    IoIn { port: u32, size: u32, rip: u64, inst_len: u32, is_string: bool, gpa: u64, count: u32 }
+    IoOut { port: u32, size: u32, value: u64, rip: u64, inst_len: u32, is_string: bool, gpa: u64, count: u32 }
+    MmioRead { gpa: u64, size: u32, reg_idx: u32, rip: u64, inst_len: u32 }
+    MmioWrite { gpa: u64, size: u32, value: u64, rip: u64, inst_len: u32 }
+    Halt { rip: u64 }
+    Cpuid { leaf: u32, subleaf: u32, rip: u64, inst_len: u32, def_eax: u32, def_ebx: u32, def_ecx: u32, def_edx: u32 }
+    MsrRead { msr: u32, rip: u64, inst_len: u32 }
+    MsrWrite { msr: u32, value: u64, rip: u64, inst_len: u32 }
+    Exception { vector: u32, code: u64, param: u64, rip: u64 }
+    Canceled
+    Unrecoverable { code: u64, rip: u64 }
+    Unknown { reason: u32, code: u64, rip: u64 }
+}
+
+/// Convert raw C-ABI WHPX exit record into a typed `VmExit`.
+pub fn decode_whpx_exit(raw: WhpxExitRaw) -> VmExit {
+    let is_str = (raw.flags & 1) != 0
+    if raw.reason == EXIT_IO_IN {
+        return .IoIn {
+            port: raw.port
+            size: raw.access_size
+            rip: raw.rip
+            inst_len: raw.inst_len
+            is_string: is_str
+            gpa: raw.gpa
+            count: raw.cpuid_leaf
+        }
+    }
+    if raw.reason == EXIT_IO_OUT {
+        return .IoOut {
+            port: raw.port
+            size: raw.access_size
+            value: raw.value
+            rip: raw.rip
+            inst_len: raw.inst_len
+            is_string: is_str
+            gpa: raw.gpa
+            count: raw.cpuid_leaf
+        }
+    }
+    if raw.reason == EXIT_MMIO_READ {
+        return .MmioRead { gpa: raw.gpa, size: raw.access_size, reg_idx: raw.mmio_reg, rip: raw.rip, inst_len: raw.inst_len }
+    }
+    if raw.reason == EXIT_MMIO_WRITE {
+        return .MmioWrite { gpa: raw.gpa, size: raw.access_size, value: raw.value, rip: raw.rip, inst_len: raw.inst_len }
+    }
+    if raw.reason == EXIT_HALT {
+        return .Halt { rip: raw.rip }
+    }
+    if raw.reason == EXIT_CPUID {
+        let def_eax = (raw.value & 0xFFFF_FFFF).to_u32()
+        let def_edx = ((raw.value >> 32) & 0xFFFF_FFFF).to_u32()
+        let def_ebx = (raw.gpa & 0xFFFF_FFFF).to_u32()
+        let def_ecx = ((raw.gpa >> 32) & 0xFFFF_FFFF).to_u32()
+        return .Cpuid {
+            leaf: raw.cpuid_leaf
+            subleaf: raw.cpuid_subleaf
+            rip: raw.rip
+            inst_len: raw.inst_len
+            def_eax, def_ebx, def_ecx, def_edx
+        }
+    }
+    if raw.reason == EXIT_MSR_READ {
+        return .MsrRead { msr: raw.msr_number, rip: raw.rip, inst_len: raw.inst_len }
+    }
+    if raw.reason == EXIT_MSR_WRITE {
+        return .MsrWrite { msr: raw.msr_number, value: raw.msr_value, rip: raw.rip, inst_len: raw.inst_len }
+    }
+    if raw.reason == EXIT_EXCEPTION {
+        return .Exception { vector: raw.port, code: raw.value, param: raw.gpa, rip: raw.rip }
+    }
+    if raw.reason == EXIT_CANCELED {
+        return .Canceled
+    }
+    if raw.reason == EXIT_UNRECOVERABLE {
+        return .Unrecoverable { code: raw.value, rip: raw.rip }
+    }
+    .Unknown { reason: raw.reason, code: raw.value, rip: raw.rip }
+}

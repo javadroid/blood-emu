@@ -1,0 +1,80 @@
+namespace emu
+
+/// Extracted entry from an Android `.apk` ZIP archive.
+pub struct ApkEntry {
+    pub name: str
+    pub method: u16
+    pub comp_size: u32
+    pub uncomp_size: u32
+    pub data_offset: u64
+}
+
+pub struct ApkArchive {
+    pub entries: Vec<ApkEntry>
+    pub raw: Vec<u8>
+}
+
+priv fn u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+priv fn u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() |
+    (b[off + 1].to_u32() << 8) |
+    (b[off + 2].to_u32() << 16) |
+    (b[off + 3].to_u32() << 24)
+}
+
+/// Parse local file headers of an `.apk` ZIP archive (supports stored entries directly).
+pub fn parse_apk(raw: [u8]) -> ApkArchive fails { arch.VmmError } {
+    let entries: Vec<ApkEntry> = []
+    let pos: u64 = 0
+    while pos + 30 <= raw.len() {
+        let sig = u32_le(raw, pos)
+        if sig != 0x0403_4B50 {
+            break
+        }
+        let method = u16_le(raw, pos + 8)
+        let comp_size = u32_le(raw, pos + 18)
+        let uncomp_size = u32_le(raw, pos + 22)
+        let name_len = u16_le(raw, pos + 26).to_u64()
+        let extra_len = u16_le(raw, pos + 28).to_u64()
+        if pos + 30 + name_len + extra_len > raw.len() {
+            fail arch.VmmError.new("truncated APK local header at ${pos}")
+        }
+        let name_bytes = raw[pos + 30..pos + 30 + name_len]
+        let name = std.text.from_utf8_slice(name_bytes) ?? ""
+        let data_off = pos + 30 + name_len + extra_len
+        entries.push(ApkEntry { name, method, comp_size, uncomp_size, data_offset: data_off })
+        pos = data_off + comp_size.to_u64()
+    }
+    let owned = Vec.with_capacity<u8>(raw.len())
+    for i in 0..raw.len() { owned.push(raw[i]) }
+    ApkArchive { entries, raw: owned }
+}
+
+/// Extract `classes.dex` bytes from an APK archive (stored or raw-deflate compressed).
+pub fn ApkArchive.extract_classes_dex(apk: ApkArchive) -> Vec<u8> fails { arch.VmmError } {
+    for i in 0..apk.entries.len() {
+        let e = apk.entries[i]
+        if e.name == "classes.dex" {
+            let end = e.data_offset + e.comp_size.to_u64()
+            if end > apk.raw.len() {
+                fail arch.VmmError.new("classes.dex exceeds APK buffer")
+            }
+            if e.method == 0 {
+                let out = Vec.with_capacity<u8>(e.comp_size.to_u64())
+                for k in e.data_offset..end { out.push(apk.raw[k]) }
+                return out
+            }
+            if e.method == 8 {
+                let deflated = apk.raw[e.data_offset..end]
+                return std.compress.deflate.inflate(deflated, std.compress.deflate.Options { max_out: 64 * 1024 * 1024 }) catch {
+                    _ => fail arch.VmmError.new("deflate inflate failed for classes.dex")
+                }
+            }
+            fail arch.VmmError.new("unsupported ZIP compression method ${e.method}")
+        }
+    }
+    fail arch.VmmError.new("APK does not contain classes.dex")
+}

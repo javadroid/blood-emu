@@ -1,0 +1,31 @@
+namespace hw
+
+test "Uart16550 transmits bytes, toggles DLAB, and reports LSR ready" {
+    let u = Uart16550.new()
+    // LSR starts THRE|TEMT
+    assert u.read_port(COM1_BASE + 5) == 0x60
+
+    // Set DLAB and program divisor 115200 (dll=1, dlm=0)
+    u.write_port(COM1_BASE + 3, 0x80)
+    u.write_port(COM1_BASE + 0, 0x01)
+    u.write_port(COM1_BASE + 1, 0x00)
+    assert u.read_port(COM1_BASE + 0) == 0x01
+    u.write_port(COM1_BASE + 3, 0x03)
+
+    // Write "OK\n"
+    u.write_port(COM1_BASE, 'O')
+    u.write_port(COM1_BASE, 'K')
+    u.write_port(COM1_BASE, '\n')
+    assert u.tx_count == 3
+    assert u.tx_text_lossy() == "OK\n"
+
+    // Scratch register roundtrip
+    u.write_port(COM1_BASE + 7, 0x5A)
+    assert u.read_port(COM1_BASE + 7) == 0x5A
+
+    // RX FIFO sets DR bit and drains FIFO
+    u.push_rx_byte('A')
+    assert (u.read_port(COM1_BASE + 5) & 0x01) != 0
+    assert u.read_port(COM1_BASE) == 'A'
+    assert (u.read_port(COM1_BASE + 5) & 0x01) == 0
+}

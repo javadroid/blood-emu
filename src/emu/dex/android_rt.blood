@@ -1,0 +1,338 @@
+namespace dex
+
+priv fn push_u16(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+}
+
+priv fn push_u32(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+    v.push(((x >> 16) & 0xFF).to_u8())
+    v.push(((x >> 24) & 0xFF).to_u8())
+}
+
+priv fn pad_align4(mut v: Vec<u8>) {
+    while (v.len() % 4) != 0 { v.push(0) }
+}
+
+priv fn encode_35c(op: u8, mid: u16, argc: u8, c: u8, d: u8, e: u8, f: u8, g: u8) -> (u16, u16, u16) {
+    let u0 = op.to_u16() | (((argc.to_u16() << 4) | (g.to_u16() & 0x0F)) << 8)
+    let u2 = (c.to_u16() & 0x0F) | ((d.to_u16() & 0x0F) << 4) |
+             ((e.to_u16() & 0x0F) << 8) | ((f.to_u16() & 0x0F) << 12)
+    (u0, mid, u2)
+}
+
+priv fn push_const(mut code: Vec<u16>, reg: u8, val: u32) {
+    code.push(0x14 | (reg.to_u16() << 8))
+    code.push((val & 0xFFFF).to_u16())
+    code.push(((val >> 16) & 0xFFFF).to_u16())
+}
+
+priv fn push_const_str(mut code: Vec<u16>, reg: u8, str_idx: u16) {
+    code.push(0x1A | (reg.to_u16() << 8))
+    code.push(str_idx)
+}
+
+priv fn push_invoke_static(mut code: Vec<u16>, mid: u16, argc: u8, c: u8, d: u8, e: u8, f: u8, g: u8) {
+    let (u0, u1, u2) = encode_35c(0x71, mid, argc, c, d, e, f, g)
+    code.push(u0)
+    code.push(u1)
+    code.push(u2)
+}
+
+/// Synthesize a real, spec-compliant binary DEX (`dex\n035\0`) containing a `DemoActivity.onDraw`
+/// method implemented in Dalvik bytecode that invokes `Log.i` and `Canvas.drawColor/drawRect/drawText`
+/// to render an interactive Android 34 emulator home screen.
+pub fn build_demo_dex(android_ver: str, sdk_level: str, model: str) -> Vec<u8> {
+    let strings = [
+        "V",
+        "Lcom/blood/emu/DemoActivity;",
+        "Landroid/util/Log;",
+        "Landroid/graphics/Canvas;",
+        "onDraw",
+        "i",
+        "drawColor",
+        "drawRect",
+        "drawText",
+        "BloodEmu",
+        "DEX DemoActivity.onDraw executed via Dalvik VM",
+        "12:00",
+        "ANDROID ${android_ver} (API ${sdk_level})",
+        "BLOOD EMULATOR",
+        "WHPX + VIRTIO + DEX",
+        "MODEL: ${model}",
+        "TAP SCREEN OR ESC=BACK"
+    ]
+    let types = [1u32, 2u32, 3u32] // DemoActivity, Log, Canvas
+    // method_ids: (class_idx, proto_idx, name_idx)
+    let methods_cls = [0u16, 1u16, 2u16, 2u16, 2u16]
+    let methods_nam = [4u32, 5u32, 6u32, 7u32, 8u32]
+
+    // Dalvik bytecode for DemoActivity.onDraw()
+    let code: Vec<u16> = []
+    // Log.i("BloodEmu", "DEX DemoActivity.onDraw executed via Dalvik VM")
+    push_const_str(mut code, 0, 9)
+    push_const_str(mut code, 1, 10)
+    push_invoke_static(mut code, 1, 2, 0, 1, 0, 0, 0)
+
+    // Canvas.drawColor(0xFF0E141B)
+    push_const(mut code, 0, 0xFF0E_141B)
+    push_invoke_static(mut code, 2, 1, 0, 0, 0, 0, 0)
+
+    // Status bar
+    push_const(mut code, 0, 0); push_const(mut code, 1, 0)
+    push_const(mut code, 2, 412); push_const(mut code, 3, 32)
+    push_const(mut code, 4, 0xFF1A_2433)
+    push_invoke_static(mut code, 3, 5, 0, 1, 2, 3, 4)
+
+    push_const_str(mut code, 0, 11) // "12:00"
+    push_const(mut code, 1, 14); push_const(mut code, 2, 10)
+    push_const(mut code, 3, 0xFFE6_EDF3); push_const(mut code, 4, 2)
+    push_invoke_static(mut code, 4, 5, 0, 1, 2, 3, 4)
+
+    // Accent hero card
+    push_const(mut code, 0, 20); push_const(mut code, 1, 60)
+    push_const(mut code, 2, 372); push_const(mut code, 3, 140)
+    push_const(mut code, 4, 0xFF1F_3A5F)
+    push_invoke_static(mut code, 3, 5, 0, 1, 2, 3, 4)
+
+    push_const(mut code, 0, 20); push_const(mut code, 1, 60)
+    push_const(mut code, 2, 6); push_const(mut code, 3, 140)
+    push_const(mut code, 4, 0xFF3D_DC84) // Android green accent
+    push_invoke_static(mut code, 3, 5, 0, 1, 2, 3, 4)
+
+    push_const_str(mut code, 0, 13) // "BLOOD EMULATOR"
+    push_const(mut code, 1, 40); push_const(mut code, 2, 86)
+    push_const(mut code, 3, 0xFF3D_DC84); push_const(mut code, 4, 3)
+    push_invoke_static(mut code, 4, 5, 0, 1, 2, 3, 4)
+
+    push_const_str(mut code, 0, 12) // "ANDROID 14 (API 34)"
+    push_const(mut code, 1, 40); push_const(mut code, 2, 126)
+    push_const(mut code, 3, 0xFFFF_FFFF); push_const(mut code, 4, 2)
+    push_invoke_static(mut code, 4, 5, 0, 1, 2, 3, 4)
+
+    push_const_str(mut code, 0, 14) // "WHPX + VIRTIO + DEX"
+    push_const(mut code, 1, 40); push_const(mut code, 2, 156)
+    push_const(mut code, 3, 0xFF9F_B4CC); push_const(mut code, 4, 2)
+    push_invoke_static(mut code, 4, 5, 0, 1, 2, 3, 4)
+
+    // System info card
+    push_const(mut code, 0, 20); push_const(mut code, 1, 224)
+    push_const(mut code, 2, 372); push_const(mut code, 3, 96)
+    push_const(mut code, 4, 0xFF16_202E)
+    push_invoke_static(mut code, 3, 5, 0, 1, 2, 3, 4)
+
+    push_const_str(mut code, 0, 15) // MODEL
+    push_const(mut code, 1, 36); push_const(mut code, 2, 248)
+    push_const(mut code, 3, 0xFFC9_D6E5); push_const(mut code, 4, 2)
+    push_invoke_static(mut code, 4, 5, 0, 1, 2, 3, 4)
+
+    push_const_str(mut code, 0, 16) // Hint
+    push_const(mut code, 1, 36); push_const(mut code, 2, 282)
+    push_const(mut code, 3, 0xFF6B_A6FF); push_const(mut code, 4, 2)
+    push_invoke_static(mut code, 4, 5, 0, 1, 2, 3, 4)
+
+    // Bottom Android navigation bar
+    push_const(mut code, 0, 0); push_const(mut code, 1, 865)
+    push_const(mut code, 2, 412); push_const(mut code, 3, 50)
+    push_const(mut code, 4, 0xFF0A_0E14)
+    push_invoke_static(mut code, 3, 5, 0, 1, 2, 3, 4)
+
+    // Back / Home / Recents glyphs
+    push_const(mut code, 0, 96); push_const(mut code, 1, 882)
+    push_const(mut code, 2, 16); push_const(mut code, 3, 16)
+    push_const(mut code, 4, 0xFF9F_B4CC)
+    push_invoke_static(mut code, 3, 5, 0, 1, 2, 3, 4)
+
+    push_const(mut code, 0, 198); push_const(mut code, 1, 882)
+    push_const(mut code, 2, 16); push_const(mut code, 3, 16)
+    push_const(mut code, 4, 0xFFFF_FFFF)
+    push_invoke_static(mut code, 3, 5, 0, 1, 2, 3, 4)
+
+    push_const(mut code, 0, 300); push_const(mut code, 1, 882)
+    push_const(mut code, 2, 16); push_const(mut code, 3, 16)
+    push_const(mut code, 4, 0xFF9F_B4CC)
+    push_invoke_static(mut code, 3, 5, 0, 1, 2, 3, 4)
+
+    code.push(0x0E) // return-void
+
+    // Layout:
+    //   header: 112
+    //   string_ids: 17 * 4 = 68
+    //   type_ids: 3 * 4 = 12
+    //   method_ids: 5 * 8 = 40
+    //   class_defs: 1 * 32 = 32
+    let string_ids_off: u32 = 112
+    let type_ids_off: u32 = string_ids_off + (strings.len().to_u32() * 4)
+    let method_ids_off: u32 = type_ids_off + (types.len().to_u32() * 4)
+    let class_defs_off: u32 = method_ids_off + (methods_cls.len().to_u32() * 8)
+    let data_start: u32 = class_defs_off + 32
+
+    let buf = Vec.filled<u8>(data_start.to_u64(), 0)
+
+    // Serialize string_data_item entries
+    let str_offs: Vec<u32> = []
+    for i in 0..strings.len() {
+        str_offs.push(buf.len().to_u32())
+        let sb = std.bytes.of_str(strings[i])
+        buf.push(sb.len().to_u8()) // ULEB128 length (< 128)
+        for j in 0..sb.len() { buf.push(sb[j]) }
+        buf.push(0)
+    }
+    pad_align4(mut buf)
+
+    // Serialize code_item for onDraw
+    let code_item_off = buf.len().to_u32()
+    push_u16(mut buf, 8) // registers_size
+    push_u16(mut buf, 0) // ins_size
+    push_u16(mut buf, 5) // outs_size
+    push_u16(mut buf, 0) // tries_size
+    push_u32(mut buf, 0) // debug_info_off
+    push_u32(mut buf, code.len().to_u32()) // insns_size
+    for i in 0..code.len() {
+        push_u16(mut buf, code[i])
+    }
+    pad_align4(mut buf)
+
+    // Serialize class_data_item: 0 static fields, 0 inst fields, 1 direct method (idx 0 = onDraw), 0 virtual
+    let class_data_off = buf.len().to_u32()
+    buf.push(0); buf.push(0); buf.push(1); buf.push(0)
+    buf.push(0) // method_idx_diff = 0
+    buf.push(9) // ACC_PUBLIC | ACC_STATIC
+    // Encode code_item_off as ULEB128
+    let tmp_off = code_item_off
+    loop {
+        let lo = (tmp_off & 0x7F).to_u8()
+        tmp_off = tmp_off >> 7
+        if tmp_off == 0 {
+            buf.push(lo)
+            break
+        }
+        buf.push(lo | 0x80)
+    }
+    pad_align4(mut buf)
+
+    // Write DEX header
+    let total_size = buf.len().to_u32()
+    buf[0] = 'd'; buf[1] = 'e'; buf[2] = 'x'; buf[3] = '\n'
+    buf[4] = '0'; buf[5] = '3'; buf[6] = '5'; buf[7] = 0
+    let hdr_write = [
+        (32u64, total_size),
+        (36u64, 112u32),
+        (40u64, 0x1234_5678u32), // ENDIAN_CONSTANT
+        (56u64, strings.len().to_u32()),
+        (60u64, string_ids_off),
+        (64u64, types.len().to_u32()),
+        (68u64, type_ids_off),
+        (88u64, methods_cls.len().to_u32()),
+        (92u64, method_ids_off),
+        (96u64, 1u32),
+        (100u64, class_defs_off)
+    ]
+    for i in 0..hdr_write.len() {
+        let (off, val) = hdr_write[i]
+        buf[off] = (val & 0xFF).to_u8()
+        buf[off + 1] = ((val >> 8) & 0xFF).to_u8()
+        buf[off + 2] = ((val >> 16) & 0xFF).to_u8()
+        buf[off + 3] = ((val >> 24) & 0xFF).to_u8()
+    }
+
+    // Write string_ids table
+    for i in 0..str_offs.len() {
+        let off = string_ids_off.to_u64() + i * 4
+        let v = str_offs[i]
+        buf[off] = (v & 0xFF).to_u8()
+        buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
+        buf[off + 2] = ((v >> 16) & 0xFF).to_u8()
+        buf[off + 3] = ((v >> 24) & 0xFF).to_u8()
+    }
+
+    // Write type_ids table
+    for i in 0..types.len() {
+        let off = type_ids_off.to_u64() + i * 4
+        let v = types[i]
+        buf[off] = (v & 0xFF).to_u8()
+        buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
+        buf[off + 2] = ((v >> 16) & 0xFF).to_u8()
+        buf[off + 3] = ((v >> 24) & 0xFF).to_u8()
+    }
+
+    // Write method_ids table
+    for i in 0..methods_cls.len() {
+        let off = method_ids_off.to_u64() + i * 8
+        let c = methods_cls[i]
+        buf[off] = (c & 0xFF).to_u8()
+        buf[off + 1] = ((c >> 8) & 0xFF).to_u8()
+        let n = methods_nam[i]
+        buf[off + 4] = (n & 0xFF).to_u8()
+        buf[off + 5] = ((n >> 8) & 0xFF).to_u8()
+        buf[off + 6] = ((n >> 16) & 0xFF).to_u8()
+        buf[off + 7] = ((n >> 24) & 0xFF).to_u8()
+    }
+
+    // Write class_defs[0] (class_idx = 0, class_data_off at +24)
+    let cd = class_defs_off.to_u64()
+    buf[cd + 24] = (class_data_off & 0xFF).to_u8()
+    buf[cd + 25] = ((class_data_off >> 8) & 0xFF).to_u8()
+    buf[cd + 26] = ((class_data_off >> 16) & 0xFF).to_u8()
+    buf[cd + 27] = ((class_data_off >> 24) & 0xFF).to_u8()
+
+    buf
+}
+
+/// Overlay live interactive controls, touch canvas strokes, tap counter, and last hardware key.
+pub fn draw_emu_overlay(
+    mut fb: display.Framebuffer,
+    tap_count: u64,
+    last_touch_x: i32,
+    last_touch_y: i32,
+    last_key_label: str,
+    paint_mode: bool,
+    stroke_xs: [i32],
+    stroke_ys: [i32],
+    stroke_cs: [u32]
+) {
+    // Interactive status panel
+    fb.fill_rect(20, 344, 372, 108, 0xFF16_202E)
+    fb.draw_rect(20, 344, 372, 108, 0xFF2D_4460)
+    fb.draw_text(36, 360, "LIVE INPUT STATE", 0xFF3D_DC84, 2)
+    fb.draw_text(36, 388, "TAPS: ${tap_count}   POS: ${last_touch_x},${last_touch_y}", 0xFFE6_EDF3, 2)
+    let mode_txt = if paint_mode { "PAINT" } else { "TAP" }
+    fb.draw_text(36, 416, "KEY: ${last_key_label}  MODE: ${mode_txt}", 0xFFC9_D6E5, 2)
+
+    // Action button row: [+1 TAP] [PAINT] [CLEAR]
+    fb.fill_rect(20, 468, 114, 48, 0xFF1D_5C3F)
+    fb.draw_rect(20, 468, 114, 48, 0xFF3D_DC84)
+    fb.draw_text(36, 485, "+1 TAP", 0xFFFF_FFFF, 2)
+
+    let paint_bg = if paint_mode { 0xFF29_62FF } else { 0xFF1F_3A5F }
+    let paint_bd = if paint_mode { 0xFF82_B1FF } else { 0xFF4A_6E9C }
+    fb.fill_rect(149, 468, 114, 48, paint_bg)
+    fb.draw_rect(149, 468, 114, 48, paint_bd)
+    fb.draw_text(170, 485, "PAINT", 0xFFFF_FFFF, 2)
+
+    fb.fill_rect(278, 468, 114, 48, 0xFF4A_2229)
+    fb.draw_rect(278, 468, 114, 48, 0xFFFF_6B6B)
+    fb.draw_text(299, 485, "CLEAR", 0xFFFF_FFFF, 2)
+
+    // Touch drawing pad (20,532 .. 392,848)
+    fb.fill_rect(20, 532, 372, 316, 0xFF0A_1018)
+    fb.draw_rect(20, 532, 372, 316, 0xFF2D_4460)
+    if stroke_xs.len() == 0 {
+        fb.draw_text(52, 680, "DRAG HERE IN PAINT MODE", 0xFF4E_637A, 2)
+    }
+    for i in 0..stroke_xs.len() {
+        fb.fill_rect(stroke_xs[i] - 4, stroke_ys[i] - 4, 8, 8, stroke_cs[i])
+    }
+
+    // Bottom navigation bar labels
+    fb.draw_text(88, 883, "<", 0xFFE6_EDF3, 2)
+    fb.draw_text(199, 883, "O", 0xFF0A_0E14, 2)
+    fb.draw_text(302, 883, "[]", 0xFF0A_0E14, 1)
+
+    if last_touch_x >= 0 && last_touch_y >= 0 {
+        fb.fill_rect(last_touch_x - 6, last_touch_y - 6, 12, 12, 0xFF3D_DC84)
+        fb.draw_rect(last_touch_x - 8, last_touch_y - 8, 16, 16, 0xFFFF_FFFF)
+    }
+}

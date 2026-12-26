@@ -1,0 +1,29 @@
+namespace vmm
+
+test "GuestMemory owned LE roundtrip and bounds check" {
+    let mem = GuestMemory.owned(4096)
+    mem.write_u8_owned(0, 0xAB)?
+    mem.write_u16_owned(2, 0x1234)?
+    mem.write_u32_owned(4, 0xDEADBEEF)?
+    mem.write_u64_owned(16, 0x0123_4567_89AB_CDEF)?
+
+    assert mem.read_u8_owned(0)? == 0xAB
+    assert mem.read_u16_owned(2)? == 0x1234
+    assert mem.read_u32_owned(4)? == 0xDEADBEEF
+    assert mem.read_u64_owned(16)? == 0x0123_4567_89AB_CDEF
+
+    let oob_failed = (try mem.read_u32_owned(4094)).is_err()
+    assert oob_failed
+}
+
+test "build_e820_map layout covers low RAM, ACPI hole, and high RAM" {
+    let ram: u64 = 512 * 1024 * 1024
+    let map = build_e820_map(ram)
+    assert map.len() == 3
+    assert map[0].addr == 0
+    assert map[0].kind == E820_RAM
+    assert map[1].addr == 0x9FC00
+    assert map[1].kind == E820_RESERVED
+    assert map[2].addr == 0x10_0000
+    assert map[2].size == ram - 0x10_0000
+}

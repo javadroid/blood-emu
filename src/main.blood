@@ -1,0 +1,497 @@
+namespace emu
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let raw = std.bytes.of_str("${s}\n")
+    std.sys.Stdio.write_out(raw.view_of()) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+priv fn flag_value(args: [str], flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn key_label(k: display.AndroidKey) -> str {
+    match k {
+        .Back => "BACK"
+        .Home => "HOME"
+        .AppSwitch => "RECENTS"
+        .Power => "POWER"
+        .VolUp => "VOL+"
+        .VolDown => "VOL-"
+        .Enter => "ENTER"
+        .Backspace => "BKSP"
+        .Char(c) => "CODE_${c}"
+    }
+}
+
+priv fn cmd_probe() -> u8 needs { vmm.WhpxSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let present = vmm.WhpxSys.is_present()
+    let features = vmm.WhpxSys.get_features()
+    let ext = vmm.WhpxSys.get_ext_exits()
+    println("Blood Android Emulator — Host Probe")
+    println("  whpx_present : ${present}")
+    println("  whpx_features: ${features}")
+    println("  whpx_ext_exit: ${ext}")
+
+    if img.discover_system_image() is .Some(dir) {
+        let info = img.inspect_system_image(dir)
+        println("  android_image: ${info.dir}")
+        println("  android_ver  : ${info.android_version} (API ${info.sdk_level}, ABI ${info.abi})")
+        println("  model        : ${info.model}")
+        println("  build_id     : ${info.build_id}")
+        println("  files        : kernel=${info.has_kernel} ramdisk=${info.has_ramdisk} system=${info.has_system} vendor=${info.has_vendor} userdata=${info.has_userdata}")
+    } else {
+        println("  android_image: (not found — pass --image-dir <path>)")
+    }
+    0
+}
+
+priv fn cmd_selftest() -> u8 needs { vmm.WhpxSys, std.sys.Stdio } {
+    println("Running live WHPX 64-bit guest self-test...")
+    let stats = vmm.run_whpx_selftest() catch {
+        arch.VmmError { msg } => {
+            println("ERROR: ${msg}")
+            return 1
+        }
+    }
+    println("  stop_reason  : ${stats.stop_reason}")
+    println("  total_exits  : ${stats.total_exits} (io=${stats.io_exits}, mmio=${stats.mmio_exits})")
+    println("  elapsed_ms   : ${stats.elapsed_ms}")
+    println("  serial_output: ${stats.serial_text.trim()}")
+    if stats.serial_text.contains("HELLO FROM BLOOD WHPX") && stats.stop_reason == "halt" {
+        println("SELFTEST: PASS")
+        return 0
+    }
+    println("SELFTEST: FAIL")
+    1
+}
+
+priv fn cmd_sw_selftest() -> u8 needs { std.sys.Stdio } {
+    println("Running pure-Blood SwCpu + VirtIO-MMIO + CoW + Framebuffer self-test...")
+    let mem = vmm.GuestMemory.owned(65536)
+    let base = Vec.filled<u8>(4096, 0x22)
+    let store = img.CowBlockStore.from_bytes(base.view_of(), 4096)
+    let bus = hw.IoBus.new(64, 64, move store)
+
+    let msg = std.bytes.of_str("SWCPU OK\n")
+    mem.write_bytes_owned(0x100, msg.view_of()) catch {
+        arch.VmmError { msg } => { println("ERROR: ${msg}"); return 1 }
+    }
+    let prog = [
+        sw_encode(SW_OP_MOVI, 1, 0, 0x100),
+        sw_encode(SW_OP_MOVI, 3, 0, msg.len().to_u16()),
+        sw_encode(SW_OP_MOVI, 4, 0, 1),
+        sw_encode(SW_OP_LOADB, 2, 1, 0),
+        sw_encode(SW_OP_OUT, 2, 0, hw.COM1_BASE.to_u16()),
+        sw_encode(SW_OP_ADDI, 1, 0, 1),
+        sw_encode(SW_OP_SUB, 3, 4, 0),
+        sw_encode(SW_OP_JNZ, 3, 0, 3),
+        sw_encode(SW_OP_HALT, 0, 0, 0)
+    ]
+    for i in 0..prog.len() {
+        mem.write_u32_owned(i * 4, prog[i]) catch {
+            arch.VmmError { msg } => { println("ERROR: ${msg}"); return 1 }
+        }
+    }
+    let cpu = SwCpu.new(0)
+    let steps = cpu.run_budget(mut mem, mut bus, 200) catch {
+        arch.VmmError { msg } => { println("ERROR: ${msg}"); return 1 }
+    }
+
+    // Exercise VirtIO-blk CoW write, VirtIO-input packet, VirtIO-GPU framebuffer blit
+    let blk_data = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+    bus.blk.store.write_range(0, blk_data[0..4])
+    let read_back = bus.blk.store.read_range(0, 4)
+    let cow_ok = read_back[0] == 0xAA && bus.blk.store.base_data[0] == 0x22
+
+    bus.input.enqueue(.KeyDown(.Home))
+    let pkt_opt = bus.input.queue.pop_packet()
+    let input_ok = pkt_opt is .Some(_)
+
+    let rgba = [0x3Du8, 0xDCu8, 0x84u8, 0xFFu8]
+    bus.fb.blit_bytes(0, 0, 1, 1, rgba[0..4])
+    let gpu_ok = bus.fb.get_pixel(0, 0) == 0xFF3D_DC84
+
+    let serial = bus.uart.tx_text_lossy().trim()
+    println("  swcpu_steps  : ${steps} (halted=${cpu.halted})")
+    println("  swcpu_serial : ${serial}")
+    println("  cow_blk_ok   : ${cow_ok} (dirty_blocks=${bus.blk.store.dirty_blocks.len()})")
+    println("  input_evdev  : ${input_ok} (queue_rem=${bus.input.queue.len()})")
+    println("  fb_blit_ok   : ${gpu_ok}")
+
+    if cpu.halted && serial == "SWCPU OK" && cow_ok && input_ok && gpu_ok {
+        println("SW-SELFTEST: PASS")
+        return 0
+    }
+    println("SW-SELFTEST: FAIL")
+    1
+}
+
+priv fn cmd_build_image(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let out_dir = flag_value(args, "--out-dir") ?? "target\\blood-image"
+    println("Building from-scratch Blood guest & Android demo image bundle...")
+    let rep = img.build_blood_image_bundle(out_dir) catch {
+        arch.VmmError { msg } => {
+            println("ERROR: ${msg}")
+            return 1
+        }
+    }
+    println("  out_dir      : ${rep.out_dir}")
+    println("  blood-guest  : ${rep.guest_bytes} bytes (x86-64 bare-metal OS)")
+    println("  blood-system : ${rep.sparse_file_bytes} bytes sparse (${rep.sparse_logical_bytes} bytes logical)")
+    println("  classes.dex  : ${rep.dex_bytes} bytes (dex\\n035)")
+    println("  blood-demo   : ${rep.apk_bytes} bytes (ZIP APK)")
+    println("  build.prop   : ${rep.build_prop_bytes} bytes")
+    println("BUILD-IMAGE: PASS")
+    0
+}
+
+priv fn cmd_boot_guest(args: [str]) -> u8 needs { vmm.WhpxSys, std.sys.Fs, std.sys.Stdio } {
+    let gpath = flag_value(args, "--guest") ?? "target\\blood-image\\blood-guest.bin"
+    let timeout_ms: u64 = if flag_value(args, "--timeout-ms") is .Some(s) {
+        std.num.parse_u64(s) ?? 5000
+    } else {
+        5000
+    }
+    println("Booting Blood-built 64-bit guest OS on WHPX...")
+    println("  guest_path   : ${gpath}")
+    println("--- SERIAL CONSOLE (COM1 0x3F8) BEGIN ---")
+    let stats = vmm.boot_guest_binary(gpath, timeout_ms) catch {
+        arch.VmmError { msg } => {
+            println("ERROR: ${msg}")
+            return 1
+        }
+    }
+    println("--- SERIAL CONSOLE END ---")
+    println("  stop_reason  : ${stats.stop_reason}")
+    println("  total_exits  : ${stats.total_exits} (io=${stats.io_exits}, mmio=${stats.mmio_exits}, cpuid=${stats.cpuid_exits})")
+    println("  elapsed_ms   : ${stats.elapsed_ms}")
+    if stats.serial_text.contains("BloodVMM") && stats.serial_text.contains("virt") && stats.serial_text.contains("BOOT OK") && stats.stop_reason == "halt" {
+        println("BOOT-GUEST: PASS")
+        return 0
+    }
+    println("BOOT-GUEST: FAIL")
+    1
+}
+
+priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let dir_opt = flag_value(args, "--image-dir")
+    let dir = if dir_opt is .Some(d) {
+        d
+    } else if img.discover_system_image() is .Some(d) {
+        d
+    } else {
+        println("ERROR: no --image-dir specified and auto-discovery found none")
+        return 1
+    }
+
+    let info = img.inspect_system_image(dir)
+    println("Android System Image Inspection")
+    println("  dir          : ${info.dir}")
+    println("  android      : ${info.android_version} (API ${info.sdk_level}, ABI ${info.abi})")
+    println("  model        : ${info.model}")
+    println("  build_id     : ${info.build_id}")
+    println("  vbparams     : ${info.has_vbparams}")
+
+    if info.has_kernel {
+        let kpath = std.path.join(dir, "kernel-ranchu")
+        let kdata = std.sys.Fs.read(kpath) catch { std.sys.IoError { .. } => [] }
+        if kdata.len() > 0 {
+            let hdr = vmm.parse_bzimage_header(kdata.view_of()) catch {
+                arch.VmmError { msg } => {
+                    println("  kernel_err   : ${msg}")
+                    return 1
+                }
+            }
+            println("  kernel_bytes : ${kdata.len()}")
+            println("  setup_sects  : ${hdr.setup_sects} (payload_offset=${hdr.payload_offset})")
+            println("  boot_proto   : ${hdr.boot_protocol}")
+            println("  xloadflags   : ${hdr.xloadflags} (XLF_KERNEL_64=${(hdr.xloadflags & vmm.XLF_KERNEL_64) != 0})")
+            println("  pref_addr    : ${hdr.pref_addr}")
+            println("  init_size    : ${hdr.init_size}")
+            println("  cmdline_max  : ${hdr.cmdline_max}")
+        }
+    }
+
+    if info.has_vbparams {
+        let vb_text = std.sys.Fs.read_text(std.path.join(dir, "VerifiedBootParams.textproto")) ?? ""
+        let params = img.parse_verified_boot_params(vb_text)
+        for i in 0..params.len() {
+            println("  vb_param[${i}]  : ${params[i]}")
+        }
+    }
+    0
+}
+
+priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let dir_opt = flag_value(args, "--image-dir")
+    let dir = if dir_opt is .Some(d) {
+        d
+    } else if img.discover_system_image() is .Some(d) {
+        d
+    } else {
+        println("ERROR: no --image-dir specified and auto-discovery found none")
+        return 1
+    }
+
+    let ram_mb: u64 = if flag_value(args, "--ram-mb") is .Some(s) {
+        std.num.parse_u64(s) ?? 512
+    } else {
+        512
+    }
+    let timeout_ms: u64 = if flag_value(args, "--timeout-ms") is .Some(s) {
+        std.num.parse_u64(s) ?? 8000
+    } else {
+        8000
+    }
+    let extra_cmd = flag_value(args, "--cmdline") ?? ""
+
+    println("Booting Android kernel-ranchu via Blood WHPX VMM...")
+    println("  image_dir    : ${dir}")
+    println("  ram_mb       : ${ram_mb}")
+    println("  timeout_ms   : ${timeout_ms}")
+    println("--- SERIAL CONSOLE (COM1 0x3F8) BEGIN ---")
+
+    let stats = vmm.boot_android_kernel(dir, ram_mb, timeout_ms, extra_cmd) catch {
+        arch.VmmError { msg } => {
+            println("ERROR: ${msg}")
+            return 1
+        }
+    }
+
+    println("")
+    println("--- SERIAL CONSOLE END ---")
+    println("  stop_reason  : ${stats.stop_reason}")
+    println("  total_exits  : ${stats.total_exits} (io=${stats.io_exits}, mmio=${stats.mmio_exits}, cpuid=${stats.cpuid_exits}, msr=${stats.msr_exits})")
+    println("  serial_bytes : ${stats.serial_bytes}")
+    println("  elapsed_ms   : ${stats.elapsed_ms}")
+    println("  last_rip     : ${stats.last_rip}")
+    println("  last_gpa     : ${stats.last_gpa}")
+    0
+}
+
+priv fn hit_rect(x: i32, y: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
+    x >= rx && x < rx + rw && y >= ry && y < ry + rh
+}
+
+priv fn cmd_run_emu(args: [str]) -> u8 needs { display.WinDispSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let model = "sdk_gphone64_x86_64"
+    let ver = "14"
+    let sdk = "34"
+    if img.discover_system_image() is .Some(dir) {
+        let info = img.inspect_system_image(dir)
+        model = info.model
+        ver = info.android_version
+        sdk = info.sdk_level
+    }
+
+    let dex_bytes: Vec<u8> = if flag_value(args, "--dex") is .Some(p) {
+        std.sys.Fs.read(p) catch {
+            std.sys.IoError { .. } => {
+                println("ERROR: failed to read DEX at ${p}")
+                return 1
+            }
+        }
+    } else if flag_value(args, "--apk") is .Some(p) {
+        let raw = std.sys.Fs.read(p) catch {
+            std.sys.IoError { .. } => {
+                println("ERROR: failed to read APK at ${p}")
+                return 1
+            }
+        }
+        let apk = parse_apk(raw.view_of()) catch {
+            arch.VmmError { msg } => {
+                println("ERROR: ${msg}")
+                return 1
+            }
+        }
+        apk.extract_classes_dex() catch {
+            arch.VmmError { msg } => {
+                println("ERROR: ${msg}")
+                return 1
+            }
+        }
+    } else {
+        dex.build_demo_dex(ver, sdk, model)
+    }
+
+    let dex_file = dex.parse_dex(dex_bytes.view_of()) catch {
+        arch.VmmError { msg } => {
+            println("ERROR: DEX parse failed: ${msg}")
+            return 1
+        }
+    }
+    let fb = display.Framebuffer.new(412, 915, 0xFF0E_141B)
+    let vm = dex.DexVm.new()
+    let entry_idx = dex_file.find_method("Lcom/blood/emu/DemoActivity;", "onDraw") ?? 0
+    if dex_file.methods.len() > 0 && dex_file.methods[entry_idx].code_offset != 0 {
+        let _ = vm.exec_method(dex_file, entry_idx, mut fb, 10_000) catch {
+            arch.VmmError { msg } => {
+                println("ERROR: DEX exec failed: ${msg}")
+                return 1
+            }
+        }
+    }
+    for i in 0..vm.logs.len() {
+        println(vm.logs[i])
+    }
+
+    let stroke_xs: Vec<i32> = []
+    let stroke_ys: Vec<i32> = []
+    let stroke_cs: Vec<u32> = []
+    dex.draw_emu_overlay(mut fb, 0, -1, -1, "NONE", false, stroke_xs.view_of(), stroke_ys.view_of(), stroke_cs.view_of())
+
+    if flag_value(args, "--headless") is .Some(out_path) {
+        fb.write_ppm(out_path) catch {
+            std.sys.IoError { .. } => {
+                println("ERROR: failed to write PPM frame to ${out_path}")
+                return 1
+            }
+        }
+        println("Rendered headless frame (${fb.width}x${fb.height}, dex_steps=${vm.steps}) -> ${out_path}")
+        return 0
+    }
+
+    let _want_win = has_flag(args, "--window")
+    let win = display.DisplayWindow.open("Blood Android Emulator (Android ${ver})", 412, 915) catch {
+        arch.VmmError { msg } => {
+            println("ERROR: ${msg}")
+            return 1
+        }
+    }
+    defer win.close()
+
+    let input_q = display.InputQueue.new()
+    let taps: u64 = 0
+    let last_x: i32 = -1
+    let last_y: i32 = -1
+    let last_key = "NONE"
+    let paint_mode = false
+    let palette = [0xFF3D_DC84u32, 0xFF6B_A6FFu32, 0xFFFF_B74Du32, 0xFFFF_6B6Bu32]
+    let color_idx: u64 = 0
+
+    while win.is_open() {
+        let dirty = false
+        loop {
+            let ev_opt = win.poll_event()
+            let .Some(ev) = ev_opt else { break }
+            input_q.push_event(ev)
+            match ev {
+                .Quit => {
+                    return 0
+                }
+                .TouchDown { x, y } => {
+                    last_x = x
+                    last_y = y
+                    if hit_rect(x, y, 20, 468, 114, 48) {
+                        taps += 1
+                    } else if hit_rect(x, y, 149, 468, 114, 48) {
+                        paint_mode = !paint_mode
+                    } else if hit_rect(x, y, 278, 468, 114, 48) {
+                        stroke_xs.clear()
+                        stroke_ys.clear()
+                        stroke_cs.clear()
+                    } else if hit_rect(x, y, 60, 865, 90, 50) {
+                        last_key = "BACK"
+                    } else if hit_rect(x, y, 160, 865, 90, 50) {
+                        last_key = "HOME"
+                        paint_mode = false
+                    } else if hit_rect(x, y, 260, 865, 90, 50) {
+                        last_key = "RECENTS"
+                    } else if paint_mode && hit_rect(x, y, 26, 538, 360, 304) && stroke_xs.len() < 4096 {
+                        stroke_xs.push(x)
+                        stroke_ys.push(y)
+                        stroke_cs.push(palette[color_idx % 4])
+                        color_idx += 1
+                    } else {
+                        taps += 1
+                    }
+                    dirty = true
+                }
+                .TouchMove { x, y } => {
+                    last_x = x
+                    last_y = y
+                    if paint_mode && hit_rect(x, y, 26, 538, 360, 304) && stroke_xs.len() < 4096 {
+                        stroke_xs.push(x)
+                        stroke_ys.push(y)
+                        stroke_cs.push(palette[color_idx % 4])
+                        color_idx += 1
+                    }
+                    dirty = true
+                }
+                .TouchUp { x, y } => {
+                    last_x = x
+                    last_y = y
+                    dirty = true
+                }
+                .KeyDown(k) => {
+                    last_key = key_label(k)
+                    dirty = true
+                }
+                .KeyUp(_) => ()
+            }
+        }
+
+        if dirty {
+            if dex_file.methods.len() > 0 && dex_file.methods[entry_idx].code_offset != 0 {
+                let _ = vm.exec_method(dex_file, entry_idx, mut fb, 10_000) catch {
+                    arch.VmmError { .. } => 0
+                }
+            }
+            dex.draw_emu_overlay(mut fb, taps, last_x, last_y, last_key, paint_mode, stroke_xs.view_of(), stroke_ys.view_of(), stroke_cs.view_of())
+        }
+        win.present(fb)
+        display.WinDispSys.sleep_ms(16)
+    }
+    0
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    println("blood-android-emu — From-Scratch WHPX VMM & Android Emulator in Blood")
+    println("")
+    println("Usage:")
+    println("  blood-android-emu probe")
+    println("  blood-android-emu vmm-selftest")
+    println("  blood-android-emu sw-selftest")
+    println("  blood-android-emu build-image [--out-dir <dir>]")
+    println("  blood-android-emu boot-guest [--guest <path>] [--timeout-ms 5000]")
+    println("  blood-android-emu inspect-image [--image-dir <path>]")
+    println("  blood-android-emu boot-kernel [--image-dir <path>] [--ram-mb 512] [--timeout-ms 8000]")
+    println("  blood-android-emu run-emu [--demo | --dex <file> | --apk <file>] [--window | --headless <out.ppm>]")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    provide { vmm.WhpxSys, display.WinDispSys } {
+        let args = std.os.args()
+        if args.is_empty() {
+            return cmd_probe()
+        }
+        let sub = args[0]
+        let rest = if args.len() > 1 { args[1..args.len()] } else { args[0..0] }
+        if sub == "probe" { return cmd_probe() }
+        if sub == "vmm-selftest" { return cmd_selftest() }
+        if sub == "sw-selftest" { return cmd_sw_selftest() }
+        if sub == "build-image" { return cmd_build_image(rest) }
+        if sub == "boot-guest" { return cmd_boot_guest(rest) }
+        if sub == "inspect-image" { return cmd_inspect(rest) }
+        if sub == "boot-kernel" { return cmd_boot_kernel(rest) }
+        if sub == "run-emu" { return cmd_run_emu(rest) }
+        print_usage()
+        0
+    }
+}

@@ -1,0 +1,57 @@
+namespace img
+
+priv fn push_u16_le(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+}
+
+priv fn push_u32_le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+    v.push(((x >> 16) & 0xFF).to_u8())
+    v.push(((x >> 24) & 0xFF).to_u8())
+}
+
+test "parse_sparse_image decodes RAW, FILL, and DONT_CARE chunks" {
+    let raw: Vec<u8> = []
+    // Header: 3 blocks of 16 bytes, 3 chunks
+    push_u32_le(mut raw, SPARSE_MAGIC)
+    push_u16_le(mut raw, 1) // major
+    push_u16_le(mut raw, 0) // minor
+    push_u16_le(mut raw, 28) // file_hdr_sz
+    push_u16_le(mut raw, 12) // chunk_hdr_sz
+    push_u32_le(mut raw, 16) // blk_sz
+    push_u32_le(mut raw, 3)  // total_blks
+    push_u32_le(mut raw, 3)  // total_chunks
+    push_u32_le(mut raw, 0)  // checksum
+
+    // Chunk 0: RAW (1 block = 16 bytes)
+    push_u16_le(mut raw, CHUNK_RAW)
+    push_u16_le(mut raw, 0)
+    push_u32_le(mut raw, 1)
+    push_u32_le(mut raw, 12 + 16)
+    for i in 0..16u8 { raw.push(i + 1) }
+
+    // Chunk 1: FILL (1 block = 0xAA,0xBB,0xCC,0xDD repeated)
+    push_u16_le(mut raw, CHUNK_FILL)
+    push_u16_le(mut raw, 0)
+    push_u32_le(mut raw, 1)
+    push_u32_le(mut raw, 12 + 4)
+    raw.push(0xAA); raw.push(0xBB); raw.push(0xCC); raw.push(0xDD)
+
+    // Chunk 2: DONT_CARE (1 block = zeros)
+    push_u16_le(mut raw, CHUNK_DONT_CARE)
+    push_u16_le(mut raw, 0)
+    push_u32_le(mut raw, 1)
+    push_u32_le(mut raw, 12)
+
+    let sp = parse_sparse_image(raw.view_of())?
+    assert sp.total_bytes == 48
+    let b0 = sp.read_at(0, 16)?
+    assert b0[0] == 1 && b0[15] == 16
+    let b1 = sp.read_at(16, 8)?
+    assert b1[0] == 0xAA && b1[1] == 0xBB && b1[2] == 0xCC && b1[3] == 0xDD
+    assert b1[4] == 0xAA && b1[5] == 0xBB
+    let b2 = sp.read_at(32, 16)?
+    assert b2[0] == 0 && b2[15] == 0
+}

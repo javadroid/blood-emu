@@ -1,0 +1,22 @@
+namespace display
+
+test "Framebuffer fill_rect, blit_bytes, draw_text, and PPM export" {
+    let fb = Framebuffer.new(32, 24, 0xFF10_1820)
+    assert fb.get_pixel(0, 0) == 0xFF10_1820
+
+    fb.fill_rect(4, 4, 8, 6, 0xFFFF_0000)
+    assert fb.get_pixel(4, 4) == 0xFFFF_0000
+    assert fb.get_pixel(11, 9) == 0xFFFF_0000
+    assert fb.get_pixel(12, 9) == 0xFF10_1820
+
+    // Blit a 1x1 RGBA pixel (0x11, 0x22, 0x33, 0xFF)
+    let rgba = [0x11u8, 0x22u8, 0x33u8, 0xFFu8]
+    fb.blit_bytes(0, 0, 1, 1, rgba[0..4])
+    assert fb.get_pixel(0, 0) == 0xFF11_2233
+
+    fb.draw_text(2, 12, "HI", 0xFFFF_FFFF, 1)
+
+    let ppm = fb.to_ppm_bytes()
+    assert ppm.len() > 32 * 24 * 3
+    assert ppm[0] == 'P' && ppm[1] == '6' && ppm[2] == '\n'
+}

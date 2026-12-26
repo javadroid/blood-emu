@@ -1,0 +1,47 @@
+namespace virtio
+
+/// VirtIO-MMIO console device (Device ID 3) providing host-guest control & ADB pipe transport.
+pub struct VirtioConsole {
+    pub transport: MmioTransport
+    pub tx_buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub rx_queue: Vec<u8> = []
+}
+
+pub fn VirtioConsole.new() -> VirtioConsole {
+    let t = MmioTransport.new(DEV_CONSOLE, 0, 2, 64, 16)
+    // Config: cols=80, rows=24
+    t.config[0] = 80
+    t.config[2] = 24
+    VirtioConsole { transport: t }
+}
+
+pub fn VirtioConsole.push_host_bytes(mut c: VirtioConsole, data: [u8]) {
+    for i in 0..data.len() {
+        c.rx_queue.push(data[i])
+    }
+}
+
+pub fn VirtioConsole.process_tx_owned(mut c: VirtioConsole, mut mem: vmm.GuestMemory) -> u32 fails { arch.VmmError } {
+    if c.transport.queues.len() < 2 { return 0 }
+    let handled: u32 = 0
+    loop {
+        let q = c.transport.queues[1]
+        let head_opt = pop_avail_owned(mem, mut q)?
+        c.transport.queues[1] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_desc_chain_owned(mem, c.transport.queues[1], head)?
+        for i in 0..chain.len() {
+            let d = chain[i]
+            if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
+                let bytes = mem.read_vec_owned(d.addr, d.len.to_u64())?
+                c.tx_buffer.push_bytes(bytes.view_of())
+            }
+        }
+        push_used_owned(mut mem, c.transport.queues[1], head, 0)?
+        c.transport.raise_irq()
+        handled += 1
+    }
+    c.transport.notify_pending = .None
+    handled
+}

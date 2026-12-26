@@ -1,0 +1,224 @@
+namespace img
+
+/// Discovered Android system image directory metadata.
+pub struct SystemImageInfo {
+    pub dir: str
+    pub has_kernel: bool
+    pub has_ramdisk: bool
+    pub has_system: bool
+    pub has_vendor: bool
+    pub has_userdata: bool
+    pub has_build_prop: bool
+    pub has_vbparams: bool
+    pub android_version: str
+    pub sdk_level: str
+    pub abi: str
+    pub model: str
+    pub build_id: str
+}
+
+/// Parse Android `build.prop` key=value text into a `Map<str, str>`.
+pub fn parse_build_prop(text: str) -> Map<str, str> {
+    let props: Map<str, str> = Map.new()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let eq = line.find("=") catch { NotFound => continue }
+        let k = line[0..eq].trim()
+        let v = line[eq + 1..line.len()].trim()
+        if !k.is_empty() {
+            props.insert(k, v)
+        }
+    }
+    props
+}
+
+/// Parse `VerifiedBootParams.textproto` `param: "key=val"` entries.
+pub fn parse_verified_boot_params(text: str) -> Vec<str> {
+    let params: Vec<str> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("param:") {
+            let rest = line[6..line.len()].trim()
+            if rest.len() >= 2 && rest.starts_with("\"") && rest.ends_with("\"") {
+                params.push(rest[1..rest.len() - 1].clone())
+            }
+        }
+    }
+    params
+}
+
+/// Inspect an Android SDK system-image directory without modifying any files.
+pub fn inspect_system_image(dir: str) -> SystemImageInfo needs { std.sys.Fs } {
+    let has_kernel = std.sys.Fs.exists(std.path.join(dir, "kernel-ranchu")) ?? false
+    let has_ramdisk = std.sys.Fs.exists(std.path.join(dir, "ramdisk.img")) ?? false
+    let has_system = std.sys.Fs.exists(std.path.join(dir, "system.img")) ?? false
+    let has_vendor = std.sys.Fs.exists(std.path.join(dir, "vendor.img")) ?? false
+    let has_userdata = std.sys.Fs.exists(std.path.join(dir, "userdata.img")) ?? false
+    let bp_path = std.path.join(dir, "build.prop")
+    let has_build_prop = std.sys.Fs.exists(bp_path) ?? false
+    let has_vbparams = std.sys.Fs.exists(std.path.join(dir, "VerifiedBootParams.textproto")) ?? false
+
+    let android_version = "14"
+    let sdk_level = "34"
+    let abi = "x86_64"
+    let model = "sdk_gphone64_x86_64"
+    let build_id = "unknown"
+
+    if has_build_prop {
+        let text = std.sys.Fs.read_text(bp_path) ?? ""
+        let props = parse_build_prop(text)
+        android_version = props.lookup("ro.build.version.release") ?? android_version
+        sdk_level = props.lookup("ro.build.version.sdk") ?? sdk_level
+        abi = props.lookup("ro.product.cpu.abi") ?? (props.lookup("ro.system.build.abi") ?? abi)
+        model = props.lookup("ro.product.system.model") ?? (props.lookup("ro.product.model") ?? model)
+        build_id = props.lookup("ro.build.display.id") ?? (props.lookup("ro.build.id") ?? build_id)
+    }
+
+    SystemImageInfo {
+        dir: dir.clone()
+        has_kernel
+        has_ramdisk
+        has_system
+        has_vendor
+        has_userdata
+        has_build_prop
+        has_vbparams
+        android_version
+        sdk_level
+        abi
+        model
+        build_id
+    }
+}
+
+/// Auto-discover an installed Android x86_64 system image directory.
+pub fn discover_system_image() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let candidates: Vec<str> = []
+    if std.sys.Env.var("ANDROID_SDK_ROOT") is .Some(root) {
+        candidates.push(std.path.join(root, "system-images\\android-34\\google_apis_playstore\\x86_64"))
+        candidates.push(std.path.join(root, "system-images\\android-34\\google_apis\\x86_64"))
+    }
+    if std.sys.Env.var("ANDROID_HOME") is .Some(home) {
+        candidates.push(std.path.join(home, "system-images\\android-34\\google_apis_playstore\\x86_64"))
+        candidates.push(std.path.join(home, "system-images\\android-34\\google_apis\\x86_64"))
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+        candidates.push(std.path.join(la, "Android\\Sdk\\system-images\\android-34\\google_apis_playstore\\x86_64"))
+        candidates.push(std.path.join(la, "Android\\Sdk\\system-images\\android-34\\google_apis\\x86_64"))
+    }
+
+    for i in 0..candidates.len() {
+        let dir = candidates[i]
+        if (std.sys.Fs.exists(std.path.join(dir, "kernel-ranchu")) ?? false) {
+            return .Some(dir.clone())
+        }
+    }
+    .None
+}
+
+/// Non-destructive Copy-on-Write (CoW) block overlay backed by 4 KiB blocks.
+/// Reads fall back to the read-only backing slice; writes are stored solely in memory
+/// so host Android SDK image files are never mutated.
+pub struct CowBlockStore {
+    pub block_size: u64
+    pub total_blocks: u64
+    pub base_data: Vec<u8>
+    pub dirty_blocks: Map<u64, Vec<u8>>
+    pub write_ops: u64 = 0
+    pub read_ops: u64 = 0
+}
+
+pub fn CowBlockStore.from_bytes(base: [u8], block_size: u64) -> CowBlockStore {
+    let copied = Vec.with_capacity<u8>(base.len())
+    for i in 0..base.len() {
+        copied.push(base[i])
+    }
+    let blocks = if block_size > 0 { (base.len() + block_size - 1) / block_size } else { 0 }
+    CowBlockStore {
+        block_size
+        total_blocks: blocks
+        base_data: copied
+        dirty_blocks: Map.new()
+    }
+}
+
+pub fn CowBlockStore.empty(total_blocks: u64, block_size: u64) -> CowBlockStore {
+    CowBlockStore {
+        block_size
+        total_blocks
+        base_data: []
+        dirty_blocks: Map.new()
+    }
+}
+
+pub fn CowBlockStore.size_bytes(s: CowBlockStore) -> u64 {
+    s.total_blocks * s.block_size
+}
+
+pub fn CowBlockStore.read_range(mut s: CowBlockStore, offset: u64, len: u64) -> Vec<u8> {
+    s.read_ops += 1
+    let out = Vec.filled<u8>(len, 0)
+    if len == 0 || s.block_size == 0 { return out }
+    let bs = s.block_size
+    let end = offset + len
+    let start_blk = offset / bs
+    let last_blk = (end - 1) / bs
+
+    for blk in start_blk..=last_blk {
+        let b_start = blk * bs
+        let lo = if b_start > offset { b_start } else { offset }
+        let b_end = b_start + bs
+        let hi = if b_end < end { b_end } else { end }
+        if s.dirty_blocks.get_view(blk) is .Some(db) {
+            for p in lo..hi {
+                out[p - offset] = db[p - b_start]
+            }
+        } else {
+            for p in lo..hi {
+                if p < s.base_data.len() {
+                    out[p - offset] = s.base_data[p]
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn CowBlockStore.write_range(mut s: CowBlockStore, offset: u64, data: [u8]) {
+    s.write_ops += 1
+    let len = data.len()
+    if len == 0 || s.block_size == 0 { return }
+    let bs = s.block_size
+    let end = offset + len
+    let start_blk = offset / bs
+    let last_blk = (end - 1) / bs
+
+    for blk in start_blk..=last_blk {
+        let b_start = blk * bs
+        let lo = if b_start > offset { b_start } else { offset }
+        let b_end = b_start + bs
+        let hi = if b_end < end { b_end } else { end }
+        let block_buf = if s.dirty_blocks.get_view(blk) is .Some(existing) {
+            let tmp = Vec.with_capacity<u8>(bs)
+            for i in 0..bs { tmp.push(existing[i]) }
+            tmp
+        } else {
+            let tmp = Vec.filled<u8>(bs, 0)
+            for i in 0..bs {
+                if b_start + i < s.base_data.len() {
+                    tmp[i] = s.base_data[b_start + i]
+                }
+            }
+            tmp
+        }
+        for p in lo..hi {
+            block_buf[p - b_start] = data[p - offset]
+        }
+        s.dirty_blocks.insert(blk, move block_buf)
+    }
+}

@@ -1,0 +1,34 @@
+namespace emu
+
+test "SwCpu executes guest loop printing banner to COM1 UART over IoBus" {
+    let mem = vmm.GuestMemory.owned(4096)
+    let store = img.CowBlockStore.empty(8, 4096)
+    let bus = hw.IoBus.new(64, 64, move store)
+
+    // Store "BLOOD\n\0" at GPA 0x100
+    let banner = std.bytes.of_str("BLOOD\n")
+    mem.write_bytes_owned(0x100, banner.view_of())?
+    mem.write_u8_owned(0x100 + banner.len(), 0)?
+
+    // Program at GPA 0:
+    //  0: r1 = 0x100
+    //  1: r2 = [r1 + 0] (byte)
+    //  2: if r2 == 0 -> jump handled by decrementing loop counter for clarity
+    let count = banner.len().to_u16()
+    mem.write_u32_owned(0, sw_encode(SW_OP_MOVI, 1, 0, 0x100))?
+    mem.write_u32_owned(4, sw_encode(SW_OP_MOVI, 3, 0, count))?
+    mem.write_u32_owned(8, sw_encode(SW_OP_MOVI, 4, 0, 1))?
+    // Loop at insn 3 (addr 12):
+    mem.write_u32_owned(12, sw_encode(SW_OP_LOADB, 2, 1, 0))?
+    mem.write_u32_owned(16, sw_encode(SW_OP_OUT, 2, 0, hw.COM1_BASE.to_u16()))?
+    mem.write_u32_owned(20, sw_encode(SW_OP_ADDI, 1, 0, 1))?
+    mem.write_u32_owned(24, sw_encode(SW_OP_SUB, 3, 4, 0))?
+    mem.write_u32_owned(28, sw_encode(SW_OP_JNZ, 3, 0, 3))?
+    mem.write_u32_owned(32, sw_encode(SW_OP_HALT, 0, 0, 0))?
+
+    let cpu = SwCpu.new(0)
+    let _ = cpu.run_budget(mut mem, mut bus, 200)?
+    assert cpu.halted
+    assert bus.uart.tx_text_lossy() == "BLOOD\n"
+    assert bus.pio_out_count == banner.len()
+}

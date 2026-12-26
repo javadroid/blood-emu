@@ -1,0 +1,184 @@
+namespace dex
+
+/// Execution state for the register-based Dalvik bytecode interpreter.
+pub struct DexVm {
+    pub regs: Vec<i32>
+    pub str_regs: Map<u64, str>
+    pub last_result: i32 = 0
+    pub steps: u64 = 0
+    pub logs: Vec<str> = []
+    pub build_model: str = "sdk_gphone64_x86_64"
+    pub build_release: str = "14"
+    pub build_sdk: str = "34"
+}
+
+pub fn DexVm.new() -> DexVm {
+    DexVm {
+        regs: Vec.filled<i32>(32, 0)
+        str_regs: Map.new()
+    }
+}
+
+priv fn dispatch_android_native(
+    mut vm: DexVm,
+    method: DexMethodRef,
+    args: [u16],
+    mut fb: display.Framebuffer
+) -> bool {
+    let cls = method.class_desc
+    let name = method.name
+
+    // android.util.Log.i(tag, msg) / d / e
+    if cls == "Landroid/util/Log;" && (name == "i" || name == "d" || name == "e") {
+        let tag = if args.len() >= 1 { vm.str_regs.lookup(args[0].to_u64()) ?? "Log" } else { "Log" }
+        let msg = if args.len() >= 2 { vm.str_regs.lookup(args[1].to_u64()) ?? "" } else { "" }
+        vm.logs.push("[${name}/${tag}] ${msg}")
+        vm.last_result = 0
+        return true
+    }
+
+    // android.graphics.Canvas.drawColor(argb)
+    if cls == "Landroid/graphics/Canvas;" && name == "drawColor" && args.len() >= 1 {
+        let color = vm.regs[args[0].to_u64()].to_u32()
+        fb.clear(color)
+        fb.frame_count += 1
+        return true
+    }
+
+    // android.graphics.Canvas.drawRect(x, y, w, h, argb)
+    if cls == "Landroid/graphics/Canvas;" && name == "drawRect" && args.len() >= 5 {
+        let x = vm.regs[args[0].to_u64()]
+        let y = vm.regs[args[1].to_u64()]
+        let w = vm.regs[args[2].to_u64()]
+        let h = vm.regs[args[3].to_u64()]
+        let color = vm.regs[args[4].to_u64()].to_u32()
+        fb.fill_rect(x, y, w, h, color)
+        return true
+    }
+
+    // android.graphics.Canvas.drawText(text, x, y, color, scale)
+    if cls == "Landroid/graphics/Canvas;" && name == "drawText" && args.len() >= 5 {
+        let txt = vm.str_regs.lookup(args[0].to_u64()) ?? ""
+        let x = vm.regs[args[1].to_u64()]
+        let y = vm.regs[args[2].to_u64()]
+        let color = vm.regs[args[3].to_u64()].to_u32()
+        let scale = vm.regs[args[4].to_u64()]
+        fb.draw_text(x, y, txt, color, scale)
+        return true
+    }
+
+    false
+}
+
+/// Execute a Dalvik method inside `DexFile`, routing Android framework calls to `Framebuffer`.
+@overflow(wrap)
+pub fn DexVm.exec_method(
+    mut vm: DexVm,
+    d: DexFile,
+    method_idx: u64,
+    mut fb: display.Framebuffer,
+    max_steps: u64
+) -> i32 fails { arch.VmmError } {
+    if method_idx >= d.methods.len() {
+        fail arch.VmmError.new("method index ${method_idx} out of bounds")
+    }
+    let code_off = d.methods[method_idx].code_offset
+    let (reg_count, units) = d.read_code_units(code_off)?
+    while vm.regs.len() < reg_count.to_u64() {
+        vm.regs.push(0)
+    }
+
+    let pc: u64 = 0
+    while pc < units.len() && vm.steps < max_steps {
+        let u0 = units[pc]
+        let op = (u0 & 0xFF).to_u8()
+        let aa = ((u0 >> 8) & 0xFF).to_u64()
+        vm.steps += 1
+
+        if op == 0x00 { // nop
+            pc += 1
+        } else if op == 0x0E { // return-void
+            return 0
+        } else if op == 0x0F { // return vAA
+            return vm.regs[aa]
+        } else if op == 0x0A { // move-result vAA
+            vm.regs[aa] = vm.last_result
+            pc += 1
+        } else if op == 0x01 { // move vA, vB (12x)
+            let va = aa & 0x0F
+            let vb = (aa >> 4) & 0x0F
+            vm.regs[va] = vm.regs[vb]
+            pc += 1
+        } else if op == 0x12 { // const/4 vA, #+B
+            let va = aa & 0x0F
+            let raw_b = ((aa >> 4) & 0x0F).to_i32()
+            let signed_b = if raw_b >= 8 { raw_b - 16 } else { raw_b }
+            vm.regs[va] = signed_b
+            pc += 1
+        } else if op == 0x13 { // const/16 vAA, #+BBBB
+            let bbbb = units[pc + 1].to_i32()
+            let signed_v = if bbbb >= 32768 { bbbb - 65536 } else { bbbb }
+            vm.regs[aa] = signed_v
+            pc += 2
+        } else if op == 0x14 { // const vAA, #+BBBBBBBB
+            let lo = units[pc + 1].to_u32()
+            let hi = units[pc + 2].to_u32()
+            vm.regs[aa] = (lo | (hi << 16)).to_i32()
+            pc += 3
+        } else if op == 0x1A { // const-string vAA, string@BBBB
+            let s_idx = units[pc + 1].to_u64()
+            let s = if s_idx < d.strings.len() { d.strings[s_idx].clone() } else { "" }
+            vm.str_regs.insert(aa, s)
+            pc += 2
+        } else if op == 0x28 { // goto +AA
+            let off_i = if aa >= 128 { aa.to_i32() - 256 } else { aa.to_i32() }
+            pc = (pc.to_i32() + off_i).to_u64()
+        } else if op == 0x90 { // add-int vAA, vBB, vCC
+            let u1 = units[pc + 1]
+            vm.regs[aa] = vm.regs[(u1 & 0xFF).to_u64()] + vm.regs[((u1 >> 8) & 0xFF).to_u64()]
+            pc += 2
+        } else if op == 0x91 { // sub-int vAA, vBB, vCC
+            let u1 = units[pc + 1]
+            vm.regs[aa] = vm.regs[(u1 & 0xFF).to_u64()] - vm.regs[((u1 >> 8) & 0xFF).to_u64()]
+            pc += 2
+        } else if op == 0x92 { // mul-int vAA, vBB, vCC
+            let u1 = units[pc + 1]
+            vm.regs[aa] = vm.regs[(u1 & 0xFF).to_u64()] * vm.regs[((u1 >> 8) & 0xFF).to_u64()]
+            pc += 2
+        } else if op == 0xD8 { // add-int/lit8 vAA, vBB, #+CC
+            let u1 = units[pc + 1]
+            let vb = (u1 & 0xFF).to_u64()
+            let cc = ((u1 >> 8) & 0xFF).to_i32()
+            let lit = if cc >= 128 { cc - 256 } else { cc }
+            vm.regs[aa] = vm.regs[vb] + lit
+            pc += 2
+        } else if op == 0x6E || op == 0x70 || op == 0x71 { // invoke-virtual/direct/static (35c)
+            let argc = (aa >> 4) & 0x0F
+            let g_arg = (aa & 0x0F).to_u16()
+            let mid = units[pc + 1].to_u64()
+            let u2 = units[pc + 2]
+            let c_arg = u2 & 0x0F
+            let d_arg = (u2 >> 4) & 0x0F
+            let e_arg = (u2 >> 8) & 0x0F
+            let f_arg = (u2 >> 12) & 0x0F
+            let all_args = [c_arg, d_arg, e_arg, f_arg, g_arg]
+            let call_args: Vec<u16> = []
+            for k in 0..argc {
+                if k < 5 { call_args.push(all_args[k]) }
+            }
+            if mid < d.methods.len() {
+                let mref = d.methods[mid]
+                if dispatch_android_native(mut vm, mref, call_args.view_of(), mut fb) {
+                    // handled by Android runtime shim
+                } else if mref.code_offset != 0 {
+                    let ret = vm.exec_method(d, mid, mut fb, max_steps - vm.steps)?
+                    vm.last_result = ret
+                }
+            }
+            pc += 3
+        } else {
+            fail arch.VmmError.new("unsupported Dalvik opcode ${op} at pc=${pc}")
+        }
+    }
+    vm.last_result
+}

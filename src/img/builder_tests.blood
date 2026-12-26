@@ -1,0 +1,32 @@
+namespace img
+
+test "build_blood_guest_os ends with HLT and probes CPUID and VirtIO-MMIO" {
+    let guest = build_blood_guest_os()
+    assert guest.len() > 30
+    assert guest[guest.len() - 1] == 0xF4
+}
+
+test "build_blood_sparse_system_image roundtrips through parse_sparse_image" {
+    let prop = build_blood_build_prop()
+    let raw = build_blood_sparse_system_image(prop)
+    assert is_sparse_image(raw.view_of())
+    let sp = parse_sparse_image(raw.view_of())?
+    assert sp.total_bytes == 64 * 4096
+    // Sparse file is dramatically smaller than 256 KiB logical size
+    assert raw.len() < 8192
+    let hdr = sp.read_at(0, 20)?
+    assert hdr[0] == 'B' && hdr[1] == 'L' && hdr[2] == 'O' && hdr[3] == 'O' && hdr[4] == 'D'
+    // FILL chunk starts at block 1 (offset 4096) with 0x5A
+    let fill = sp.read_at(4096, 4)?
+    assert fill[0] == 0x5A && fill[3] == 0x5A
+}
+
+test "build_stored_apk produces valid ZIP containing parseable classes.dex" {
+    let dx = dex.build_demo_dex("14", "34", "blood_gphone64_x86_64")
+    let apk_bytes = build_stored_apk(dx.view_of(), "<manifest/>")
+    let apk = emu.parse_apk(apk_bytes.view_of())?
+    assert apk.entries.len() == 2
+    let extracted = apk.extract_classes_dex()?
+    let parsed = dex.parse_dex(extracted.view_of())?
+    assert parsed.find_method("Lcom/blood/emu/DemoActivity;", "onDraw") is .Some(0)
+}

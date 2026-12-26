@@ -1,0 +1,94 @@
+namespace hw
+
+/// Minimal legacy PC platform devices required for Linux x86-64 boot:
+/// 8259 PIC, 8254 PIT (with port 0x61 OUT2 toggle), CMOS/RTC, PCI config stub,
+/// i8042 reset port, and IOAPIC register stub.
+@derive(Copy)
+pub struct PlatformDevices {
+    pub port61_state: u8 = 0
+    pub cmos_index: u8 = 0
+    pub pci_addr: u32 = 0
+    pub ioapic_sel: u32 = 0
+    pub ioapic_id: u32 = 0
+    pub pic1_mask: u8 = 0xFF
+    pub pic2_mask: u8 = 0xFF
+    pub reset_requested: bool = false
+    pub pit_counter: u16 = 0
+}
+
+pub fn PlatformDevices.new() -> PlatformDevices {
+    PlatformDevices {}
+}
+
+pub fn PlatformDevices.owns_port(port: u32) -> bool {
+    (port >= 0x20 && port <= 0x21) ||
+    (port >= 0xA0 && port <= 0xA1) ||
+    (port >= 0x40 && port <= 0x43) ||
+    port == 0x60 || port == 0x61 || port == 0x64 ||
+    port == 0x70 || port == 0x71 ||
+    port == 0x80 || port == 0x92 ||
+    (port >= 0xCF8 && port <= 0xCFF)
+}
+
+@overflow(wrap)
+pub fn PlatformDevices.read_port(mut p: PlatformDevices, port: u32) -> u32 {
+    if port == 0x21 { return p.pic1_mask.to_u32() }
+    if port == 0xA1 { return p.pic2_mask.to_u32() }
+    if port == 0x20 || port == 0xA0 { return 0 }
+    if port == 0x40 || port == 0x42 {
+        p.pit_counter -= 100
+        return (p.pit_counter & 0xFF).to_u32()
+    }
+    if port == 0x61 {
+        // Toggle bit 5 (PIT OUT2) so legacy calibration loops terminate quickly
+        p.port61_state = p.port61_state ^ 0x20
+        return p.port61_state.to_u32()
+    }
+    if port == 0x64 { return 0x00 } // i8042 status: empty
+    if port == 0x71 {
+        let idx = p.cmos_index & 0x7F
+        if idx == 0x00 { return 0x00 } // seconds
+        if idx == 0x02 { return 0x30 } // minutes (BCD)
+        if idx == 0x04 { return 0x12 } // hours (BCD)
+        if idx == 0x07 { return 0x26 } // day (BCD)
+        if idx == 0x08 { return 0x12 } // month (BCD)
+        if idx == 0x09 { return 0x26 } // year (BCD)
+        if idx == 0x0A { return 0x26 } // Status A: not updating
+        if idx == 0x0B { return 0x02 } // Status B: 24h BCD
+        if idx == 0x0D { return 0x80 } // Status D: battery good
+        if idx == 0x32 { return 0x20 } // century
+        return 0
+    }
+    if port == 0x92 { return 0x02 } // Fast A20 enabled
+    if port == 0xCF8 { return p.pci_addr }
+    if port == 0xCFC { return 0xFFFF_FFFF } // No PCI device present
+    0xFFFF_FFFF
+}
+
+pub fn PlatformDevices.write_port(mut p: PlatformDevices, port: u32, val: u32) {
+    if port == 0x21 { p.pic1_mask = (val & 0xFF).to_u8(); return }
+    if port == 0xA1 { p.pic2_mask = (val & 0xFF).to_u8(); return }
+    if port == 0x61 { p.port61_state = (val & 0x0F).to_u8() | (p.port61_state & 0xF0); return }
+    if port == 0x64 && (val & 0xFF) == 0xFE {
+        p.reset_requested = true
+        return
+    }
+    if port == 0x70 { p.cmos_index = (val & 0xFF).to_u8(); return }
+    if port == 0xCF8 { p.pci_addr = val; return }
+}
+
+/// Minimal IOAPIC MMIO handler (at 0xFEC0_0000).
+pub fn PlatformDevices.ioapic_read(p: PlatformDevices, offset: u64) -> u32 {
+    if offset == 0x00 { return p.ioapic_sel }
+    if offset == 0x10 {
+        if p.ioapic_sel == 0x00 { return p.ioapic_id }
+        if p.ioapic_sel == 0x01 { return 0x0017_0011 } // Version 0x11, 24 redir entries
+        if p.ioapic_sel == 0x02 { return 0x0000_0000 } // Arbitration ID
+    }
+    0
+}
+
+pub fn PlatformDevices.ioapic_write(mut p: PlatformDevices, offset: u64, val: u32) {
+    if offset == 0x00 { p.ioapic_sel = val; return }
+    if offset == 0x10 && p.ioapic_sel == 0x00 { p.ioapic_id = val; return }
+}

@@ -1,0 +1,240 @@
+namespace vmm
+
+/// Standard Linux E820 address range descriptor.
+@derive(Copy, Eq)
+pub struct E820Entry {
+    pub addr: u64
+    pub size: u64
+    pub kind: u32
+}
+
+pub const E820_RAM: u32 = 1
+pub const E820_RESERVED: u32 = 2
+
+/// Bounds-checked guest physical memory accessor shared across VMM, boot loader,
+/// VirtIO-MMIO devices, and the pure-Blood software CPU.
+pub struct GuestMemory {
+    pub is_host: bool
+    pub host_ptr: u64
+    pub size: u64
+    pub owned: Vec<u8>
+}
+
+pub fn GuestMemory.from_host(ptr: u64, size: u64) -> GuestMemory {
+    GuestMemory { is_host: true, host_ptr: ptr, size, owned: [] }
+}
+
+pub fn GuestMemory.owned(size: u64) -> GuestMemory {
+    GuestMemory { is_host: false, host_ptr: 0, size, owned: Vec.filled<u8>(size, 0) }
+}
+
+pub fn GuestMemory.write_bytes(mut mem: GuestMemory, gpa: u64, src: [u8]) needs { WhpxSys } fails { arch.VmmError } {
+    let n = src.len()
+    if gpa > mem.size || n > mem.size - gpa {
+        fail arch.VmmError.new("GuestMemory.write_bytes OOB: gpa=${gpa} len=${n} size=${mem.size}")
+    }
+    if n == 0 { return }
+    if mem.is_host {
+        let rc = WhpxSys.ram_write(mem.host_ptr, mem.size, gpa, src, n)
+        if rc != 0 {
+            fail arch.VmmError.new("whpx_ram_write failed: rc=${rc}")
+        }
+        return
+    }
+    for i in 0..n {
+        mem.owned[gpa + i] = src[i]
+    }
+}
+
+pub fn GuestMemory.read_bytes_into(mem: GuestMemory, gpa: u64, mut dst: [u8]) needs { WhpxSys } fails { arch.VmmError } {
+    let n = dst.len()
+    if gpa > mem.size || n > mem.size - gpa {
+        fail arch.VmmError.new("GuestMemory.read_bytes OOB: gpa=${gpa} len=${n} size=${mem.size}")
+    }
+    if n == 0 { return }
+    if mem.is_host {
+        let rc = WhpxSys.ram_read(mem.host_ptr, mem.size, gpa, mut dst, n)
+        if rc != 0 {
+            fail arch.VmmError.new("whpx_ram_read failed: rc=${rc}")
+        }
+        return
+    }
+    for i in 0..n {
+        dst[i] = mem.owned[gpa + i]
+    }
+}
+
+pub fn GuestMemory.read_vec(mem: GuestMemory, gpa: u64, len: u64) -> Vec<u8> needs { WhpxSys } fails { arch.VmmError } {
+    let out = Vec.filled<u8>(len, 0)
+    if len > 0 {
+        GuestMemory.read_bytes_into(mem, gpa, mut out.slice_mut(0, len))?
+    }
+    out
+}
+
+pub fn GuestMemory.zero_range(mut mem: GuestMemory, gpa: u64, len: u64) needs { WhpxSys } fails { arch.VmmError } {
+    if gpa > mem.size || len > mem.size - gpa {
+        fail arch.VmmError.new("GuestMemory.zero_range OOB: gpa=${gpa} len=${len} size=${mem.size}")
+    }
+    if len == 0 { return }
+    if mem.is_host {
+        let rc = WhpxSys.ram_zero(mem.host_ptr, mem.size, gpa, len)
+        if rc != 0 {
+            fail arch.VmmError.new("whpx_ram_zero failed: rc=${rc}")
+        }
+        return
+    }
+    for i in 0..len {
+        mem.owned[gpa + i] = 0
+    }
+}
+
+pub fn GuestMemory.write_bytes_owned(mut mem: GuestMemory, gpa: u64, src: [u8]) fails { arch.VmmError } {
+    let n = src.len()
+    if gpa > mem.size || n > mem.size - gpa {
+        fail arch.VmmError.new("GuestMemory.write_bytes_owned OOB: gpa=${gpa} len=${n}")
+    }
+    if mem.is_host {
+        fail arch.VmmError.new("write_bytes_owned requires Owned backing")
+    }
+    for i in 0..n {
+        mem.owned[gpa + i] = src[i]
+    }
+}
+
+pub fn GuestMemory.read_vec_owned(mem: GuestMemory, gpa: u64, len: u64) -> Vec<u8> fails { arch.VmmError } {
+    if gpa > mem.size || len > mem.size - gpa {
+        fail arch.VmmError.new("GuestMemory.read_vec_owned OOB: gpa=${gpa} len=${len}")
+    }
+    if mem.is_host {
+        fail arch.VmmError.new("read_vec_owned requires Owned backing")
+    }
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push(mem.owned[gpa + i])
+    }
+    out
+}
+
+/// Pure-Blood little-endian helpers for Owned backing (no WhpxSys required).
+pub fn GuestMemory.write_u8_owned(mut mem: GuestMemory, gpa: u64, v: u8) fails { arch.VmmError } {
+    let buf = [v]
+    mem.write_bytes_owned(gpa, buf[0..1])?
+}
+
+pub fn GuestMemory.write_u16_owned(mut mem: GuestMemory, gpa: u64, v: u16) fails { arch.VmmError } {
+    let buf = [(v & 0xFF).to_u8(), ((v >> 8) & 0xFF).to_u8()]
+    mem.write_bytes_owned(gpa, buf[0..2])?
+}
+
+pub fn GuestMemory.write_u32_owned(mut mem: GuestMemory, gpa: u64, v: u32) fails { arch.VmmError } {
+    let buf = [
+        (v & 0xFF).to_u8(),
+        ((v >> 8) & 0xFF).to_u8(),
+        ((v >> 16) & 0xFF).to_u8(),
+        ((v >> 24) & 0xFF).to_u8()
+    ]
+    mem.write_bytes_owned(gpa, buf[0..4])?
+}
+
+pub fn GuestMemory.write_u64_owned(mut mem: GuestMemory, gpa: u64, v: u64) fails { arch.VmmError } {
+    let buf = [
+        (v & 0xFF).to_u8(),
+        ((v >> 8) & 0xFF).to_u8(),
+        ((v >> 16) & 0xFF).to_u8(),
+        ((v >> 24) & 0xFF).to_u8(),
+        ((v >> 32) & 0xFF).to_u8(),
+        ((v >> 40) & 0xFF).to_u8(),
+        ((v >> 48) & 0xFF).to_u8(),
+        ((v >> 56) & 0xFF).to_u8()
+    ]
+    mem.write_bytes_owned(gpa, buf[0..8])?
+}
+
+pub fn GuestMemory.read_u8_owned(mem: GuestMemory, gpa: u64) -> u8 fails { arch.VmmError } {
+    let b = mem.read_vec_owned(gpa, 1)?
+    b[0]
+}
+
+pub fn GuestMemory.read_u16_owned(mem: GuestMemory, gpa: u64) -> u16 fails { arch.VmmError } {
+    let b = mem.read_vec_owned(gpa, 2)?
+    b[0].to_u16() | (b[1].to_u16() << 8)
+}
+
+pub fn GuestMemory.read_u32_owned(mem: GuestMemory, gpa: u64) -> u32 fails { arch.VmmError } {
+    let b = mem.read_vec_owned(gpa, 4)?
+    b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | (b[3].to_u32() << 24)
+}
+
+pub fn GuestMemory.read_u64_owned(mem: GuestMemory, gpa: u64) -> u64 fails { arch.VmmError } {
+    let b = mem.read_vec_owned(gpa, 8)?
+    b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24) |
+    (b[4].to_u64() << 32) | (b[5].to_u64() << 40) | (b[6].to_u64() << 48) | (b[7].to_u64() << 56)
+}
+
+/// General WhpxSys-capable little-endian accessors (work for both Host and Owned backings).
+pub fn GuestMemory.write_u8(mut mem: GuestMemory, gpa: u64, v: u8) needs { WhpxSys } fails { arch.VmmError } {
+    let buf = [v]
+    mem.write_bytes(gpa, buf[0..1])?
+}
+
+pub fn GuestMemory.write_u16(mut mem: GuestMemory, gpa: u64, v: u16) needs { WhpxSys } fails { arch.VmmError } {
+    let buf = [(v & 0xFF).to_u8(), ((v >> 8) & 0xFF).to_u8()]
+    mem.write_bytes(gpa, buf[0..2])?
+}
+
+pub fn GuestMemory.write_u32(mut mem: GuestMemory, gpa: u64, v: u32) needs { WhpxSys } fails { arch.VmmError } {
+    let buf = [
+        (v & 0xFF).to_u8(),
+        ((v >> 8) & 0xFF).to_u8(),
+        ((v >> 16) & 0xFF).to_u8(),
+        ((v >> 24) & 0xFF).to_u8()
+    ]
+    mem.write_bytes(gpa, buf[0..4])?
+}
+
+pub fn GuestMemory.write_u64(mut mem: GuestMemory, gpa: u64, v: u64) needs { WhpxSys } fails { arch.VmmError } {
+    let buf = [
+        (v & 0xFF).to_u8(),
+        ((v >> 8) & 0xFF).to_u8(),
+        ((v >> 16) & 0xFF).to_u8(),
+        ((v >> 24) & 0xFF).to_u8(),
+        ((v >> 32) & 0xFF).to_u8(),
+        ((v >> 40) & 0xFF).to_u8(),
+        ((v >> 48) & 0xFF).to_u8(),
+        ((v >> 56) & 0xFF).to_u8()
+    ]
+    mem.write_bytes(gpa, buf[0..8])?
+}
+
+pub fn GuestMemory.read_u8(mem: GuestMemory, gpa: u64) -> u8 needs { WhpxSys } fails { arch.VmmError } {
+    let b = mem.read_vec(gpa, 1)?
+    b[0]
+}
+
+pub fn GuestMemory.read_u16(mem: GuestMemory, gpa: u64) -> u16 needs { WhpxSys } fails { arch.VmmError } {
+    let b = mem.read_vec(gpa, 2)?
+    b[0].to_u16() | (b[1].to_u16() << 8)
+}
+
+pub fn GuestMemory.read_u32(mem: GuestMemory, gpa: u64) -> u32 needs { WhpxSys } fails { arch.VmmError } {
+    let b = mem.read_vec(gpa, 4)?
+    b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | (b[3].to_u32() << 24)
+}
+
+pub fn GuestMemory.read_u64(mem: GuestMemory, gpa: u64) -> u64 needs { WhpxSys } fails { arch.VmmError } {
+    let b = mem.read_vec(gpa, 8)?
+    b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24) |
+    (b[4].to_u64() << 32) | (b[5].to_u64() << 40) | (b[6].to_u64() << 48) | (b[7].to_u64() << 56)
+}
+
+/// Build standard PC/x86-64 E820 memory map leaving EBDA/ACPI hole between 640 KiB and 1 MiB.
+pub fn build_e820_map(ram_size: u64) -> Vec<E820Entry> {
+    let entries: Vec<E820Entry> = []
+    entries.push(E820Entry { addr: 0, size: 0x0009_FC00, kind: E820_RAM })
+    entries.push(E820Entry { addr: 0x0009_FC00, size: 0x0006_0400, kind: E820_RESERVED })
+    if ram_size > 0x0010_0000 {
+        entries.push(E820Entry { addr: 0x0010_0000, size: ram_size - 0x0010_0000, kind: E820_RAM })
+    }
+    entries
+}

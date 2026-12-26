@@ -1,0 +1,73 @@
+namespace display
+
+/// Flat C-ABI event struct matching `WinDispEvent` in `c/win_display.h`.
+@repr(C) @derive(Copy)
+pub struct WinDispEventRaw {
+    pub kind: u32 = 0
+    pub key_code: u32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+pub const EVT_NONE: u32 = 0
+pub const EVT_QUIT: u32 = 1
+pub const EVT_TOUCH_DOWN: u32 = 2
+pub const EVT_TOUCH_MOVE: u32 = 3
+pub const EVT_TOUCH_UP: u32 = 4
+pub const EVT_KEY_DOWN: u32 = 5
+pub const EVT_KEY_UP: u32 = 6
+
+/// Foreign interface to `c/win_display.c`.
+pub extern service WinDispSys {
+    fn open(@ptr title: [u8], width: u32, height: u32) -> u64 = "win_disp_open";
+    fn present(handle: u64, @ptr pixels: [u32], width: u32, height: u32) = "win_disp_present";
+    fn poll_event(handle: u64, mut out_evt: WinDispEventRaw) -> i32 = "win_disp_poll_event";
+    fn is_open(handle: u64) -> i32 = "win_disp_is_open";
+    fn sleep_ms(ms: u32) = "win_disp_sleep_ms";
+    fn close(handle: u64) = "win_disp_close";
+}
+
+/// Linear handle guaranteeing the native Win32 display window is destroyed on exit.
+pub linear struct DisplayWindow {
+    priv handle: u64
+    pub width: u32
+    pub height: u32
+}
+
+pub fn DisplayWindow.open(title: str, width: u32, height: u32) -> DisplayWindow needs { WinDispSys } fails { arch.VmmError } {
+    let tb = std.bytes.of_str(title)
+    let ctitle = Vec.with_capacity<u8>(tb.len() + 1)
+    for i in 0..tb.len() { ctitle.push(tb[i]) }
+    ctitle.push(0)
+    let h = WinDispSys.open(ctitle.view_of(), width, height)
+    if h == 0 {
+        fail arch.VmmError.new("CreateWindowExA failed for display window")
+    }
+    DisplayWindow { handle: h, width, height }
+}
+
+pub fn DisplayWindow.present(w: DisplayWindow, fb: Framebuffer) needs { WinDispSys } {
+    WinDispSys.present(w.handle, fb.pixels.view_of(), fb.width, fb.height)
+}
+
+pub fn DisplayWindow.is_open(w: DisplayWindow) -> bool needs { WinDispSys } {
+    WinDispSys.is_open(w.handle) != 0
+}
+
+pub fn DisplayWindow.poll_event(w: DisplayWindow) -> Option<InputEvent> needs { WinDispSys } {
+    let raw = WinDispEventRaw {}
+    let got = WinDispSys.poll_event(w.handle, mut raw)
+    if got == 0 { return .None }
+    if raw.kind == EVT_QUIT { return .Some(.Quit) }
+    if raw.kind == EVT_TOUCH_DOWN { return .Some(.TouchDown { x: raw.x, y: raw.y }) }
+    if raw.kind == EVT_TOUCH_MOVE { return .Some(.TouchMove { x: raw.x, y: raw.y }) }
+    if raw.kind == EVT_TOUCH_UP { return .Some(.TouchUp { x: raw.x, y: raw.y }) }
+    if raw.kind == EVT_KEY_DOWN { return .Some(.KeyDown(vk_to_android_key(raw.key_code))) }
+    if raw.kind == EVT_KEY_UP { return .Some(.KeyUp(vk_to_android_key(raw.key_code))) }
+    .None
+}
+
+pub fn DisplayWindow.close(move w: DisplayWindow) needs { WinDispSys } {
+    let DisplayWindow { handle, .. } = move w
+    WinDispSys.close(handle)
+}

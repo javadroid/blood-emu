@@ -1,0 +1,117 @@
+namespace emu
+
+// Pure-Blood deterministic software CPU/MMU emulator opcodes (fixed 32-bit word ISA).
+// Word layout: [op:8][rd:4][ra:4][imm16:16]
+pub const SW_OP_HALT: u8 = 0x00
+pub const SW_OP_MOVI: u8 = 0x01 // r[rd] = imm16
+pub const SW_OP_ADD: u8 = 0x02  // r[rd] = r[rd] + r[ra]
+pub const SW_OP_SUB: u8 = 0x03  // r[rd] = r[rd] - r[ra]
+pub const SW_OP_OUT: u8 = 0x04  // bus.pio_out(imm16, 1, r[rd])
+pub const SW_OP_IN: u8 = 0x05   // r[rd] = bus.pio_in(imm16, 1)
+pub const SW_OP_LD32: u8 = 0x06 // r[rd] = mem.read_u32_owned(r[ra] + imm16)
+pub const SW_OP_ST32: u8 = 0x07 // mem.write_u32_owned(r[ra] + imm16, r[rd])
+pub const SW_OP_MMIO_W: u8 = 0x08 // bus.mmio_write(r[ra] + imm16, 4, r[rd])
+pub const SW_OP_MMIO_R: u8 = 0x09 // r[rd] = bus.mmio_read(r[ra] + imm16, 4)
+pub const SW_OP_JNZ: u8 = 0x0A    // if r[rd] != 0 { pc = imm16 * 4 }
+pub const SW_OP_LOADB: u8 = 0x0B  // r[rd] = mem.read_u8_owned(r[ra] + imm16)
+pub const SW_OP_ADDI: u8 = 0x0C   // r[rd] = r[rd] + imm16
+
+pub fn sw_encode(op: u8, rd: u8, ra: u8, imm16: u16) -> u32 {
+    op.to_u32() |
+    ((rd.to_u32() & 0x0F) << 8) |
+    ((ra.to_u32() & 0x0F) << 12) |
+    (imm16.to_u32() << 16)
+}
+
+/// Deterministic pure-Blood software CPU backend implementing the shared `hw.IoBus` contract
+/// so the full emulator device stack runs cleanly in `blood test` without WHPX.
+pub struct SwCpu {
+    pub regs: [u64; 16]
+    pub pc: u64 = 0
+    pub halted: bool = false
+    pub steps: u64 = 0
+}
+
+pub fn SwCpu.new(entry_pc: u64) -> SwCpu {
+    SwCpu {
+        regs: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        pc: entry_pc
+    }
+}
+
+@overflow(wrap)
+pub fn SwCpu.step(mut cpu: SwCpu, mut mem: vmm.GuestMemory, mut bus: hw.IoBus) fails { arch.VmmError } {
+    if cpu.halted { return }
+    let insn = mem.read_u32_owned(cpu.pc)?
+    cpu.pc += 4
+    cpu.steps += 1
+
+    let op = (insn & 0xFF).to_u8()
+    let rd = ((insn >> 8) & 0x0F).to_u64()
+    let ra = ((insn >> 12) & 0x0F).to_u64()
+    let imm = ((insn >> 16) & 0xFFFF).to_u64()
+
+    if op == SW_OP_HALT {
+        cpu.halted = true
+        return
+    }
+    if op == SW_OP_MOVI {
+        cpu.regs[rd] = imm
+        return
+    }
+    if op == SW_OP_ADD {
+        cpu.regs[rd] = cpu.regs[rd] + cpu.regs[ra]
+        return
+    }
+    if op == SW_OP_ADDI {
+        cpu.regs[rd] = cpu.regs[rd] + imm
+        return
+    }
+    if op == SW_OP_SUB {
+        cpu.regs[rd] = cpu.regs[rd] - cpu.regs[ra]
+        return
+    }
+    if op == SW_OP_OUT {
+        bus.pio_out(imm.to_u32(), 1, cpu.regs[rd])
+        return
+    }
+    if op == SW_OP_IN {
+        cpu.regs[rd] = bus.pio_in(imm.to_u32(), 1).to_u64()
+        return
+    }
+    if op == SW_OP_LD32 {
+        cpu.regs[rd] = mem.read_u32_owned(cpu.regs[ra] + imm)?.to_u64()
+        return
+    }
+    if op == SW_OP_ST32 {
+        mem.write_u32_owned(cpu.regs[ra] + imm, (cpu.regs[rd] & 0xFFFF_FFFF).to_u32())?
+        return
+    }
+    if op == SW_OP_LOADB {
+        cpu.regs[rd] = mem.read_u8_owned(cpu.regs[ra] + imm)?.to_u64()
+        return
+    }
+    if op == SW_OP_MMIO_W {
+        bus.mmio_write(cpu.regs[ra] + imm, 4, cpu.regs[rd])
+        return
+    }
+    if op == SW_OP_MMIO_R {
+        cpu.regs[rd] = bus.mmio_read(cpu.regs[ra] + imm, 4)
+        return
+    }
+    if op == SW_OP_JNZ {
+        if cpu.regs[rd] != 0 {
+            cpu.pc = imm * 4
+        }
+        return
+    }
+    fail arch.VmmError.new("SwCpu unknown opcode ${op} at pc=${cpu.pc - 4}")
+}
+
+pub fn SwCpu.run_budget(mut cpu: SwCpu, mut mem: vmm.GuestMemory, mut bus: hw.IoBus, max_steps: u64) -> u64 fails { arch.VmmError } {
+    let start = cpu.steps
+    while !cpu.halted && (cpu.steps - start) < max_steps {
+        cpu.step(mut mem, mut bus)?
+    }
+    cpu.steps - start
+}

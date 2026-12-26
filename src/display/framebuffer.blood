@@ -1,0 +1,191 @@
+namespace display
+
+/// 32-bit `0xAARRGGBB` pixel framebuffer matching Win32 top-down 32-bit `BI_RGB` DIB directly.
+pub struct Framebuffer {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u32>
+    pub frame_count: u64 = 0
+}
+
+pub fn Framebuffer.new(width: u32, height: u32, fill: u32) -> Framebuffer {
+    let total = width.to_u64() * height.to_u64()
+    Framebuffer {
+        width
+        height
+        pixels: Vec.filled<u32>(total, fill)
+    }
+}
+
+pub fn Framebuffer.clear(mut fb: Framebuffer, color: u32) {
+    for p in mut fb.pixels {
+        p = color
+    }
+}
+
+pub fn Framebuffer.set_pixel(mut fb: Framebuffer, x: i32, y: i32, color: u32) {
+    if x < 0 || y < 0 { return }
+    let ux = x.to_u32()
+    let uy = y.to_u32()
+    if ux >= fb.width || uy >= fb.height { return }
+    let idx = uy.to_u64() * fb.width.to_u64() + ux.to_u64()
+    fb.pixels[idx] = color
+}
+
+pub fn Framebuffer.get_pixel(fb: Framebuffer, x: u32, y: u32) -> u32 {
+    if x >= fb.width || y >= fb.height { return 0 }
+    let idx = y.to_u64() * fb.width.to_u64() + x.to_u64()
+    fb.pixels[idx]
+}
+
+pub fn Framebuffer.fill_rect(mut fb: Framebuffer, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    if w <= 0 || h <= 0 { return }
+    let x0 = if x < 0 { 0 } else { x }
+    let y0 = if y < 0 { 0 } else { y }
+    let max_x = fb.width.to_i32()
+    let max_y = fb.height.to_i32()
+    let x1 = if x + w > max_x { max_x } else { x + w }
+    let y1 = if y + h > max_y { max_y } else { y + h }
+    if x0 >= x1 || y0 >= y1 { return }
+    let fw = fb.width.to_u64()
+    for py in y0..y1 {
+        let row = py.to_u64() * fw
+        for px in x0..x1 {
+            fb.pixels[row + px.to_u64()] = color
+        }
+    }
+}
+
+pub fn Framebuffer.draw_rect(mut fb: Framebuffer, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    if w <= 0 || h <= 0 { return }
+    fb.fill_rect(x, y, w, 1, color)
+    fb.fill_rect(x, y + h - 1, w, 1, color)
+    fb.fill_rect(x, y, 1, h, color)
+    fb.fill_rect(x + w - 1, y, 1, h, color)
+}
+
+/// Blit an RGBA/BGRA 32-bit guest surface (e.g. from `virtio-gpu` 2D) into the framebuffer.
+pub fn Framebuffer.blit_bytes(mut fb: Framebuffer, dst_x: u32, dst_y: u32, src_w: u32, src_h: u32, src: [u8]) {
+    let w64 = src_w.to_u64()
+    for y in 0..src_h {
+        let py = dst_y + y
+        if py >= fb.height { break }
+        for x in 0..src_w {
+            let px = dst_x + x
+            if px >= fb.width { break }
+            let soff = (y.to_u64() * w64 + x.to_u64()) * 4
+            if soff + 3 >= src.len() { break }
+            // Convert R,G,B,A bytes to 0xAARRGGBB
+            let r = src[soff].to_u32()
+            let g = src[soff + 1].to_u32()
+            let b = src[soff + 2].to_u32()
+            let a = src[soff + 3].to_u32()
+            let argb = (a << 24) | (r << 16) | (g << 8) | b
+            fb.pixels[py.to_u64() * fb.width.to_u64() + px.to_u64()] = argb
+        }
+    }
+}
+
+/// Minimal crisp 5x7 bitmap glyph rows (5 bits wide, 7 rows tall) for uppercase, lowercase, digits, punctuation.
+priv fn glyph_rows(ch: u8) -> [u8; 7] {
+    let c = if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch }
+    match c {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E]
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E]
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C]
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F]
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10]
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F]
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E]
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C]
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11]
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F]
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11]
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11]
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E]
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10]
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D]
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11]
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E]
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04]
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E]
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04]
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11]
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11]
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04]
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F]
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E]
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E]
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F]
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E]
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02]
+        '5' => [0x1F, 0x10, 0x10, 0x1E, 0x01, 0x01, 0x1E]
+        '6' => [0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E]
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08]
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E]
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E]
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00]
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C]
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08]
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00]
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00]
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F]
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10]
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00]
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02]
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08]
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E]
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E]
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04]
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02]
+        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08]
+        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        _   => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    }
+}
+
+pub fn Framebuffer.draw_text(mut fb: Framebuffer, x: i32, y: i32, text: str, color: u32, scale: i32) {
+    let sc = if scale < 1 { 1 } else { scale }
+    let cx = x
+    let cy = y
+    let bs = std.bytes.of_str(text)
+    for i in 0..bs.len() {
+        let ch = bs[i]
+        if ch == '\n' {
+            cx = x
+            cy += 9 * sc
+            continue
+        }
+        let rows = glyph_rows(ch)
+        for r in 0..7u64 {
+            let bits = rows[r]
+            for c in 0..5i32 {
+                let mask: u8 = (1 << (4 - c)).to_u8()
+                if (bits & mask) != 0 {
+                    fb.fill_rect(cx + c * sc, cy + r.to_i32() * sc, sc, sc, color)
+                }
+            }
+        }
+        cx += 6 * sc
+    }
+}
+
+/// Encode the framebuffer as a binary `P6` PPM image for headless testing & inspection.
+pub fn Framebuffer.to_ppm_bytes(fb: Framebuffer) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32 + fb.pixels.len() * 3)
+    out.push_str("P6\n${fb.width} ${fb.height}\n255\n")
+    for i in 0..fb.pixels.len() {
+        let p = fb.pixels[i]
+        out.push_byte(((p >> 16) & 0xFF).to_u8()) // R
+        out.push_byte(((p >> 8) & 0xFF).to_u8())  // G
+        out.push_byte((p & 0xFF).to_u8())         // B
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Framebuffer.write_ppm(fb: Framebuffer, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = fb.to_ppm_bytes()
+    std.sys.Fs.write(path, bytes)?
+}

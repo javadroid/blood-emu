@@ -1,0 +1,219 @@
+namespace dex
+
+/// Parsed DEX string/type/proto/field/method metadata and `code_item` bytecode.
+pub struct DexMethodRef {
+    pub class_desc: str
+    pub name: str
+    pub code_offset: u32
+}
+
+pub struct DexHeader {
+    pub version: str
+    pub file_size: u32
+    pub string_ids_size: u32
+    pub string_ids_off: u32
+    pub type_ids_size: u32
+    pub type_ids_off: u32
+    pub proto_ids_size: u32
+    pub proto_ids_off: u32
+    pub field_ids_size: u32
+    pub field_ids_off: u32
+    pub method_ids_size: u32
+    pub method_ids_off: u32
+    pub class_defs_size: u32
+    pub class_defs_off: u32
+}
+
+pub struct DexFile {
+    pub header: DexHeader
+    pub strings: Vec<str>
+    pub types: Vec<str>
+    pub methods: Vec<DexMethodRef>
+    pub raw: Vec<u8>
+}
+
+pub fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+pub fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() |
+    (b[off + 1].to_u32() << 8) |
+    (b[off + 2].to_u32() << 16) |
+    (b[off + 3].to_u32() << 24)
+}
+
+/// Decode an unsigned LEB128 integer starting at `pos`, returning `(value, next_pos)`.
+pub fn read_uleb128(b: [u8], start: u64) -> (u32, u64) fails { arch.VmmError } {
+    let result: u32 = 0
+    let shift: u32 = 0
+    let pos = start
+    loop {
+        if pos >= b.len() {
+            fail arch.VmmError.new("truncated ULEB128 at ${pos}")
+        }
+        let byte = b[pos]
+        pos += 1
+        result |= (byte & 0x7F).to_u32() << shift
+        if (byte & 0x80) == 0 {
+            return (result, pos)
+        }
+        shift += 7
+        if shift >= 35 {
+            fail arch.VmmError.new("ULEB128 overflow at ${pos}")
+        }
+    }
+    (0, pos)
+}
+
+priv fn read_mutf8_string(b: [u8], data_off: u64) -> str fails { arch.VmmError } {
+    let (_utf16_len, start) = read_uleb128(b, data_off)?
+    let out = std.bytes.Bytes.new()
+    let pos = start
+    while pos < b.len() && b[pos] != 0 {
+        out.push_byte(b[pos])
+        pos += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Parse a binary Android DEX (`dex\n035\0` .. `dex\n040\0`) buffer.
+pub fn parse_dex(raw: [u8]) -> DexFile fails { arch.VmmError } {
+    if raw.len() < 112 {
+        fail arch.VmmError.new("DEX buffer too small (${raw.len()} bytes)")
+    }
+    if raw[0] != 'd' || raw[1] != 'e' || raw[2] != 'x' || raw[3] != '\n' || raw[7] != 0 {
+        fail arch.VmmError.new("invalid DEX magic")
+    }
+    let ver_bytes = [raw[4], raw[5], raw[6]]
+    let ver_str = std.text.from_utf8_slice(ver_bytes[0..3]) ?? "035"
+
+    let hdr = DexHeader {
+        version: ver_str
+        file_size: read_u32_le(raw, 32)
+        string_ids_size: read_u32_le(raw, 56)
+        string_ids_off: read_u32_le(raw, 60)
+        type_ids_size: read_u32_le(raw, 64)
+        type_ids_off: read_u32_le(raw, 68)
+        proto_ids_size: read_u32_le(raw, 72)
+        proto_ids_off: read_u32_le(raw, 76)
+        field_ids_size: read_u32_le(raw, 80)
+        field_ids_off: read_u32_le(raw, 84)
+        method_ids_size: read_u32_le(raw, 88)
+        method_ids_off: read_u32_le(raw, 92)
+        class_defs_size: read_u32_le(raw, 96)
+        class_defs_off: read_u32_le(raw, 100)
+    }
+
+    let strings: Vec<str> = []
+    for i in 0..hdr.string_ids_size.to_u64() {
+        let entry_off = hdr.string_ids_off.to_u64() + i * 4
+        if entry_off + 4 > raw.len() { break }
+        let str_data_off = read_u32_le(raw, entry_off).to_u64()
+        strings.push(read_mutf8_string(raw, str_data_off)?)
+    }
+
+    let types: Vec<str> = []
+    for i in 0..hdr.type_ids_size.to_u64() {
+        let entry_off = hdr.type_ids_off.to_u64() + i * 4
+        if entry_off + 4 > raw.len() { break }
+        let str_idx = read_u32_le(raw, entry_off).to_u64()
+        let desc = if str_idx < strings.len() { strings[str_idx].clone() } else { "" }
+        types.push(desc)
+    }
+
+    let methods: Vec<DexMethodRef> = []
+    for i in 0..hdr.method_ids_size.to_u64() {
+        let entry_off = hdr.method_ids_off.to_u64() + i * 8
+        if entry_off + 8 > raw.len() { break }
+        let class_idx = read_u16_le(raw, entry_off).to_u64()
+        let name_idx = read_u32_le(raw, entry_off + 4).to_u64()
+        let cdesc = if class_idx < types.len() { types[class_idx].clone() } else { "" }
+        let mname = if name_idx < strings.len() { strings[name_idx].clone() } else { "" }
+        methods.push(DexMethodRef { class_desc: cdesc, name: mname, code_offset: 0 })
+    }
+
+    // Bind `code_off` from `class_data_item` for defined methods
+    for c in 0..hdr.class_defs_size.to_u64() {
+        let cd_off = hdr.class_defs_off.to_u64() + c * 32
+        if cd_off + 32 > raw.len() { break }
+        let class_data_off = read_u32_le(raw, cd_off + 24).to_u64()
+        if class_data_off == 0 || class_data_off >= raw.len() { continue }
+
+        let (static_fields, p1) = read_uleb128(raw, class_data_off)?
+        let (inst_fields, p2) = read_uleb128(raw, p1)?
+        let (direct_methods, p3) = read_uleb128(raw, p2)?
+        let (virtual_methods, p4) = read_uleb128(raw, p3)?
+        let pos = p4
+
+        // Skip encoded fields
+        for _sf in 0..static_fields {
+            let (_, np1) = read_uleb128(raw, pos)?
+            let (_, np2) = read_uleb128(raw, np1)?
+            pos = np2
+        }
+        for _ifd in 0..inst_fields {
+            let (_, np1) = read_uleb128(raw, pos)?
+            let (_, np2) = read_uleb128(raw, np1)?
+            pos = np2
+        }
+
+        let mid: u64 = 0
+        for _dm in 0..direct_methods {
+            let (diff, np1) = read_uleb128(raw, pos)?
+            let (_flags, np2) = read_uleb128(raw, np1)?
+            let (code_off, np3) = read_uleb128(raw, np2)?
+            mid += diff.to_u64()
+            if mid < methods.len() {
+                methods[mid].code_offset = code_off
+            }
+            pos = np3
+        }
+        let vmid: u64 = 0
+        for _vm in 0..virtual_methods {
+            let (diff, np1) = read_uleb128(raw, pos)?
+            let (_flags, np2) = read_uleb128(raw, np1)?
+            let (code_off, np3) = read_uleb128(raw, np2)?
+            vmid += diff.to_u64()
+            if vmid < methods.len() {
+                methods[vmid].code_offset = code_off
+            }
+            pos = np3
+        }
+    }
+
+    let owned = Vec.with_capacity<u8>(raw.len())
+    for i in 0..raw.len() {
+        owned.push(raw[i])
+    }
+    DexFile { header: hdr, strings, types, methods, raw: owned }
+}
+
+/// Find a method's index in `DexFile` by `(class_desc, name)`.
+pub fn DexFile.find_method(d: DexFile, class_desc: str, name: str) -> Option<u64> {
+    for i in 0..d.methods.len() {
+        if d.methods[i].class_desc == class_desc && d.methods[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Extract 16-bit Dalvik instruction code units from a `code_item` offset.
+pub fn DexFile.read_code_units(d: DexFile, code_off: u32) -> (u16, Vec<u16>) fails { arch.VmmError } {
+    let off = code_off.to_u64()
+    if off == 0 || off + 16 > d.raw.len() {
+        fail arch.VmmError.new("invalid code_item offset ${code_off}")
+    }
+    let regs = read_u16_le(d.raw.view_of(), off)
+    let insns_size = read_u32_le(d.raw.view_of(), off + 12).to_u64()
+    let insns_base = off + 16
+    if insns_base + insns_size * 2 > d.raw.len() {
+        fail arch.VmmError.new("truncated code_item instructions at ${code_off}")
+    }
+    let units = Vec.with_capacity<u16>(insns_size)
+    for i in 0..insns_size {
+        units.push(read_u16_le(d.raw.view_of(), insns_base + i * 2))
+    }
+    (regs, units)
+}

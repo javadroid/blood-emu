@@ -1,0 +1,127 @@
+namespace virtio
+
+priv fn setup_queue(mut t: MmioTransport, q_idx: u32, desc: u64, avail: u64, used: u64) {
+    t.write_reg(MMIO_QUEUE_SEL, q_idx)
+    t.write_reg(MMIO_QUEUE_NUM, 8)
+    t.write_reg(MMIO_QUEUE_DESC_LOW, desc.to_u32())
+    t.write_reg(MMIO_QUEUE_AVAIL_LOW, avail.to_u32())
+    t.write_reg(MMIO_QUEUE_USED_LOW, used.to_u32())
+    t.write_reg(MMIO_QUEUE_READY, 1)
+}
+
+priv fn write_desc(mut mem: vmm.GuestMemory, desc_base: u64, idx: u64, addr: u64, len: u32, flags: u16, next: u16) fails { arch.VmmError } {
+    let off = desc_base + idx * 16
+    mem.write_u64_owned(off, addr)?
+    mem.write_u32_owned(off + 8, len)?
+    mem.write_u16_owned(off + 12, flags)?
+    mem.write_u16_owned(off + 14, next)?
+}
+
+test "VirtioMmioTransport exposes magic, version 2, device ID, and IRQ ack" {
+    let t = MmioTransport.new(DEV_BLK, 0, 1, 64, 8)
+    assert t.read_reg(MMIO_MAGIC) == VIRTIO_MAGIC
+    assert t.read_reg(MMIO_VERSION) == VIRTIO_VERSION_V2
+    assert t.read_reg(MMIO_DEVICE_ID) == DEV_BLK
+    t.raise_irq()
+    assert t.read_reg(MMIO_INTERRUPT_STATUS) == 1
+    t.write_reg(MMIO_INTERRUPT_ACK, 1)
+    assert t.read_reg(MMIO_INTERRUPT_STATUS) == 0
+}
+
+test "VirtioBlk reads and writes through CoW overlay without modifying base image" {
+    let base = Vec.filled<u8>(4096, 0x11)
+    let store = img.CowBlockStore.from_bytes(base.view_of(), 4096)
+    let blk = VirtioBlk.new(move store, "blood-system")
+    let mem = vmm.GuestMemory.owned(65536)
+
+    let desc: u64 = 0x1000
+    let avail: u64 = 0x2000
+    let used: u64 = 0x3000
+    setup_queue(mut blk.transport, 0, desc, avail, used)
+
+    // Write sector 0 with 0xAB bytes
+    mem.write_u32_owned(0x4000, BLK_T_OUT)?
+    mem.write_u64_owned(0x4008, 0)?
+    let payload = Vec.filled<u8>(512, 0xAB)
+    mem.write_bytes_owned(0x5000, payload.view_of())?
+    mem.write_u8_owned(0x6000, 0xFF)?
+
+    write_desc(mut mem, desc, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1)?
+    write_desc(mut mem, desc, 1, 0x5000, 512, VRING_DESC_F_NEXT, 2)?
+    write_desc(mut mem, desc, 2, 0x6000, 1, VRING_DESC_F_WRITE, 0)?
+    mem.write_u16_owned(avail + 4, 0)?
+    mem.write_u16_owned(avail + 2, 1)?
+
+    let count = blk.process_queue_owned(mut mem)?
+    assert count == 1
+    assert mem.read_u8_owned(0x6000)? == BLK_S_OK
+    // Base slice remains untouched; CoW overlay holds dirty block!
+    assert blk.store.base_data[0] == 0x11
+    assert blk.store.dirty_blocks.len() == 1
+    let verify = blk.store.read_range(0, 4)
+    assert verify[0] == 0xAB
+}
+
+test "VirtioInput delivers touch evdev packets to guest virtqueue" {
+    let dev = VirtioInput.new()
+    let mem = vmm.GuestMemory.owned(65536)
+    setup_queue(mut dev.transport, 0, 0x1000, 0x2000, 0x3000)
+    write_desc(mut mem, 0x1000, 0, 0x4000, 8, VRING_DESC_F_WRITE, 0)?
+    mem.write_u16_owned(0x2004, 0)?
+    mem.write_u16_owned(0x2002, 1)?
+
+    dev.enqueue(.KeyDown(.Home))
+    let sent = dev.flush_events_owned(mut mem)?
+    assert sent == 1
+    assert mem.read_u16_owned(0x4000)? == display.EV_KEY
+    assert mem.read_u16_owned(0x4002)? == display.KEY_HOME
+    assert mem.read_u32_owned(0x4004)? == 1
+}
+
+test "VirtioGpu 2D creates resource, transfers backing pixels, and flushes to Framebuffer" {
+    let gpu = VirtioGpu.new(4, 4)
+    let fb = display.Framebuffer.new(4, 4, 0)
+    let mem = vmm.GuestMemory.owned(65536)
+    setup_queue(mut gpu.transport, 0, 0x1000, 0x2000, 0x3000)
+
+    // Guest backing pixel buffer (1 pixel at (0,0) = RGBA 0xFF,0x00,0x80,0xFF)
+    let px = [0xFFu8, 0x00u8, 0x80u8, 0xFFu8]
+    mem.write_bytes_owned(0x8000, px[0..4])?
+
+    // Cmd 0: RESOURCE_CREATE_2D id=1, 1x1
+    mem.write_u32_owned(0x4000, GPU_CMD_RESOURCE_CREATE_2D)?
+    mem.write_u32_owned(0x4018, 1)?
+    mem.write_u32_owned(0x4020, 1)?
+    mem.write_u32_owned(0x4024, 1)?
+    write_desc(mut mem, 0x1000, 0, 0x4000, 40, VRING_DESC_F_NEXT, 1)?
+    write_desc(mut mem, 0x1000, 1, 0x5000, 24, VRING_DESC_F_WRITE, 0)?
+    mem.write_u16_owned(0x2004, 0)?
+    mem.write_u16_owned(0x2002, 1)?
+    assert gpu.process_ctrl_owned(mut mem, mut fb)? == 1
+    assert mem.read_u32_owned(0x5000)? == GPU_RESP_OK_NODATA
+
+    // Cmd 1: ATTACH_BACKING id=1 -> 0x8000 len 4
+    mem.write_u32_owned(0x4000, GPU_CMD_RESOURCE_ATTACH_BACKING)?
+    mem.write_u32_owned(0x4018, 1)?
+    mem.write_u64_owned(0x4020, 0x8000)?
+    mem.write_u32_owned(0x4028, 4)?
+    mem.write_u16_owned(0x2006, 0)?
+    mem.write_u16_owned(0x2002, 2)?
+    assert gpu.process_ctrl_owned(mut mem, mut fb)? == 1
+
+    // Cmd 2: TRANSFER_TO_HOST_2D id=1
+    mem.write_u32_owned(0x4000, GPU_CMD_TRANSFER_TO_HOST_2D)?
+    mem.write_u32_owned(0x4030, 1)?
+    mem.write_u16_owned(0x2008, 0)?
+    mem.write_u16_owned(0x2002, 3)?
+    assert gpu.process_ctrl_owned(mut mem, mut fb)? == 1
+
+    // Cmd 3: RESOURCE_FLUSH id=1
+    mem.write_u32_owned(0x4000, GPU_CMD_RESOURCE_FLUSH)?
+    mem.write_u32_owned(0x4028, 1)?
+    mem.write_u16_owned(0x200A, 0)?
+    mem.write_u16_owned(0x2002, 4)?
+    assert gpu.process_ctrl_owned(mut mem, mut fb)? == 1
+    assert fb.get_pixel(0, 0) == 0xFFFF_0080
+    assert gpu.flush_count == 1
+}

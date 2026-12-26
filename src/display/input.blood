@@ -1,0 +1,146 @@
+namespace display
+
+// Linux evdev event types & codes used by Android `virtio-input`.
+pub const EV_SYN: u16 = 0x00
+pub const EV_KEY: u16 = 0x01
+pub const EV_ABS: u16 = 0x03
+
+pub const SYN_REPORT: u16 = 0
+pub const BTN_TOUCH: u16 = 0x14A
+pub const KEY_BACK: u16 = 158
+pub const KEY_HOME: u16 = 102
+pub const KEY_POWER: u16 = 116
+pub const KEY_VOLUMEUP: u16 = 115
+pub const KEY_VOLUMEDOWN: u16 = 114
+pub const KEY_APPSELECT: u16 = 580
+pub const KEY_ENTER: u16 = 28
+pub const KEY_BACKSPACE: u16 = 14
+
+pub const ABS_MT_SLOT: u16 = 0x2F
+pub const ABS_MT_POSITION_X: u16 = 0x35
+pub const ABS_MT_POSITION_Y: u16 = 0x36
+pub const ABS_MT_TRACKING_ID: u16 = 0x39
+
+/// Logical Android hardware keys.
+@derive(Copy, Eq)
+pub enum AndroidKey {
+    Back
+    Home
+    AppSwitch
+    Power
+    VolUp
+    VolDown
+    Enter
+    Backspace
+    Char(u8)
+}
+
+/// High-level input event produced by the Win32 display window or test harness.
+@derive(Copy, Eq)
+pub enum InputEvent {
+    TouchDown { x: i32, y: i32 }
+    TouchMove { x: i32, y: i32 }
+    TouchUp { x: i32, y: i32 }
+    KeyDown(AndroidKey)
+    KeyUp(AndroidKey)
+    Quit
+}
+
+/// 8-byte Linux `virtio_input_event` payload (`type`, `code`, `value`).
+@derive(Copy, Eq)
+pub struct EvdevPacket {
+    pub kind: u16
+    pub code: u16
+    pub value: i32
+}
+
+pub fn android_key_to_evdev(k: AndroidKey) -> u16 {
+    match k {
+        .Back => KEY_BACK
+        .Home => KEY_HOME
+        .AppSwitch => KEY_APPSELECT
+        .Power => KEY_POWER
+        .VolUp => KEY_VOLUMEUP
+        .VolDown => KEY_VOLUMEDOWN
+        .Enter => KEY_ENTER
+        .Backspace => KEY_BACKSPACE
+        .Char(c) => c.to_u16()
+    }
+}
+
+/// Map a Windows virtual-key code (`VK_*`) to an `AndroidKey`.
+pub fn vk_to_android_key(vk: u32) -> AndroidKey {
+    if vk == 0x1B { return .Back }      // VK_ESCAPE
+    if vk == 0x24 { return .Home }      // VK_HOME
+    if vk == 0x70 { return .VolDown }   // VK_F1
+    if vk == 0x71 { return .VolUp }     // VK_F2
+    if vk == 0x72 { return .AppSwitch } // VK_F3
+    if vk == 0x73 { return .Power }     // VK_F4
+    if vk == 0x0D { return .Enter }     // VK_RETURN
+    if vk == 0x08 { return .Backspace } // VK_BACK
+    .Char((vk & 0xFF).to_u8())
+}
+
+/// Convert a high-level `InputEvent` into Linux `evdev` packets for `virtio-input`.
+pub fn to_evdev_packets(ev: InputEvent) -> Vec<EvdevPacket> {
+    let out: Vec<EvdevPacket> = []
+    match ev {
+        .TouchDown { x, y } => {
+            out.push(EvdevPacket { kind: EV_ABS, code: ABS_MT_SLOT, value: 0 })
+            out.push(EvdevPacket { kind: EV_ABS, code: ABS_MT_TRACKING_ID, value: 1 })
+            out.push(EvdevPacket { kind: EV_ABS, code: ABS_MT_POSITION_X, value: x })
+            out.push(EvdevPacket { kind: EV_ABS, code: ABS_MT_POSITION_Y, value: y })
+            out.push(EvdevPacket { kind: EV_KEY, code: BTN_TOUCH, value: 1 })
+            out.push(EvdevPacket { kind: EV_SYN, code: SYN_REPORT, value: 0 })
+        }
+        .TouchMove { x, y } => {
+            out.push(EvdevPacket { kind: EV_ABS, code: ABS_MT_POSITION_X, value: x })
+            out.push(EvdevPacket { kind: EV_ABS, code: ABS_MT_POSITION_Y, value: y })
+            out.push(EvdevPacket { kind: EV_SYN, code: SYN_REPORT, value: 0 })
+        }
+        .TouchUp { .. } => {
+            out.push(EvdevPacket { kind: EV_ABS, code: ABS_MT_TRACKING_ID, value: -1 })
+            out.push(EvdevPacket { kind: EV_KEY, code: BTN_TOUCH, value: 0 })
+            out.push(EvdevPacket { kind: EV_SYN, code: SYN_REPORT, value: 0 })
+        }
+        .KeyDown(k) => {
+            out.push(EvdevPacket { kind: EV_KEY, code: android_key_to_evdev(k), value: 1 })
+            out.push(EvdevPacket { kind: EV_SYN, code: SYN_REPORT, value: 0 })
+        }
+        .KeyUp(k) => {
+            out.push(EvdevPacket { kind: EV_KEY, code: android_key_to_evdev(k), value: 0 })
+            out.push(EvdevPacket { kind: EV_SYN, code: SYN_REPORT, value: 0 })
+        }
+        .Quit => ()
+    }
+    out
+}
+
+/// FIFO queue holding `EvdevPacket`s awaiting guest pickup.
+pub struct InputQueue {
+    pub packets: Vec<EvdevPacket> = []
+}
+
+pub fn InputQueue.new() -> InputQueue {
+    InputQueue {}
+}
+
+pub fn InputQueue.push_event(mut q: InputQueue, ev: InputEvent) {
+    let pkts = to_evdev_packets(ev)
+    for i in 0..pkts.len() {
+        q.packets.push(pkts[i])
+    }
+}
+
+pub fn InputQueue.pop_packet(mut q: InputQueue) -> Option<EvdevPacket> {
+    if q.packets.is_empty() { return .None }
+    let p = q.packets[0]
+    let _ = q.packets.remove(0) catch {
+        std.NotFound { .. } => return .None
+    }
+    .Some(p)
+}
+
+pub fn InputQueue.len(q: InputQueue) -> u64 {
+    q.packets.len()
+}

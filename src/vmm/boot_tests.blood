@@ -1,0 +1,64 @@
+namespace vmm
+
+@overflow(wrap)
+priv fn sum_bytes(bs: [u8]) -> u8 {
+    let s: u8 = 0
+    for i in 0..bs.len() {
+        s += bs[i]
+    }
+    s
+}
+
+test "parse_bzimage_header accepts valid 64-bit bzImage" {
+    let img = Vec.filled<u8>(0x4400, 0)
+    img[0x1F1] = 31
+    img[0x1FE] = 0x55
+    img[0x1FF] = 0xAA
+    img[0x202] = 'H'; img[0x203] = 'd'; img[0x204] = 'r'; img[0x205] = 'S'
+    img[0x206] = 0x0F; img[0x207] = 0x02 // proto 0x020F
+    img[0x236] = 0x23; img[0x237] = 0x00 // XLF_KERNEL_64
+    img[0x25A] = 0x00; img[0x25B] = 0x01 // pref_addr = 0x1000000
+
+    let hdr = parse_bzimage_header(img.view_of())?
+    assert hdr.setup_sects == 31
+    assert hdr.payload_offset == 0x4000
+    assert hdr.boot_protocol == 0x020F
+    assert (hdr.xloadflags & XLF_KERNEL_64) != 0
+    assert hdr.pref_addr == 0x1000000
+}
+
+test "build_identity_page_tables maps 4 GiB with 2 MiB huge pages" {
+    let (pml4, pdpt, pds) = build_identity_page_tables()
+    assert pml4.len() == 4096
+    assert pdpt.len() == 4096
+    assert pds.len() == 16384
+    // PML4[0] points to PDPT | 0x03
+    assert pml4[0] == 0x03
+    assert pml4[1] == 0xA0
+    // First PDE in PD0 is GPA 0 | 0x83
+    assert pds[0] == 0x83
+    assert pds[1] == 0x00
+    // Second PDE in PD0 is 0x200000 | 0x83
+    assert pds[8] == 0x83
+    assert pds[10] == 0x20
+}
+
+test "build_acpi_tables produces valid zero checksums" {
+    let (rsdp, rsdt, madt) = build_acpi_tables()
+    assert rsdp.len() == 20
+    assert sum_bytes(rsdp.view_of()) == 0
+    assert sum_bytes(rsdt.view_of()) == 0
+    assert sum_bytes(madt.view_of()) == 0
+    assert madt[0] == 'A' && madt[1] == 'P' && madt[2] == 'I' && madt[3] == 'C'
+}
+
+test "build_boot_params sets loader, ramdisk, cmdline, and e820" {
+    let fake_k = Vec.filled<u8>(0x300, 0)
+    fake_k[0x202] = 'H'; fake_k[0x203] = 'd'; fake_k[0x204] = 'r'; fake_k[0x205] = 'S'
+    let e820 = build_e820_map(512 * 1024 * 1024)
+    let zp = build_boot_params(fake_k.view_of(), RAMDISK_ADDR, 4096, CMDLINE_ADDR, 12, e820.view_of())
+    assert zp[TYPE_OF_LOADER_OFF] == 0xFF
+    assert (zp[LOADFLAGS_OFF] & LOADFLAG_CAN_USE_HEAP) != 0
+    assert zp[E820_COUNT_OFF] == 3
+    assert zp[0x202] == 'H'
+}

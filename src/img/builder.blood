@@ -1,0 +1,281 @@
+namespace img
+
+/// Report returned by `build_blood_image_bundle`.
+pub struct BuildImageReport {
+    pub out_dir: str
+    pub guest_bytes: u64
+    pub sparse_file_bytes: u64
+    pub sparse_logical_bytes: u64
+    pub dex_bytes: u64
+    pub apk_bytes: u64
+    pub build_prop_bytes: u64
+}
+
+priv fn push_u16(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+}
+
+priv fn push_u32(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+    v.push(((x >> 16) & 0xFF).to_u8())
+    v.push(((x >> 24) & 0xFF).to_u8())
+}
+
+priv fn push_str_bytes(mut v: Vec<u8>, s: str) {
+    let bs = std.bytes.of_str(s)
+    for i in 0..bs.len() { v.push(bs[i]) }
+}
+
+priv fn emit_com1_str(mut code: Vec<u8>, text: str) {
+    let bs = std.bytes.of_str(text)
+    for i in 0..bs.len() {
+        code.push(0xB0) // mov al, imm8
+        code.push(bs[i])
+        code.push(0xEE) // out dx, al
+    }
+}
+
+priv fn emit_com1_eax4(mut code: Vec<u8>) {
+    // Print all 4 little-endian ASCII bytes in EAX to port DX (0x3F8)
+    for _i in 0..4 {
+        code.push(0xEE) // out dx, al
+        code.push(0xC1) // shr eax, 8
+        code.push(0xE8)
+        code.push(0x08)
+    }
+}
+
+/// Emit a genuine 64-bit bare-metal x86-64 guest OS binary (loaded at GPA `0x10000`)
+/// that probes CPUID leaf `0x40000000` ("BloodVMM") and reads VirtIO-MMIO slot 0 magic
+/// at `0xD000_0000` ("virt") directly from our live WHPX VMM, prints over COM1, and halts.
+pub fn build_blood_guest_os() -> Vec<u8> {
+    let code: Vec<u8> = []
+    // mov edx, 0x3F8 (COM1)
+    code.push(0xBA); code.push(0xF8); code.push(0x03); code.push(0x00); code.push(0x00)
+
+    // Probe CPUID hypervisor vendor leaf 0x40000000 -> EBX="Bloo", ECX="dVMM"
+    emit_com1_str(mut code, "HV: ")
+    code.push(0xB8); code.push(0x00); code.push(0x00); code.push(0x00); code.push(0x40) // mov eax, 0x40000000
+    code.push(0x0F); code.push(0xA2) // cpuid (note: clobbers EDX!)
+    // Reload COM1 port DX = 0x3F8 after CPUID clobbered EDX
+    code.push(0xBA); code.push(0xF8); code.push(0x03); code.push(0x00); code.push(0x00)
+    code.push(0x89); code.push(0xD8) // mov eax, ebx
+    emit_com1_eax4(mut code)
+    code.push(0x89); code.push(0xC8) // mov eax, ecx
+    emit_com1_eax4(mut code)
+    emit_com1_str(mut code, "\n")
+
+    // Probe live VirtIO-MMIO magic at 0xD000_0000 -> 0x74726976 ("virt")
+    emit_com1_str(mut code, "VIRTIO-MMIO: ")
+    code.push(0x41); code.push(0xB8) // mov r8d, 0xD0000000
+    code.push(0x00); code.push(0x00); code.push(0x00); code.push(0xD0)
+    code.push(0x41); code.push(0x8B); code.push(0x00) // mov eax, [r8]
+    emit_com1_eax4(mut code)
+    emit_com1_str(mut code, "\n")
+
+    emit_com1_str(mut code, "BLOOD GUEST OS: BOOT OK\n")
+    code.push(0xF4) // hlt
+    code
+}
+
+/// Build the default `build.prop` text for the from-scratch Blood Android image bundle.
+pub fn build_blood_build_prop() -> str {
+    "ro.build.version.release=14\nro.build.version.sdk=34\nro.product.cpu.abi=x86_64\nro.product.system.model=blood_gphone64_x86_64\nro.build.display.id=BLOOD-EMU-14.0-DEV\nro.blood.emulator=1\n"
+}
+
+/// Build a valid Android Sparse Image (`0xED26FF3A`) with RAW, FILL, and DONT_CARE chunks.
+/// Logical size: 64 blocks * 4096 bytes = 256 KiB; compressed file size: ~4.1 KiB!
+pub fn build_blood_sparse_system_image(build_prop: str) -> Vec<u8> {
+    let blk_sz: u32 = 4096
+    let total_blks: u32 = 64
+    let raw: Vec<u8> = []
+
+    // 28-byte sparse_header_t
+    push_u32(mut raw, SPARSE_MAGIC)
+    push_u16(mut raw, 1) // major
+    push_u16(mut raw, 0) // minor
+    push_u16(mut raw, 28) // file_hdr_sz
+    push_u16(mut raw, 12) // chunk_hdr_sz
+    push_u32(mut raw, blk_sz)
+    push_u32(mut raw, total_blks)
+    push_u32(mut raw, 3) // total_chunks
+    push_u32(mut raw, 0) // checksum
+
+    // Chunk 0: RAW (1 block containing signature + build.prop)
+    push_u16(mut raw, CHUNK_RAW)
+    push_u16(mut raw, 0)
+    push_u32(mut raw, 1)
+    push_u32(mut raw, 12 + blk_sz)
+    let block0 = Vec.filled<u8>(blk_sz.to_u64(), 0)
+    let sig = std.bytes.of_str("BLOOD_ANDROID_SYS_V1\n")
+    for i in 0..sig.len() { block0[i] = sig[i] }
+    let bp = std.bytes.of_str(build_prop)
+    let max_bp = if bp.len() < (blk_sz.to_u64() - sig.len()) { bp.len() } else { blk_sz.to_u64() - sig.len() }
+    for i in 0..max_bp { block0[sig.len() + i] = bp[i] }
+    for i in 0..block0.len() { raw.push(block0[i]) }
+
+    // Chunk 1: FILL (3 blocks filled with 0x5A5A5A5A marker)
+    push_u16(mut raw, CHUNK_FILL)
+    push_u16(mut raw, 0)
+    push_u32(mut raw, 3)
+    push_u32(mut raw, 12 + 4)
+    push_u32(mut raw, 0x5A5A_5A5A)
+
+    // Chunk 2: DONT_CARE (60 unallocated sparse blocks)
+    push_u16(mut raw, CHUNK_DONT_CARE)
+    push_u16(mut raw, 0)
+    push_u32(mut raw, 60)
+    push_u32(mut raw, 12)
+
+    raw
+}
+
+@overflow(wrap)
+priv fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFF
+    for i in 0..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _b in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// Build a valid stored (method 0) ZIP `.apk` archive containing `classes.dex` and `AndroidManifest.xml`.
+pub fn build_stored_apk(classes_dex: [u8], manifest_text: str) -> Vec<u8> {
+    let zip: Vec<u8> = []
+    let manifest_bytes = std.bytes.of_str(manifest_text)
+
+    let name0 = "classes.dex"
+    let name1 = "AndroidManifest.xml"
+    let crc0 = crc32_ieee(classes_dex)
+    let crc1 = crc32_ieee(manifest_bytes.view_of())
+
+    // Local file header 0: classes.dex
+    let lfh0_off: u32 = 0
+    push_u32(mut zip, 0x0403_4B50)
+    push_u16(mut zip, 20) // version needed
+    push_u16(mut zip, 0)  // flags
+    push_u16(mut zip, 0)  // method = stored
+    push_u16(mut zip, 0); push_u16(mut zip, 0) // time/date
+    push_u32(mut zip, crc0)
+    push_u32(mut zip, classes_dex.len().to_u32())
+    push_u32(mut zip, classes_dex.len().to_u32())
+    push_u16(mut zip, name0.len().to_u16())
+    push_u16(mut zip, 0) // extra len
+    push_str_bytes(mut zip, name0)
+    for i in 0..classes_dex.len() { zip.push(classes_dex[i]) }
+
+    // Local file header 1: AndroidManifest.xml
+    let lfh1_off = zip.len().to_u32()
+    push_u32(mut zip, 0x0403_4B50)
+    push_u16(mut zip, 20)
+    push_u16(mut zip, 0)
+    push_u16(mut zip, 0)
+    push_u16(mut zip, 0); push_u16(mut zip, 0)
+    push_u32(mut zip, crc1)
+    push_u32(mut zip, manifest_bytes.len().to_u32())
+    push_u32(mut zip, manifest_bytes.len().to_u32())
+    push_u16(mut zip, name1.len().to_u16())
+    push_u16(mut zip, 0)
+    push_str_bytes(mut zip, name1)
+    for i in 0..manifest_bytes.len() { zip.push(manifest_bytes[i]) }
+
+    // Central directory
+    let cd_off = zip.len().to_u32()
+
+    // CD entry 0
+    push_u32(mut zip, 0x0201_4B50)
+    push_u16(mut zip, 20); push_u16(mut zip, 20)
+    push_u16(mut zip, 0); push_u16(mut zip, 0)
+    push_u16(mut zip, 0); push_u16(mut zip, 0)
+    push_u32(mut zip, crc0)
+    push_u32(mut zip, classes_dex.len().to_u32())
+    push_u32(mut zip, classes_dex.len().to_u32())
+    push_u16(mut zip, name0.len().to_u16())
+    push_u16(mut zip, 0); push_u16(mut zip, 0)
+    push_u16(mut zip, 0); push_u16(mut zip, 0)
+    push_u32(mut zip, 0)
+    push_u32(mut zip, lfh0_off)
+    push_str_bytes(mut zip, name0)
+
+    // CD entry 1
+    push_u32(mut zip, 0x0201_4B50)
+    push_u16(mut zip, 20); push_u16(mut zip, 20)
+    push_u16(mut zip, 0); push_u16(mut zip, 0)
+    push_u16(mut zip, 0); push_u16(mut zip, 0)
+    push_u32(mut zip, crc1)
+    push_u32(mut zip, manifest_bytes.len().to_u32())
+    push_u32(mut zip, manifest_bytes.len().to_u32())
+    push_u16(mut zip, name1.len().to_u16())
+    push_u16(mut zip, 0); push_u16(mut zip, 0)
+    push_u16(mut zip, 0); push_u16(mut zip, 0)
+    push_u32(mut zip, 0)
+    push_u32(mut zip, lfh1_off)
+    push_str_bytes(mut zip, name1)
+
+    let cd_size = zip.len().to_u32() - cd_off
+
+    // End of Central Directory (EOCD)
+    push_u32(mut zip, 0x0605_4B50)
+    push_u16(mut zip, 0); push_u16(mut zip, 0)
+    push_u16(mut zip, 2); push_u16(mut zip, 2)
+    push_u32(mut zip, cd_size)
+    push_u32(mut zip, cd_off)
+    push_u16(mut zip, 0)
+
+    zip
+}
+
+/// Generate and self-verify a complete from-scratch Blood guest & Android demo image bundle:
+/// `blood-guest.bin`, `blood-system.img` (Android Sparse), `classes.dex`, `blood-demo.apk`, `build.prop`.
+pub fn build_blood_image_bundle(out_dir: str) -> BuildImageReport needs { std.sys.Fs } fails { arch.VmmError } {
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { .. } => fail arch.VmmError.new("failed to create output dir: ${out_dir}")
+    }
+
+    let guest_bin = build_blood_guest_os()
+    let build_prop = build_blood_build_prop()
+    let sparse_img = build_blood_sparse_system_image(build_prop)
+    let dex_bin = dex.build_demo_dex("14", "34", "blood_gphone64_x86_64")
+    let manifest = "<manifest package=\"com.blood.emu\" android:versionName=\"1.0\"><application android:label=\"Blood Demo\"/></manifest>\n"
+    let apk_bin = build_stored_apk(dex_bin.view_of(), manifest)
+
+    // Self-validate before writing
+    let sp = parse_sparse_image(sparse_img.view_of())?
+    let _dx = dex.parse_dex(dex_bin.view_of())?
+
+    let bp_bytes = std.bytes.of_str(build_prop)
+    std.sys.Fs.write(std.path.join(out_dir, "blood-guest.bin"), guest_bin) catch {
+        std.sys.IoError { .. } => fail arch.VmmError.new("failed to write blood-guest.bin")
+    }
+    std.sys.Fs.write(std.path.join(out_dir, "blood-system.img"), sparse_img) catch {
+        std.sys.IoError { .. } => fail arch.VmmError.new("failed to write blood-system.img")
+    }
+    std.sys.Fs.write(std.path.join(out_dir, "classes.dex"), dex_bin) catch {
+        std.sys.IoError { .. } => fail arch.VmmError.new("failed to write classes.dex")
+    }
+    std.sys.Fs.write(std.path.join(out_dir, "blood-demo.apk"), apk_bin) catch {
+        std.sys.IoError { .. } => fail arch.VmmError.new("failed to write blood-demo.apk")
+    }
+    std.sys.Fs.write(std.path.join(out_dir, "build.prop"), bp_bytes) catch {
+        std.sys.IoError { .. } => fail arch.VmmError.new("failed to write build.prop")
+    }
+
+    BuildImageReport {
+        out_dir: out_dir.clone()
+        guest_bytes: guest_bin.len()
+        sparse_file_bytes: sparse_img.len()
+        sparse_logical_bytes: sp.total_bytes
+        dex_bytes: dex_bin.len()
+        apk_bytes: apk_bin.len()
+        build_prop_bytes: bp_bytes.len()
+    }
+}

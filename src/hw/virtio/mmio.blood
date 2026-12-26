@@ -1,0 +1,245 @@
+namespace virtio
+
+// VirtIO-MMIO v2 specification register offsets (4 KiB slot).
+pub const MMIO_MAGIC: u64 = 0x000
+pub const MMIO_VERSION: u64 = 0x004
+pub const MMIO_DEVICE_ID: u64 = 0x008
+pub const MMIO_VENDOR_ID: u64 = 0x00C
+pub const MMIO_DEV_FEATURES: u64 = 0x010
+pub const MMIO_DEV_FEATURES_SEL: u64 = 0x014
+pub const MMIO_DRV_FEATURES: u64 = 0x020
+pub const MMIO_DRV_FEATURES_SEL: u64 = 0x024
+pub const MMIO_QUEUE_SEL: u64 = 0x030
+pub const MMIO_QUEUE_NUM_MAX: u64 = 0x034
+pub const MMIO_QUEUE_NUM: u64 = 0x038
+pub const MMIO_QUEUE_READY: u64 = 0x044
+pub const MMIO_QUEUE_NOTIFY: u64 = 0x050
+pub const MMIO_INTERRUPT_STATUS: u64 = 0x060
+pub const MMIO_INTERRUPT_ACK: u64 = 0x064
+pub const MMIO_STATUS: u64 = 0x070
+pub const MMIO_QUEUE_DESC_LOW: u64 = 0x080
+pub const MMIO_QUEUE_DESC_HIGH: u64 = 0x084
+pub const MMIO_QUEUE_AVAIL_LOW: u64 = 0x090
+pub const MMIO_QUEUE_AVAIL_HIGH: u64 = 0x094
+pub const MMIO_QUEUE_USED_LOW: u64 = 0x0A0
+pub const MMIO_QUEUE_USED_HIGH: u64 = 0x0A4
+pub const MMIO_CONFIG_GENERATION: u64 = 0x0FC
+pub const MMIO_CONFIG_BASE: u64 = 0x100
+
+pub const VIRTIO_MAGIC: u32 = 0x7472_6976 // "virt"
+pub const VIRTIO_VERSION_V2: u32 = 2
+pub const VIRTIO_VENDOR_BLOOD: u32 = 0x424C_4456 // "BLDV"
+
+// VirtIO device IDs.
+pub const DEV_BLK: u32 = 2
+pub const DEV_CONSOLE: u32 = 3
+pub const DEV_GPU: u32 = 16
+pub const DEV_INPUT: u32 = 18
+
+// Split virtqueue descriptor flags.
+pub const VRING_DESC_F_NEXT: u16 = 1
+pub const VRING_DESC_F_WRITE: u16 = 2
+
+// VIRTIO_F_VERSION_1 (bit 32 -> bit 0 of features word 1).
+pub const VIRTIO_F_VERSION_1_HI: u32 = 1
+
+/// State of a single split virtqueue.
+@derive(Copy)
+pub struct VirtQueue {
+    pub num_max: u32
+    pub num: u32 = 0
+    pub ready: bool = false
+    pub desc_addr: u64 = 0
+    pub avail_addr: u64 = 0
+    pub used_addr: u64 = 0
+    pub last_avail_idx: u16 = 0
+}
+
+pub fn VirtQueue.new(num_max: u32) -> VirtQueue {
+    VirtQueue { num_max }
+}
+
+/// Decoded split virtqueue descriptor (16 bytes).
+@derive(Copy)
+pub struct VringDesc {
+    pub addr: u64
+    pub len: u32
+    pub flags: u16
+    pub next: u16
+}
+
+/// Walk a descriptor chain starting at `head_idx` inside an owned `GuestMemory`.
+pub fn read_desc_chain_owned(mem: vmm.GuestMemory, q: VirtQueue, head_idx: u16) -> Vec<VringDesc> fails { arch.VmmError } {
+    let chain: Vec<VringDesc> = []
+    let cur = head_idx
+    let steps: u32 = 0
+    loop {
+        if steps >= q.num_max || q.num == 0 || cur.to_u32() >= q.num {
+            break
+        }
+        let off = q.desc_addr + cur.to_u64() * 16
+        let addr = mem.read_u64_owned(off)?
+        let len = mem.read_u32_owned(off + 8)?
+        let flags = mem.read_u16_owned(off + 12)?
+        let next = mem.read_u16_owned(off + 14)?
+        chain.push(VringDesc { addr, len, flags, next })
+        if (flags & VRING_DESC_F_NEXT) == 0 {
+            break
+        }
+        cur = next
+        steps += 1
+    }
+    chain
+}
+
+/// Pop next available descriptor head index from the split avail ring (owned memory).
+@overflow(wrap)
+pub fn pop_avail_owned(mem: vmm.GuestMemory, mut q: VirtQueue) -> Option<u16> fails { arch.VmmError } {
+    if !q.ready || q.num == 0 { return .None }
+    let avail_idx = mem.read_u16_owned(q.avail_addr + 2)?
+    if avail_idx == q.last_avail_idx {
+        return .None
+    }
+    let ring_slot = (q.last_avail_idx.to_u32() % q.num).to_u64()
+    let head = mem.read_u16_owned(q.avail_addr + 4 + ring_slot * 2)?
+    q.last_avail_idx += 1
+    .Some(head)
+}
+
+/// Push a completed descriptor head + bytes written onto the split used ring (owned memory).
+@overflow(wrap)
+pub fn push_used_owned(mut mem: vmm.GuestMemory, q: VirtQueue, head_idx: u16, written: u32) fails { arch.VmmError } {
+    if !q.ready || q.num == 0 { return }
+    let used_idx = mem.read_u16_owned(q.used_addr + 2)?
+    let slot = (used_idx.to_u32() % q.num).to_u64()
+    let elem_off = q.used_addr + 4 + slot * 8
+    mem.write_u32_owned(elem_off, head_idx.to_u32())?
+    mem.write_u32_owned(elem_off + 4, written)?
+    mem.write_u16_owned(q.used_addr + 2, used_idx + 1)?
+}
+
+/// Common VirtIO-MMIO v2 transport state embedded by each concrete VirtIO device.
+pub struct MmioTransport {
+    pub device_id: u32
+    pub features_lo: u32
+    pub features_hi: u32
+    pub dev_feat_sel: u32 = 0
+    pub drv_feat_lo: u32 = 0
+    pub drv_feat_hi: u32 = 0
+    pub drv_feat_sel: u32 = 0
+    pub queue_sel: u32 = 0
+    pub queues: Vec<VirtQueue>
+    pub int_status: u32 = 0
+    pub status: u32 = 0
+    pub notify_pending: Option<u32> = .None
+    pub config: Vec<u8>
+}
+
+pub fn MmioTransport.new(device_id: u32, features_lo: u32, num_queues: u32, queue_max: u32, config_size: u64) -> MmioTransport {
+    let queues: Vec<VirtQueue> = []
+    for _i in 0..num_queues {
+        queues.push(VirtQueue.new(queue_max))
+    }
+    MmioTransport {
+        device_id
+        features_lo
+        features_hi: VIRTIO_F_VERSION_1_HI
+        queues
+        config: Vec.filled<u8>(config_size, 0)
+    }
+}
+
+pub fn MmioTransport.raise_irq(mut t: MmioTransport) {
+    t.int_status |= 1
+}
+
+pub fn MmioTransport.read_reg(t: MmioTransport, offset: u64) -> u32 {
+    if offset == MMIO_MAGIC { return VIRTIO_MAGIC }
+    if offset == MMIO_VERSION { return VIRTIO_VERSION_V2 }
+    if offset == MMIO_DEVICE_ID { return t.device_id }
+    if offset == MMIO_VENDOR_ID { return VIRTIO_VENDOR_BLOOD }
+    if offset == MMIO_DEV_FEATURES {
+        return if t.dev_feat_sel == 0 { t.features_lo } else if t.dev_feat_sel == 1 { t.features_hi } else { 0 }
+    }
+    if offset == MMIO_QUEUE_NUM_MAX {
+        let qs = t.queue_sel.to_u64()
+        return if qs < t.queues.len() { t.queues[qs].num_max } else { 0 }
+    }
+    if offset == MMIO_QUEUE_READY {
+        let qs = t.queue_sel.to_u64()
+        return if qs < t.queues.len() && t.queues[qs].ready { 1 } else { 0 }
+    }
+    if offset == MMIO_INTERRUPT_STATUS { return t.int_status }
+    if offset == MMIO_STATUS { return t.status }
+    if offset == MMIO_CONFIG_GENERATION { return 0 }
+    if offset >= MMIO_CONFIG_BASE {
+        let c_off = offset - MMIO_CONFIG_BASE
+        let v: u32 = 0
+        for i in 0..4u64 {
+            if c_off + i < t.config.len() {
+                v |= t.config[c_off + i].to_u32() << (i.to_u32() * 8)
+            }
+        }
+        return v
+    }
+    0
+}
+
+pub fn MmioTransport.write_reg(mut t: MmioTransport, offset: u64, val: u32) {
+    if offset == MMIO_DEV_FEATURES_SEL { t.dev_feat_sel = val; return }
+    if offset == MMIO_DRV_FEATURES {
+        if t.drv_feat_sel == 0 { t.drv_feat_lo = val }
+        else if t.drv_feat_sel == 1 { t.drv_feat_hi = val }
+        return
+    }
+    if offset == MMIO_DRV_FEATURES_SEL { t.drv_feat_sel = val; return }
+    if offset == MMIO_QUEUE_SEL { t.queue_sel = val; return }
+    if offset == MMIO_INTERRUPT_ACK { t.int_status = t.int_status & (0xFFFF_FFFF ^ val); return }
+    if offset == MMIO_STATUS {
+        t.status = val
+        if val == 0 {
+            // Device reset
+            t.int_status = 0
+            t.notify_pending = .None
+            for i in 0..t.queues.len() {
+                t.queues[i].ready = false
+                t.queues[i].num = 0
+                t.queues[i].last_avail_idx = 0
+            }
+        }
+        return
+    }
+    if offset == MMIO_QUEUE_NOTIFY {
+        t.notify_pending = .Some(val)
+        return
+    }
+
+    let qs = t.queue_sel.to_u64()
+    if qs >= t.queues.len() { return }
+    if offset == MMIO_QUEUE_NUM { t.queues[qs].num = val; return }
+    if offset == MMIO_QUEUE_READY { t.queues[qs].ready = val != 0; return }
+    if offset == MMIO_QUEUE_DESC_LOW {
+        t.queues[qs].desc_addr = (t.queues[qs].desc_addr & 0xFFFF_FFFF_0000_0000) | val.to_u64()
+        return
+    }
+    if offset == MMIO_QUEUE_DESC_HIGH {
+        t.queues[qs].desc_addr = (t.queues[qs].desc_addr & 0x0000_0000_FFFF_FFFF) | (val.to_u64() << 32)
+        return
+    }
+    if offset == MMIO_QUEUE_AVAIL_LOW {
+        t.queues[qs].avail_addr = (t.queues[qs].avail_addr & 0xFFFF_FFFF_0000_0000) | val.to_u64()
+        return
+    }
+    if offset == MMIO_QUEUE_AVAIL_HIGH {
+        t.queues[qs].avail_addr = (t.queues[qs].avail_addr & 0x0000_0000_FFFF_FFFF) | (val.to_u64() << 32)
+        return
+    }
+    if offset == MMIO_QUEUE_USED_LOW {
+        t.queues[qs].used_addr = (t.queues[qs].used_addr & 0xFFFF_FFFF_0000_0000) | val.to_u64()
+        return
+    }
+    if offset == MMIO_QUEUE_USED_HIGH {
+        t.queues[qs].used_addr = (t.queues[qs].used_addr & 0x0000_0000_FFFF_FFFF) | (val.to_u64() << 32)
+        return
+    }
+}

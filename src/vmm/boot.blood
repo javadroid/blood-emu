@@ -1,0 +1,351 @@
+namespace vmm
+
+// Fixed x86-64 direct-boot guest physical memory map.
+pub const GDT_ADDR: u64 = 0x0000_0500
+pub const BOOT_PARAMS_ADDR: u64 = 0x0000_7000
+pub const BOOT_STACK_ADDR: u64 = 0x0000_6FF0
+pub const PML4_ADDR: u64 = 0x0000_9000
+pub const PDPT_ADDR: u64 = 0x0000_A000
+pub const PD_BASE_ADDR: u64 = 0x0000_B000
+pub const CMDLINE_ADDR: u64 = 0x0002_0000
+pub const ACPI_RSDP_ADDR: u64 = 0x000E_0000
+pub const ACPI_RSDT_ADDR: u64 = 0x000E_0100
+pub const ACPI_MADT_ADDR: u64 = 0x000E_0200
+pub const KERNEL_DEFAULT_ADDR: u64 = 0x0100_0000
+pub const RAMDISK_ADDR: u64 = 0x0800_0000
+pub const LAPIC_ADDR: u64 = 0xFEE0_0000
+pub const IOAPIC_ADDR: u64 = 0xFEC0_0000
+pub const VIRTIO_MMIO_BASE: u64 = 0xD000_0000
+pub const VIRTIO_MMIO_STRIDE: u64 = 0x1000
+
+// Linux bzImage setup_header offsets & flags.
+pub const BOOT_FLAG_OFF: u64 = 0x1FE
+pub const HDRS_MAGIC_OFF: u64 = 0x202
+pub const SETUP_SECTS_OFF: u64 = 0x1F1
+pub const BOOT_PROTO_OFF: u64 = 0x206
+pub const TYPE_OF_LOADER_OFF: u64 = 0x210
+pub const LOADFLAGS_OFF: u64 = 0x211
+pub const RAMDISK_IMAGE_OFF: u64 = 0x218
+pub const RAMDISK_SIZE_OFF: u64 = 0x21C
+pub const HEAP_END_PTR_OFF: u64 = 0x224
+pub const CMD_LINE_PTR_OFF: u64 = 0x228
+pub const RAMDISK_MAX_OFF: u64 = 0x22C
+pub const KERNEL_ALIGN_OFF: u64 = 0x230
+pub const RELOCATABLE_OFF: u64 = 0x234
+pub const XLOADFLAGS_OFF: u64 = 0x236
+pub const CMDLINE_SIZE_OFF: u64 = 0x238
+pub const PREF_ADDR_OFF: u64 = 0x258
+pub const INIT_SIZE_OFF: u64 = 0x260
+
+pub const XLF_KERNEL_64: u16 = 0x0001
+pub const LOADFLAG_LOADED_HIGH: u8 = 0x01
+pub const LOADFLAG_CAN_USE_HEAP: u8 = 0x80
+pub const E820_COUNT_OFF: u64 = 0x1E8
+pub const E820_TABLE_OFF: u64 = 0x2D0
+
+/// Parsed Linux x86-64 `bzImage` setup header fields.
+@derive(Copy)
+pub struct BzImageHeader {
+    pub setup_sects: u8
+    pub payload_offset: u64
+    pub boot_protocol: u16
+    pub xloadflags: u16
+    pub relocatable: bool
+    pub kernel_alignment: u32
+    pub pref_addr: u64
+    pub init_size: u32
+    pub ramdisk_max: u32
+    pub cmdline_max: u32
+}
+
+priv fn read_le16(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1].to_u16() << 8)
+}
+
+priv fn read_le32(data: [u8], off: u64) -> u32 {
+    data[off].to_u32() |
+    (data[off + 1].to_u32() << 8) |
+    (data[off + 2].to_u32() << 16) |
+    (data[off + 3].to_u32() << 24)
+}
+
+priv fn read_le64(data: [u8], off: u64) -> u64 {
+    read_le32(data, off).to_u64() | (read_le32(data, off + 4).to_u64() << 32)
+}
+
+priv fn write_le16_slice(mut buf: [u8], off: u64, v: u16) {
+    buf[off] = (v & 0xFF).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
+}
+
+priv fn write_le32_slice(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = (v & 0xFF).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFF).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+priv fn write_le64_slice(mut buf: [u8], off: u64, v: u64) {
+    write_le32_slice(mut buf, off, (v & 0xFFFF_FFFF).to_u32())
+    write_le32_slice(mut buf, off + 4, ((v >> 32) & 0xFFFF_FFFF).to_u32())
+}
+
+/// Validate and parse a Linux x86-64 `bzImage` header.
+pub fn parse_bzimage_header(data: [u8]) -> BzImageHeader fails { arch.VmmError } {
+    if data.len() < 0x290 {
+        fail arch.VmmError.new("bzImage too small (${data.len()} bytes, need >= 656)")
+    }
+    let boot_flag = read_le16(data, BOOT_FLAG_OFF)
+    if boot_flag != 0xAA55 {
+        fail arch.VmmError.new("invalid boot signature: ${boot_flag} (expected 0xAA55)")
+    }
+    // "HdrS"
+    if data[HDRS_MAGIC_OFF] != 'H' || data[HDRS_MAGIC_OFF + 1] != 'd' ||
+       data[HDRS_MAGIC_OFF + 2] != 'r' || data[HDRS_MAGIC_OFF + 3] != 'S' {
+        fail arch.VmmError.new("missing HdrS magic at 0x202")
+    }
+    let proto = read_le16(data, BOOT_PROTO_OFF)
+    if proto < 0x0206 {
+        fail arch.VmmError.new("unsupported Linux boot protocol ${proto} (need >= 0x0206)")
+    }
+    let raw_sects = data[SETUP_SECTS_OFF]
+    let sects: u8 = if raw_sects == 0 { 4 } else { raw_sects }
+    let payload_offset = (sects.to_u64() + 1) * 512
+    if payload_offset >= data.len() {
+        fail arch.VmmError.new("bzImage payload offset ${payload_offset} beyond file len ${data.len()}")
+    }
+    let xload = read_le16(data, XLOADFLAGS_OFF)
+    let pref = read_le64(data, PREF_ADDR_OFF)
+    let pref_addr = if pref == 0 { KERNEL_DEFAULT_ADDR } else { pref }
+    BzImageHeader {
+        setup_sects: sects
+        payload_offset
+        boot_protocol: proto
+        xloadflags: xload
+        relocatable: data[RELOCATABLE_OFF] != 0
+        kernel_alignment: read_le32(data, KERNEL_ALIGN_OFF)
+        pref_addr
+        init_size: read_le32(data, INIT_SIZE_OFF)
+        ramdisk_max: read_le32(data, RAMDISK_MAX_OFF)
+        cmdline_max: read_le32(data, CMDLINE_SIZE_OFF)
+    }
+}
+
+/// Build standard 64-bit GDT (null, CS 0x08, DS 0x10, TSS placeholder).
+pub fn build_gdt_bytes() -> Vec<u8> {
+    let gdt = Vec.filled<u8>(32, 0)
+    // Entry 1 (selector 0x08): 64-bit code segment (L=1, P=1, S=1, DPL=0, exec/read)
+    write_le64_slice(mut gdt.slice_mut(0, 32), 8, 0x00AF_9A00_0000_FFFF)
+    // Entry 2 (selector 0x10): 64-bit data segment (G=1, D/B=1, P=1, S=1, DPL=0, r/w)
+    write_le64_slice(mut gdt.slice_mut(0, 32), 16, 0x00CF_9200_0000_FFFF)
+    gdt
+}
+
+/// Build 4-level identity page tables (PML4 at 0x9000, PDPT at 0xA000, 4x PD at 0xB000..0xEFFF)
+/// mapping 0..4 GiB using 2 MiB huge pages (Present | Writable | PS = 0x83).
+/// Returns `(pml4_bytes, pdpt_bytes, pds_bytes)`.
+pub fn build_identity_page_tables() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let pml4 = Vec.filled<u8>(4096, 0)
+    let pdpt = Vec.filled<u8>(4096, 0)
+    let pds = Vec.filled<u8>(4096 * 4, 0)
+
+    // PML4[0] -> PDPT
+    write_le64_slice(mut pml4.slice_mut(0, 4096), 0, PDPT_ADDR | 0x03)
+
+    // PDPT[0..4] -> PD[0..4]
+    for d in 0..4u64 {
+        let pd_gpa = PD_BASE_ADDR + d * 4096
+        write_le64_slice(mut pdpt.slice_mut(0, 4096), d * 8, pd_gpa | 0x03)
+        // Each PD holds 512 x 2 MiB entries = 1 GiB
+        for i in 0..512u64 {
+            let phys = (d * 512 + i) * 0x20_0000
+            let off = d * 4096 + i * 8
+            write_le64_slice(mut pds.slice_mut(0, pds.len()), off, phys | 0x83)
+        }
+    }
+    (pml4, pdpt, pds)
+}
+
+@overflow(wrap)
+priv fn acpi_checksum(bytes: [u8]) -> u8 {
+    let sum: u8 = 0
+    for i in 0..bytes.len() {
+        sum += bytes[i]
+    }
+    0 - sum
+}
+
+/// Build minimal valid ACPI 1.0 RSDP, RSDT, and MADT tables (1 LAPIC + 1 IOAPIC).
+pub fn build_acpi_tables() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    // MADT ("APIC"): 36 header + 8 local_apic/flags + 8 LAPIC entry + 12 IOAPIC entry = 64 bytes
+    let madt = Vec.filled<u8>(64, 0)
+    let ms = madt.slice_mut(0, 64)
+    ms[0] = 'A'; ms[1] = 'P'; ms[2] = 'I'; ms[3] = 'C'
+    write_le32_slice(mut ms, 4, 64)
+    ms[8] = 1 // revision
+    // OEM ID "BLDVMM"
+    ms[10] = 'B'; ms[11] = 'L'; ms[12] = 'D'; ms[13] = 'V'; ms[14] = 'M'; ms[15] = 'M'
+    write_le32_slice(mut ms, 36, LAPIC_ADDR.to_u32())
+    write_le32_slice(mut ms, 40, 1) // PCAT_COMPAT
+    // Entry type 0: Processor Local APIC (length 8)
+    ms[44] = 0; ms[45] = 8; ms[46] = 0; ms[47] = 0
+    write_le32_slice(mut ms, 48, 1) // enabled
+    // Entry type 1: IOAPIC (length 12)
+    ms[52] = 1; ms[53] = 12; ms[54] = 1; ms[55] = 0
+    write_le32_slice(mut ms, 56, IOAPIC_ADDR.to_u32())
+    write_le32_slice(mut ms, 60, 0) // GSI base
+    madt[9] = acpi_checksum(madt.view_of())
+
+    // RSDT: 36 header + 4 (MADT pointer) = 40 bytes
+    let rsdt = Vec.filled<u8>(40, 0)
+    let rs = rsdt.slice_mut(0, 40)
+    rs[0] = 'R'; rs[1] = 'S'; rs[2] = 'D'; rs[3] = 'T'
+    write_le32_slice(mut rs, 4, 40)
+    rs[8] = 1
+    rs[10] = 'B'; rs[11] = 'L'; rs[12] = 'D'; rs[13] = 'V'; rs[14] = 'M'; rs[15] = 'M'
+    write_le32_slice(mut rs, 36, ACPI_MADT_ADDR.to_u32())
+    rsdt[9] = acpi_checksum(rsdt.view_of())
+
+    // RSDP v1 (20 bytes)
+    let rsdp = Vec.filled<u8>(20, 0)
+    let rp = rsdp.slice_mut(0, 20)
+    // "RSD PTR "
+    rp[0] = 'R'; rp[1] = 'S'; rp[2] = 'D'; rp[3] = ' '
+    rp[4] = 'P'; rp[5] = 'T'; rp[6] = 'R'; rp[7] = ' '
+    rp[9] = 'B'; rp[10] = 'L'; rp[11] = 'D'; rp[12] = 'V'; rp[13] = 'M'; rp[14] = 'M'
+    rp[15] = 0 // ACPI 1.0
+    write_le32_slice(mut rp, 16, ACPI_RSDT_ADDR.to_u32())
+    rsdp[8] = acpi_checksum(rsdp.view_of())
+
+    (rsdp, rsdt, madt)
+}
+
+/// Build Linux `boot_params` ("zero page", 4096 bytes) from kernel header, ramdisk, cmdline, and E820 map.
+pub fn build_boot_params(
+    kernel: [u8],
+    ramdisk_addr: u64,
+    ramdisk_size: u64,
+    cmdline_addr: u64,
+    cmdline_len: u64,
+    e820: [E820Entry]
+) -> Vec<u8> {
+    let zp = Vec.filled<u8>(4096, 0)
+    let dst = zp.slice_mut(0, 4096)
+
+    // Copy setup_header [0x1F1 .. 0x290] verbatim from bzImage
+    let end_hdr = if kernel.len() < 0x290 { kernel.len() } else { 0x290 }
+    if end_hdr > 0x1F1 {
+        for i in 0x1F1..end_hdr {
+            dst[i] = kernel[i]
+        }
+    }
+
+    dst[TYPE_OF_LOADER_OFF] = 0xFF
+    dst[LOADFLAGS_OFF] = dst[LOADFLAGS_OFF] | LOADFLAG_LOADED_HIGH | LOADFLAG_CAN_USE_HEAP
+    write_le16_slice(mut dst, HEAP_END_PTR_OFF, 0xFE00)
+    write_le32_slice(mut dst, CMD_LINE_PTR_OFF, cmdline_addr.to_u32())
+    write_le32_slice(mut dst, CMDLINE_SIZE_OFF, cmdline_len.to_u32())
+    if ramdisk_size > 0 {
+        write_le32_slice(mut dst, RAMDISK_IMAGE_OFF, ramdisk_addr.to_u32())
+        write_le32_slice(mut dst, RAMDISK_SIZE_OFF, ramdisk_size.to_u32())
+    }
+    // Keep ext_loader_ver/type clear and disable VGA console probing
+    dst[0x0F] = 0 // orig_video_isVGA = 0 (no VGA hardware)
+
+    // Write E820 table entries (20 bytes each: addr u64, size u64, type u32)
+    let count = if e820.len() > 64 { 64 } else { e820.len() }
+    dst[E820_COUNT_OFF] = count.to_u8()
+    for i in 0..count {
+        let base = E820_TABLE_OFF + i * 20
+        write_le64_slice(mut dst, base, e820[i].addr)
+        write_le64_slice(mut dst, base + 8, e820[i].size)
+        write_le32_slice(mut dst, base + 16, e820[i].kind)
+    }
+
+    zp
+}
+
+/// Construct initial 64-bit long-mode register state for entering Linux `startup_64` or bare 64-bit code.
+pub fn initial_long_mode_regs(entry_rip: u64, rsi_boot_params: u64, rsp: u64) -> arch.X64Regs {
+    arch.X64Regs {
+        rsi: rsi_boot_params
+        rsp
+        rip: entry_rip
+        rflags: 0x0000_0002
+        cr0: 0x8005_0033 // PE | MP | ET | NE | WP | PG
+        cr3: PML4_ADDR
+        cr4: 0x0000_0620 // PAE | OSFXSR | OSXMMEXCPT
+        efer: 0x0000_0D01 // SCE | LME | LMA | NXE
+        cs: arch.SegReg.code64(0x08)
+        ds: arch.SegReg.data64(0x10)
+        es: arch.SegReg.data64(0x10)
+        fs: arch.SegReg.data64(0x10)
+        gs: arch.SegReg.data64(0x10)
+        ss: arch.SegReg.data64(0x10)
+        tr: arch.SegReg.tss64(0, 0xFFFF, 0)
+        ldtr: arch.SegReg.zero()
+        gdtr: arch.TableReg { base: GDT_ADDR, limit: 23, pad0: 0, pad1: 0 }
+        idtr: arch.TableReg { base: 0, limit: 0, pad0: 0, pad1: 0 }
+    }
+}
+
+/// Load page tables, GDT, and ACPI tables into guest RAM via `WhpxSys`.
+pub fn install_firmware_tables(mut mem: GuestMemory) needs { WhpxSys } fails { arch.VmmError } {
+    let gdt = build_gdt_bytes()
+    mem.write_bytes(GDT_ADDR, gdt.view_of())?
+
+    let (pml4, pdpt, pds) = build_identity_page_tables()
+    mem.write_bytes(PML4_ADDR, pml4.view_of())?
+    mem.write_bytes(PDPT_ADDR, pdpt.view_of())?
+    mem.write_bytes(PD_BASE_ADDR, pds.view_of())?
+
+    let (rsdp, rsdt, madt) = build_acpi_tables()
+    mem.write_bytes(ACPI_RSDP_ADDR, rsdp.view_of())?
+    mem.write_bytes(ACPI_RSDT_ADDR, rsdt.view_of())?
+    mem.write_bytes(ACPI_MADT_ADDR, madt.view_of())?
+}
+
+/// Load Linux `bzImage`, optional `ramdisk.img`, command line, and `boot_params` into guest RAM.
+pub fn load_linux_kernel(
+    mut mem: GuestMemory,
+    kernel: [u8],
+    ramdisk: [u8],
+    cmdline: str
+) -> (BzImageHeader, arch.X64Regs) needs { WhpxSys } fails { arch.VmmError } {
+    let hdr = parse_bzimage_header(kernel)?
+    if (hdr.xloadflags & XLF_KERNEL_64) == 0 {
+        fail arch.VmmError.new("kernel does not advertise XLF_KERNEL_64 (xloadflags=${hdr.xloadflags})")
+    }
+
+    install_firmware_tables(mut mem)?
+
+    // Copy protected-mode / 64-bit kernel payload to pref_addr
+    let load_addr = hdr.pref_addr
+    let payload = kernel[hdr.payload_offset..kernel.len()]
+    mem.write_bytes(load_addr, payload)?
+
+    // Copy optional initramfs/ramdisk
+    let rd_len = ramdisk.len()
+    let rd_addr: u64 = if rd_len > 0 { RAMDISK_ADDR } else { 0 }
+    if rd_len > 0 {
+        mem.write_bytes(rd_addr, ramdisk)?
+    }
+
+    // Write NUL-terminated command line
+    let cmd_bytes = std.bytes.of_str(cmdline)
+    let cmd_len = cmd_bytes.len()
+    let cmd_buf = Vec.filled<u8>(cmd_len + 1, 0)
+    for i in 0..cmd_len {
+        cmd_buf[i] = cmd_bytes[i]
+    }
+    mem.write_bytes(CMDLINE_ADDR, cmd_buf.view_of())?
+
+    // Write boot_params zero page
+    let e820 = build_e820_map(mem.size)
+    let zp = build_boot_params(kernel, rd_addr, rd_len, CMDLINE_ADDR, cmd_len, e820.view_of())
+    mem.write_bytes(BOOT_PARAMS_ADDR, zp.view_of())?
+
+    // Enter Linux x86-64 64-bit entry point at startup_64 = load_addr + 0x200
+    let regs = initial_long_mode_regs(load_addr + 0x200, BOOT_PARAMS_ADDR, BOOT_STACK_ADDR)
+    (hdr, regs)
+}

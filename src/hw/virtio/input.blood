@@ -1,0 +1,50 @@
+namespace virtio
+
+/// VirtIO-MMIO input device (Device ID 18) delivering Android touchscreen/key `evdev` events.
+pub struct VirtioInput {
+    pub transport: MmioTransport
+    pub queue: display.InputQueue
+    pub delivered_count: u64 = 0
+}
+
+pub fn VirtioInput.new() -> VirtioInput {
+    let t = MmioTransport.new(DEV_INPUT, 0, 2, 64, 128)
+    VirtioInput {
+        transport: t
+        queue: display.InputQueue.new()
+    }
+}
+
+pub fn VirtioInput.enqueue(mut dev: VirtioInput, ev: display.InputEvent) {
+    dev.queue.push_event(ev)
+}
+
+/// Drain pending `EvdevPacket`s into guest event virtqueue 0 (owned `GuestMemory`).
+pub fn VirtioInput.flush_events_owned(mut dev: VirtioInput, mut mem: vmm.GuestMemory) -> u32 fails { arch.VmmError } {
+    if dev.transport.queues.is_empty() { return 0 }
+    let sent: u32 = 0
+    loop {
+        if dev.queue.len() == 0 { break }
+        let q = dev.transport.queues[0]
+        let head_opt = pop_avail_owned(mem, mut q)?
+        dev.transport.queues[0] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_desc_chain_owned(mem, dev.transport.queues[0], head)?
+        let written: u32 = 0
+        if chain.len() >= 1 && chain[0].len >= 8 {
+            if dev.queue.pop_packet() is .Some(pkt) {
+                let addr = chain[0].addr
+                mem.write_u16_owned(addr, pkt.kind)?
+                mem.write_u16_owned(addr + 2, pkt.code)?
+                mem.write_u32_owned(addr + 4, pkt.value.to_u32())?
+                written = 8
+                dev.delivered_count += 1
+                sent += 1
+            }
+        }
+        push_used_owned(mut mem, dev.transport.queues[0], head, written)?
+        dev.transport.raise_irq()
+    }
+    sent
+}

@@ -1,0 +1,142 @@
+namespace hw
+
+pub const COM1_BASE: u32 = 0x3F8
+pub const COM1_END: u32 = 0x3FF
+
+// Register offsets relative to COM1_BASE.
+priv const REG_DATA: u32 = 0 // THR / RBR / DLL (DLAB=1)
+priv const REG_IER: u32 = 1  // IER / DLM (DLAB=1)
+priv const REG_IIR: u32 = 2  // IIR (read) / FCR (write)
+priv const REG_LCR: u32 = 3
+priv const REG_MCR: u32 = 4
+priv const REG_LSR: u32 = 5
+priv const REG_MSR: u32 = 6
+priv const REG_SCR: u32 = 7
+
+priv const LCR_DLAB: u8 = 0x80
+priv const LSR_DR: u8 = 0x01
+priv const LSR_THRE: u8 = 0x20
+priv const LSR_TEMT: u8 = 0x40
+priv const IIR_NO_INT: u8 = 0x01
+priv const IIR_THRE: u8 = 0x02
+priv const IIR_RDI: u8 = 0x04
+
+/// Emulated 16550A UART (COM1 at I/O ports 0x3F8..0x3FF).
+pub struct Uart16550 {
+    pub ier: u8 = 0
+    pub fcr: u8 = 0
+    pub lcr: u8 = 0
+    pub mcr: u8 = 0
+    pub scr: u8 = 0
+    pub dll: u8 = 0x0C
+    pub dlm: u8 = 0
+    pub rx_fifo: Vec<u8> = []
+    pub tx_log: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub live_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub tx_count: u64 = 0
+}
+
+pub fn Uart16550.new() -> Uart16550 {
+    Uart16550 {}
+}
+
+pub fn Uart16550.push_rx_byte(mut u: Uart16550, b: u8) {
+    u.rx_fifo.push(b)
+}
+
+pub fn Uart16550.read_port(mut u: Uart16550, port: u32) -> u8 {
+    let reg = port - COM1_BASE
+    let dlab = (u.lcr & LCR_DLAB) != 0
+    if reg == REG_DATA {
+        if dlab { return u.dll }
+        if u.rx_fifo.len() > 0 {
+            let b = u.rx_fifo[0]
+            let _ = u.rx_fifo.remove(0) catch {
+                std.NotFound { .. } => return 0
+            }
+            return b
+        }
+        return 0
+    }
+    if reg == REG_IER {
+        if dlab { return u.dlm }
+        return u.ier
+    }
+    if reg == REG_IIR {
+        if u.rx_fifo.len() > 0 && (u.ier & 0x01) != 0 {
+            return IIR_RDI
+        }
+        if (u.ier & 0x02) != 0 {
+            return IIR_THRE
+        }
+        return IIR_NO_INT
+    }
+    if reg == REG_LCR { return u.lcr }
+    if reg == REG_MCR { return u.mcr }
+    if reg == REG_LSR {
+        let lsr: u8 = LSR_THRE | LSR_TEMT
+        if u.rx_fifo.len() > 0 {
+            lsr |= LSR_DR
+        }
+        return lsr
+    }
+    if reg == REG_MSR { return 0xB0 } // DCD | DSR | CTS asserted
+    if reg == REG_SCR { return u.scr }
+    0
+}
+
+pub fn Uart16550.write_port(mut u: Uart16550, port: u32, val: u8) {
+    let reg = port - COM1_BASE
+    let dlab = (u.lcr & LCR_DLAB) != 0
+    if reg == REG_DATA {
+        if dlab {
+            u.dll = val
+            return
+        }
+        u.tx_log.push_byte(val)
+        u.live_bytes.push_byte(val)
+        u.tx_count += 1
+        return
+    }
+    if reg == REG_IER {
+        if dlab {
+            u.dlm = val
+            return
+        }
+        u.ier = val
+        return
+    }
+    if reg == REG_IIR {
+        u.fcr = val
+        if (val & 0x02) != 0 {
+            u.rx_fifo.clear()
+        }
+        return
+    }
+    if reg == REG_LCR { u.lcr = val; return }
+    if reg == REG_MCR { u.mcr = val; return }
+    if reg == REG_SCR { u.scr = val; return }
+}
+
+/// Drain pending live output bytes (call from host loop to stream console logs).
+pub fn Uart16550.drain_live(mut u: Uart16550) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(u.live_bytes.len())
+    let v = u.live_bytes.view_of()
+    for i in 0..v.len() {
+        out.push(v[i])
+    }
+    u.live_bytes.clear()
+    out
+}
+
+pub fn Uart16550.tx_text_lossy(u: Uart16550) -> str {
+    let out = std.bytes.Bytes.with_capacity(u.tx_log.len())
+    let v = u.tx_log.view_of()
+    for i in 0..v.len() {
+        let b = v[i]
+        if b == '\n' || b == '\r' || b == '\t' || (b >= 32 && b < 127) {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}

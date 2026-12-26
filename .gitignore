@@ -1,0 +1,6 @@
+target/
+.blood/
+*.obj
+*.o
+*.pdb
+*.tmp
