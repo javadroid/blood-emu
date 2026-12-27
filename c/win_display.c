@@ -92,6 +92,15 @@ static LRESULT CALLBACK disp_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
                 push_evt(st, WIN_DISP_EVT_TOUCH_UP, 0, x, y);
             }
             return 0;
+        case WM_PAINT:
+            ValidateRect(hwnd, NULL);
+            return 0;
+        case WM_RBUTTONDOWN:
+            if (st) push_evt(st, WIN_DISP_EVT_KEY_DOWN, VK_ESCAPE, 0, 0);
+            return 0;
+        case WM_RBUTTONUP:
+            if (st) push_evt(st, WIN_DISP_EVT_KEY_UP, VK_ESCAPE, 0, 0);
+            return 0;
         case WM_KEYDOWN:
             if (st) push_evt(st, WIN_DISP_EVT_KEY_DOWN, (uint32_t)wparam, 0, 0);
             return 0;
@@ -106,6 +115,8 @@ static LRESULT CALLBACK disp_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
 static int g_cls_registered = 0;
 
 uint64_t win_disp_open(const char* title, uint32_t width, uint32_t height) {
+    /* Ensure 1:1 physical pixels on high-DPI Windows displays (prevents cropping & offset clicks). */
+    SetProcessDPIAware();
     HINSTANCE hinst = GetModuleHandleA(NULL);
     const char* cls_name = "BloodAndroidEmuDisplay";
     if (!g_cls_registered) {

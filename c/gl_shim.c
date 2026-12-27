@@ -1476,12 +1476,21 @@ static int32_t gl_shim_read_color_buffer_impl(uint32_t cb_id, uint8_t* dst_rgba,
     if (dst_len < need) return -1;
     if (g_use_hw && cb->fbo) {
         HGLRC prev = enter_master_ctx();
-        GLint prev_fbo = 0, prev_align = 4;
+        GLint prev_fbo = 0, prev_align = 4, prev_pbo = 0;
+        GLint prev_row_len = 0, prev_skip_rows = 0, prev_skip_px = 0;
         glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
         glGetIntegerv(GL_PACK_ALIGNMENT, &prev_align);
+        glGetIntegerv(0x88ED /* GL_PIXEL_PACK_BUFFER_BINDING */, &prev_pbo);
+        glGetIntegerv(0x0D02 /* GL_PACK_ROW_LENGTH */, &prev_row_len);
+        glGetIntegerv(0x0D03 /* GL_PACK_SKIP_ROWS */, &prev_skip_rows);
+        glGetIntegerv(0x0D04 /* GL_PACK_SKIP_PIXELS */, &prev_skip_px);
         glFinish();
+        if (p_glBindBuffer && prev_pbo) p_glBindBuffer(0x88EB /* GL_PIXEL_PACK_BUFFER */, 0);
         p_glBindFramebuffer(GL_FRAMEBUFFER, cb->fbo);
         glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glPixelStorei(0x0D02 /* GL_PACK_ROW_LENGTH */, 0);
+        glPixelStorei(0x0D03 /* GL_PACK_SKIP_ROWS */, 0);
+        glPixelStorei(0x0D04 /* GL_PACK_SKIP_PIXELS */, 0);
         glReadPixels(0, 0, (GLsizei)cb->w, (GLsizei)cb->h, GL_RGBA, GL_UNSIGNED_BYTE, dst_rgba);
         /* OpenGL glReadPixels is bottom-up; flip rows to match top-down Android framebuffer */
         if (cb->h > 1) {
@@ -1499,6 +1508,10 @@ static int32_t gl_shim_read_color_buffer_impl(uint32_t cb_id, uint8_t* dst_rgba,
             }
         }
         glPixelStorei(GL_PACK_ALIGNMENT, prev_align);
+        glPixelStorei(0x0D02 /* GL_PACK_ROW_LENGTH */, prev_row_len);
+        glPixelStorei(0x0D03 /* GL_PACK_SKIP_ROWS */, prev_skip_rows);
+        glPixelStorei(0x0D04 /* GL_PACK_SKIP_PIXELS */, prev_skip_px);
+        if (p_glBindBuffer && prev_pbo) p_glBindBuffer(0x88EB /* GL_PIXEL_PACK_BUFFER */, (GLuint)prev_pbo);
         p_glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
         leave_master_ctx(prev);
         return (int32_t)need;
@@ -1626,9 +1639,9 @@ static int32_t gl_shim_present_cb_impl(uint32_t cb_id) {
 
     p_glBindFramebuffer(GL_READ_FRAMEBUFFER, cb->fbo);
     p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    /* Colour buffers hold Android's top row at GL y=0, so flip on the way out. */
+    /* Colour buffer FBOs already use standard bottom-up GL orientation; blit 1:1. */
     p_glBlitFramebuffer(0, 0, (GLint)cb->w, (GLint)cb->h,
-                        0, dh, dw, 0,
+                        0, 0, dw, dh,
                         GL_COLOR_BUFFER_BIT, GL_LINEAR);
     SwapBuffers(g_present_hdc);
 
@@ -1943,8 +1956,8 @@ static int32_t gl_shim_compose_impl(const uint8_t* buf, uint32_t len) {
 
         float x0 = ((float)dl / (float)dst->w) * 2.0f - 1.0f;
         float x1 = ((float)dr / (float)dst->w) * 2.0f - 1.0f;
-        float y0 = ((float)dt / (float)dst->h) * 2.0f - 1.0f;
-        float y1 = ((float)db / (float)dst->h) * 2.0f - 1.0f;
+        float y0 = 1.0f - ((float)dt / (float)dst->h) * 2.0f;
+        float y1 = 1.0f - ((float)db / (float)dst->h) * 2.0f;
 
         if (mode == 2 /* SOLID_COLOR */) {
             if (g_compose_u_solid >= 0 && p_glUniform1i) p_glUniform1i(g_compose_u_solid, 1);
@@ -1954,10 +1967,10 @@ static int32_t gl_shim_compose_impl(const uint8_t* buf, uint32_t len) {
             }
             if (g_compose_u_alpha >= 0 && p_glUniform1f) p_glUniform1f(g_compose_u_alpha, alpha);
             float verts[16] = {
-                x0, y0, 0.0f, 0.0f,
-                x1, y0, 1.0f, 0.0f,
-                x0, y1, 0.0f, 1.0f,
-                x1, y1, 1.0f, 1.0f
+                x0, y0, 0.0f, 1.0f,
+                x1, y0, 1.0f, 1.0f,
+                x0, y1, 0.0f, 0.0f,
+                x1, y1, 1.0f, 0.0f
             };
             p_glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)sizeof(verts), verts, GL_DYNAMIC_DRAW);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -1966,9 +1979,9 @@ static int32_t gl_shim_compose_impl(const uint8_t* buf, uint32_t len) {
             if (!src || !src->tex || src->w == 0 || src->h == 0) continue;
             float u0 = cl / (float)src->w;
             float u1 = cr / (float)src->w;
-            float v0 = ct / (float)src->h;
-            float v1 = cb_c / (float)src->h;
-            if (u1 <= u0 && v1 <= v0) { u0 = 0.0f; v0 = 0.0f; u1 = 1.0f; v1 = 1.0f; }
+            float v0 = 1.0f - ct / (float)src->h;
+            float v1 = 1.0f - cb_c / (float)src->h;
+            if (cr <= cl && cb_c <= ct) { u0 = 0.0f; v0 = 1.0f; u1 = 1.0f; v1 = 0.0f; }
 
             glBindTexture(GL_TEXTURE_2D, src->tex);
             if (g_compose_u_solid >= 0 && p_glUniform1i) p_glUniform1i(g_compose_u_solid, 0);
@@ -3024,9 +3037,26 @@ static int32_t gl_shim_exec_packet_impl(
         int32_t w = r_i32(args, args_len, 8), h = r_i32(args, args_len, 12);
         uint32_t fmt = r_u32(args, args_len, 16), typ = map_tex_type(r_u32(args, args_len, 20));
         uint32_t sz = r_u32(args, args_len, 24);
+        uint32_t orig_sz = sz;
         if (sz > out_cap) sz = out_cap;
         if (sz > 0) memset(out_buf, 0, sz);
-        if (g_use_hw && sz > 0) glReadPixels(x, y, w, h, fmt, typ, out_buf);
+        if (g_use_hw && w > 0 && h > 0 && sz > 0 && orig_sz <= out_cap) {
+            GLint prev_pbo = 0;
+            glGetIntegerv(0x88ED /* GL_PIXEL_PACK_BUFFER_BINDING */, &prev_pbo);
+            if (p_glBindBuffer && prev_pbo) p_glBindBuffer(0x88EB /* GL_PIXEL_PACK_BUFFER */, 0);
+            uint64_t est = (uint64_t)w * (uint64_t)h * 4ULL;
+            if (est > 0 && est <= (uint64_t)sz) {
+                glReadPixels(x, y, w, h, fmt, typ, out_buf);
+            } else if (est > 0 && est <= 16ULL * 1024ULL * 1024ULL) {
+                uint8_t* tmp = (uint8_t*)malloc((size_t)est);
+                if (tmp) {
+                    glReadPixels(x, y, w, h, fmt, typ, tmp);
+                    memcpy(out_buf, tmp, sz);
+                    free(tmp);
+                }
+            }
+            if (p_glBindBuffer && prev_pbo) p_glBindBuffer(0x88EB /* GL_PIXEL_PACK_BUFFER */, (GLuint)prev_pbo);
+        }
         return (int32_t)sz;
     }
 

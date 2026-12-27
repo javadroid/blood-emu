@@ -624,6 +624,16 @@ pub fn IoBus.poll_adb_bridge(
     }
 }
 
+pub fn IoBus.push_touch_event_noirq(
+    mut bus: IoBus,
+    mut mem: vmm.GuestMemory,
+    ev_type: u16,
+    code: u16,
+    value: u32
+) -> bool needs { vmm.WhpxSys } {
+    bus.pci_input.push_event_host(mut mem, ev_type, code, value)
+}
+
 pub fn IoBus.push_touch_event(
     mut bus: IoBus,
     mut mem: vmm.GuestMemory,

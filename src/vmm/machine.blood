@@ -113,6 +113,65 @@ priv fn flush_live_serial(mut uart: hw.Uart16550) needs { std.sys.Stdio } {
     }
 }
 
+priv fn vk_to_linux_key(vk: u32) -> u16 {
+    if vk == 0x1B { return 158 } // VK_ESCAPE -> KEY_BACK
+    if vk == 0x24 { return 102 } // VK_HOME -> KEY_HOME
+    if vk == 0x23 { return 116 } // VK_END -> KEY_POWER
+    if vk == 0x0D { return 28 }  // VK_RETURN -> KEY_ENTER
+    if vk == 0x08 { return 14 }  // VK_BACK -> KEY_BACKSPACE
+    if vk == 0x20 { return 57 }  // VK_SPACE -> KEY_SPACE
+    if vk == 0x09 { return 15 }  // VK_TAB -> KEY_TAB
+    if vk == 0x26 { return 103 } // VK_UP -> KEY_UP
+    if vk == 0x28 { return 108 } // VK_DOWN -> KEY_DOWN
+    if vk == 0x25 { return 105 } // VK_LEFT -> KEY_LEFT
+    if vk == 0x27 { return 106 } // VK_RIGHT -> KEY_RIGHT
+    if vk == 0x10 || vk == 0xA0 { return 42 } // VK_SHIFT / LSHIFT -> KEY_LEFTSHIFT
+    if vk == 0xA1 { return 54 }               // VK_RSHIFT -> KEY_RIGHTSHIFT
+    if vk == 0x11 || vk == 0xA2 { return 29 } // VK_CONTROL -> KEY_LEFTCTRL
+    if vk == 0xA3 { return 97 }               // VK_RCONTROL -> KEY_RIGHTCTRL
+    if vk == 0x12 || vk == 0xA4 { return 56 } // VK_MENU (Alt) -> KEY_LEFTALT
+    if vk == 0xA5 { return 100 }              // VK_RMENU -> KEY_RIGHTALT
+    // Digits '1'..'9' -> 2..10, '0' -> 11
+    if vk >= 0x31 && vk <= 0x39 { return (vk - 0x31 + 2).to_u16() }
+    if vk == 0x30 { return 11 }
+    // Punctuation (US layout)
+    if vk == 0xBD { return 12 } // '-' -> KEY_MINUS
+    if vk == 0xBB { return 13 } // '=' -> KEY_EQUAL
+    if vk == 0xBE { return 52 } // '.' -> KEY_DOT
+    if vk == 0xBC { return 51 } // ',' -> KEY_COMMA
+    if vk == 0xBF { return 53 } // '/' -> KEY_SLASH
+    if vk == 0xBA { return 39 } // ';' -> KEY_SEMICOLON
+    if vk == 0xDE { return 40 } // '\'' -> KEY_APOSTROPHE
+    // Letters A..Z -> Linux scancodes
+    if vk == 0x41 { return 30 } // A
+    if vk == 0x42 { return 48 } // B
+    if vk == 0x43 { return 46 } // C
+    if vk == 0x44 { return 32 } // D
+    if vk == 0x45 { return 18 } // E
+    if vk == 0x46 { return 33 } // F
+    if vk == 0x47 { return 34 } // G
+    if vk == 0x48 { return 35 } // H
+    if vk == 0x49 { return 23 } // I
+    if vk == 0x4A { return 36 } // J
+    if vk == 0x4B { return 37 } // K
+    if vk == 0x4C { return 38 } // L
+    if vk == 0x4D { return 50 } // M
+    if vk == 0x4E { return 49 } // N
+    if vk == 0x4F { return 24 } // O
+    if vk == 0x50 { return 25 } // P
+    if vk == 0x51 { return 16 } // Q
+    if vk == 0x52 { return 19 } // R
+    if vk == 0x53 { return 31 } // S
+    if vk == 0x54 { return 20 } // T
+    if vk == 0x55 { return 22 } // U
+    if vk == 0x56 { return 47 } // V
+    if vk == 0x57 { return 17 } // W
+    if vk == 0x58 { return 45 } // X
+    if vk == 0x59 { return 21 } // Y
+    if vk == 0x5A { return 44 } // Z
+    0
+}
+
 priv fn pump_window_events(
     win_handle: u64,
     part: u64,
@@ -131,19 +190,44 @@ priv fn pump_window_events(
         if raw.kind == display.EVT_TOUCH_DOWN {
             let ux = if raw.x < 0 { 0u32 } else { raw.x.to_u32() }
             let uy = if raw.y < 0 { 0u32 } else { raw.y.to_u32() }
-            bus.push_touch_event(mut mem, part, 3, 0, ux) // EV_ABS ABS_X
-            bus.push_touch_event(mut mem, part, 3, 1, uy) // EV_ABS ABS_Y
-            bus.push_touch_event(mut mem, part, 1, 330, 1) // EV_KEY BTN_TOUCH down
-            bus.push_touch_event(mut mem, part, 0, 0, 0) // EV_SYN SYN_REPORT
+            let tid = bus.pci_input.next_tracking_id
+            bus.pci_input.next_tracking_id = if tid >= 65534 { 1 } else { tid + 1 }
+            // Multi-Touch Protocol B frame coalesced into a single GSI 10 IRQ on SYN_REPORT
+            let _ = bus.push_touch_event_noirq(mut mem, 3, 47, 0)   // ABS_MT_SLOT = 0
+            let _ = bus.push_touch_event_noirq(mut mem, 3, 57, tid) // ABS_MT_TRACKING_ID
+            let _ = bus.push_touch_event_noirq(mut mem, 3, 53, ux)  // ABS_MT_POSITION_X
+            let _ = bus.push_touch_event_noirq(mut mem, 3, 54, uy)  // ABS_MT_POSITION_Y
+            let _ = bus.push_touch_event_noirq(mut mem, 3, 48, 10)  // ABS_MT_TOUCH_MAJOR
+            let _ = bus.push_touch_event_noirq(mut mem, 3, 0, ux)   // ABS_X
+            let _ = bus.push_touch_event_noirq(mut mem, 3, 1, uy)   // ABS_Y
+            let _ = bus.push_touch_event_noirq(mut mem, 1, 330, 1)  // BTN_TOUCH down
+            bus.push_touch_event(mut mem, part, 0, 0, 0)            // SYN_REPORT
         } else if raw.kind == display.EVT_TOUCH_MOVE {
             let ux = if raw.x < 0 { 0u32 } else { raw.x.to_u32() }
             let uy = if raw.y < 0 { 0u32 } else { raw.y.to_u32() }
-            bus.push_touch_event(mut mem, part, 3, 0, ux)
-            bus.push_touch_event(mut mem, part, 3, 1, uy)
-            bus.push_touch_event(mut mem, part, 0, 0, 0)
+            let _ = bus.push_touch_event_noirq(mut mem, 3, 47, 0)  // ABS_MT_SLOT = 0
+            let _ = bus.push_touch_event_noirq(mut mem, 3, 53, ux) // ABS_MT_POSITION_X
+            let _ = bus.push_touch_event_noirq(mut mem, 3, 54, uy) // ABS_MT_POSITION_Y
+            let _ = bus.push_touch_event_noirq(mut mem, 3, 0, ux)  // ABS_X
+            let _ = bus.push_touch_event_noirq(mut mem, 3, 1, uy)  // ABS_Y
+            bus.push_touch_event(mut mem, part, 0, 0, 0)           // SYN_REPORT
         } else if raw.kind == display.EVT_TOUCH_UP {
-            bus.push_touch_event(mut mem, part, 1, 330, 0) // EV_KEY BTN_TOUCH up
-            bus.push_touch_event(mut mem, part, 0, 0, 0)
+            let _ = bus.push_touch_event_noirq(mut mem, 3, 47, 0)            // ABS_MT_SLOT = 0
+            let _ = bus.push_touch_event_noirq(mut mem, 3, 57, 0xFFFF_FFFF)  // ABS_MT_TRACKING_ID = -1
+            let _ = bus.push_touch_event_noirq(mut mem, 1, 330, 0)           // BTN_TOUCH up
+            bus.push_touch_event(mut mem, part, 0, 0, 0)                     // SYN_REPORT
+        } else if raw.kind == display.EVT_KEY_DOWN {
+            let code = vk_to_linux_key(raw.key_code)
+            if code != 0 {
+                let _ = bus.push_touch_event_noirq(mut mem, 1, code, 1)
+                bus.push_touch_event(mut mem, part, 0, 0, 0)
+            }
+        } else if raw.kind == display.EVT_KEY_UP {
+            let code = vk_to_linux_key(raw.key_code)
+            if code != 0 {
+                let _ = bus.push_touch_event_noirq(mut mem, 1, code, 0)
+                bus.push_touch_event(mut mem, part, 0, 0, 0)
+            }
         }
     }
     true
@@ -1266,7 +1350,7 @@ pub fn boot_android_kernel(
     defer WhpxSys.watchdog_stop(wd)
 
     let win_handle: u64 = if show_window {
-        let ct = c_str_bytes("blood-emu - Android 14 (480x856)")
+        let ct = c_str_bytes("blood-emu - Android 14 (Esc/RightClick=Back, Home=Home)")
         display.WinDispSys.open(ct.view_of(), 480, 856)
     } else {
         0

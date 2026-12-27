@@ -2,13 +2,35 @@
 
 A from-scratch **WHPX Hypervisor VMM**, **Android 14 Emulator**, **Hardware WGL OpenGL ES 3.0 GPU Bridge**, **Blood Guest/Image Builder**, and **VirtIO/PCI stack** written in **[Blood](https://github.com/anomalyco/blood)** (`0.0.23`) for Windows 11 x86-64.
 
-- **Single native executable:** **`~1.27 MB`** (`target\blood-android-emu.exe`, `1,335,808` bytes)
-- **Test suite:** **`53 / 53` passing** (`blood check`, `blood test`, including `@budget(max_heap_allocs: 0)` GLES hot-path test, 4-vCPU SMP ACPI/MP table tests, `virtio-vsock` credit flow-control test, and device snapshot round-trip tests) + `gl-selftest` (`hw_wgl_es3`)
-- **Live Android 14 boot:** Boots `Linux 6.1.23-android14-4` (`kernel-ranchu`) all the way to **`sys.boot_completed=1`** and **Pixel Launcher** in **`22.88 s`** (`13.7 s` host CPU) with **4-vCPU SMP** (`nproc=4`, CPUs `0-3`), **hardware WGL OpenGL ES 3.0** on a **dedicated GL worker thread** with **shadow GL state validation** (and automatic CPU software fallback), **direct WGL `SwapBuffers` presentation**, **async zero-copy per-disk VirtIO-blk**, **zero-copy `goldfish_pipe` DMA**, **persistent 2 GiB NTFS-sparse ext4 `/data`**, **live flow-controlled `virtio-vsock` ADB**, and **~1 s `mmap` CoW WHPX VM snapshots** (`640–750 ms` restore, **1.1–1.2 GB RSS**, **`8.2 MB`** compacted GL journal) — capable of installing and running real x86_64 APKs including Flutter/Impeller OpenGLES apps.
+- **Single native executable:** **`~1.28 MB`** (`target\blood-android-emu.exe`, `1,339,904` bytes)
+- **Test suite:** **`54 / 54` passing** (`blood check`, `blood test`, including `@budget(max_heap_allocs: 0)` GLES hot-path test, 4-vCPU SMP ACPI/MP table tests, `virtio-vsock` credit flow-control test, `virtio-input` `INPUT_PROP_DIRECT` + MT axis bounds test, and device snapshot round-trip tests) + `gl-selftest` (`hw_wgl_es3`)
+- **Live Android 14 boot:** Boots `Linux 6.1.23-android14-4` (`kernel-ranchu`) all the way to **`sys.boot_completed=1`** and **Pixel Launcher** in **`22.88–25.94 s`** with **4-vCPU SMP** (`nproc=4`, CPUs `0-3`), **DPI-aware right-side-up `480×856` direct WGL OpenGL ES 3.0** on a **dedicated GL worker thread**, **Multi-Touch Protocol B (`INPUT_PROP_DIRECT`) touchscreen + keyboard forwarding**, **async zero-copy per-disk VirtIO-blk**, **zero-copy `goldfish_pipe` DMA**, **persistent 2 GiB NTFS-sparse ext4 `/data`**, **live flow-controlled `virtio-vsock` ADB**, and **`~0.7–1 s` `mmap` CoW WHPX VM snapshots** — capable of installing, clicking, and running real x86_64 APKs including Flutter/Impeller OpenGLES apps.
 
 ---
 
-## Performance Benchmarks (Android 14, `--ram-mb 2048 --window`)
+## Head-to-Head Benchmark: `blood-emu` vs Google `Pixel8` AVD (`emulator.exe`)
+
+Both emulators were measured on the **same Windows 11 x86-64 host**, running the **same `android-34/google_apis/x86_64` system image**, **`4` vCPUs**, and **`2 GiB` guest RAM**:
+
+| Metric | **`blood-emu`** (Blood + WHPX) | **Google `Pixel8` AVD** (`emulator.exe` / QEMU) | Comparison |
+| :--- | :---: | :---: | :---: |
+| **Executable / Install Footprint** | **`1.28 MB`** (single `.exe`) | `62.88 MB` (`qemu-system-x86_64.exe`) / **`1,032.6 MB`** (`emulator\` dir) | **49× smaller exe / 808× smaller install** |
+| **Guest Display / GPU** | `480×856`, WGL ES 3.0 | `1080×2400` @ 420 dpi, `hw.gpu.enabled=no` | *(see scope note below)* |
+| **Warm Boot (`sys.boot_completed=1`)** | **`25.94 s`** *(Phase 6 record: `22.88 s`)* | **`81.14 s`** | **3.13× faster** *(up to 3.55×)* |
+| **Host CPU (Warm Boot)** | **`21.4 s`** *(Phase 6 record: `13.7 s`)* | **`99.6 s`** | **4.65× less CPU** *(up to 7.27×)* |
+| **Warm Boot Working Set (RSS)** | `2,883.6 MB` | `2,439.4 MB` | +18% *(2 GiB `VirtualAlloc` + WGL)* |
+| **Snapshot Save / Shutdown** | **`11.0–15.2 s`** (`8.22 MB` GL journal) | `21.35 s` | **1.4–1.9× faster** |
+| **Snapshot Restore (internal)** | **`640–875 ms`** (`mmap` CoW) / `3.0–4.4 s` (`--no-snapshot-mmap`) | *(Quick Boot internal)* | Sub-second hypervisor restore |
+| **Snapshot Resume to Live ADB** | **`3.76–4.21 s`** (`mmap` CoW) / **`7.22 s`** (`--no-snapshot-mmap`) | **`8.41 s`** | **2.0–2.2× faster** (`mmap` CoW) |
+| **Snapshot Resume RSS** | **`1,114–1,205 MB`** (`mmap` CoW) / `2,513 MB` (`--no-snapshot-mmap`) | **`2,051.0 MB`** | **1.7–1.8× less RAM** (`mmap` CoW) |
+| **`Settings` Cold Launch (`am start -W`)** | **`1,891 ms`** (resume) / **`2,107 ms`** (warm boot) | **`8,761 ms`** (resume) / **`12,770 ms`** timeout (warm) | **4.6× faster** (resume) / **6.1× faster** (warm) |
+| **Snapshot Exit (window close)** | **`< 1 s`** (read-only CoW, no re-save) | **`21.48 s`** (re-saves Quick Boot) | Instant exit |
+
+> **Honest scope note:** `blood-emu` renders at `480×856` with hardware WGL ES 3.0 and a minimal VirtIO device set, whereas Google's `Pixel8` AVD renders at `1080×2400` (`420 dpi`) with `hw.gpu.enabled=no` software rendering plus full audio, camera, GPS, modem, sensors, and multi-display emulation.
+
+---
+
+## Evolution Benchmarks (Android 14, `--ram-mb 2048 --window`)
 
 | Stage | vCPUs | Time to `sys.boot_completed=1` / Live ADB | Host CPU | Working Set | Direct WGL Posts |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -30,6 +52,10 @@ A from-scratch **WHPX Hypervisor VMM**, **Android 14 Emulator**, **Hardware WGL 
   3. **Dedicated GL Worker Thread (`c/gl_shim.c`):** Keeps WGL contexts permanently bound on a single worker thread with a hybrid spin/event RPC queue, eliminating cross-thread `wglMakeCurrent(NULL, NULL)` churn.
   4. **Zero-Copy Async Per-Disk VirtIO-blk Worker Pool (`c/disk_shim.c`):** 4-slot per-disk worker threads read/write directly between host files and guest RAM pointers, update the guest `used` ring with `MemoryBarrier()`, inject IOAPIC IRQs directly via `whpx_request_irq_ex`, and preserve latched ISRs across snapshot save/restore.
   5. **Zero-Copy `goldfish_pipe` DMA & Batching (`src/hw/goldfish_pipe.blood`):** Bulk descriptor header reads, reusable `io_buf`/`cmd_hdr_buf`, cursor-based `rx_pos` reads, and direct reply appending into `rx_bytes` via `feed_gles_bytes_host_into`.
+- **Phase 7** fixed WGL display orientation & interactive controls:
+  - Fixed upside-down window presentation (`glBlitFramebuffer` `dstY` `0..dh` and aligned `gl_shim_compose_impl` NDC/UV coordinates) and added `SetProcessDPIAware()` so high-DPI Windows displays render crisp `480×856` 1:1 pixels with exact click alignment.
+  - Upgraded `VirtioPciInput` to advertise `VINPUT_CFG_PROP_BITS` (`INPUT_PROP_DIRECT`), Multi-Touch Protocol B (`ABS_MT_SLOT`, `TOUCH_MAJOR`, `POSITION_X/Y`, `TRACKING_ID`), and full keyboard keys (`EV_KEY`), coalescing each frame into a single GSI 10 IRQ on `SYN_REPORT`. Verified live: `dumpsys input` reports `Sources: KEYBOARD | TOUCHSCREEN`; a real Win32 swipe up opened the Pixel Launcher App Drawer, and a real Win32 click at `(238, 574)` launched `com.foam.foam_mobile` (`PID 3879`).
+  - Fixed a `glReadPixels` (`case 2140`) bounds/PBO crash inside `igxelpicd64.dll` (and unbind/reset `GL_PIXEL_PACK_BUFFER` / pack row state in `gl_shim_read_color_buffer_impl`).
 - Snapshot immutability was verified with back-to-back resumes from `target\snapshots\fast` launching `com.foam.foam_mobile/.MainActivity` (`PIDs 2007/1896`, `screencap` `7,933/7,829 B`, `nproc=4`, `0-3`, `window_closed`) with zero changes to snapshot file sizes or timestamps.
 
 ---
@@ -118,6 +144,15 @@ Useful flags for `boot-kernel`:
 - `--verbose` — Restore verbose guest serial (`loglevel=7`, `earlyprintk`) and `logcat *:W` (quiet by default for ~12× fewer IO VM exits).
 - `--adb-port <port>` — Host loopback TCP port bridged to guest `virtio-vsock` ADB (default `5555`).
 
+### Interactive Controls & Navigation
+
+- **Left-click & drag** — Direct Multi-Touch Protocol B touchscreen (`INPUT_PROP_DIRECT`, 1:1 physical pixels on high-DPI displays).
+- **Swipe up on the home screen** — Opens the **App Drawer** (where installed APKs such as `Foam` appear).
+- **`Esc` or Right-click** — Android **Back** (`KEY_BACK`).
+- **`Home`** — Android **Home** (`KEY_HOME`).
+- **`End`** — Android **Power** (`KEY_POWER`).
+- **Keyboard (`A–Z`, `0–9`, arrows, `Enter`, `Backspace`, `Space`, `Tab`, `Shift`/`Ctrl`/`Alt`, punctuation)** — Forwarded directly as Linux `EV_KEY` events.
+
 ### Connecting ADB & Installing APKs
 
 ```powershell
@@ -132,12 +167,13 @@ adb -s 127.0.0.1:5555 exec-out screencap -p > screen.png
 
 ## Scope & Next Milestones
 
-**Works today:** From-scratch 4-vCPU SMP WHPX hypervisor with split `bus`/`blk`/`gfx` locks, full Android 14 userspace boot to Pixel Launcher in `22.88 s`, dedicated-thread hardware WGL ES 3.0 with shadow GL state validation + direct `SwapBuffers` presentation (automatic CPU fallback), async zero-copy per-disk VirtIO-blk, zero-copy `goldfish_pipe` DMA, persistent 2 GiB NTFS-sparse ext4 `/data`, live flow-controlled `virtio-vsock` ADB (capable of installing and running large `x86_64` Flutter/Impeller APKs), and sub-second `mmap` CoW WHPX VM snapshots (`640–750 ms` restore, `8.22 MB` compacted GL journal). *(Proprietary Google Play Store / GMS binaries are not included in this repository.)*
+**Works today:** From-scratch 4-vCPU SMP WHPX hypervisor with split `bus`/`blk`/`gfx` locks, full Android 14 userspace boot to Pixel Launcher in `22.88–25.94 s`, DPI-aware right-side-up `480×856` hardware WGL ES 3.0 with shadow GL state validation + direct `SwapBuffers` presentation (automatic CPU fallback), Multi-Touch Protocol B touchscreen & keyboard forwarding, async zero-copy per-disk VirtIO-blk, zero-copy `goldfish_pipe` DMA, persistent 2 GiB NTFS-sparse ext4 `/data`, live flow-controlled `virtio-vsock` ADB (capable of installing, clicking, and running large `x86_64` Flutter/Impeller APKs), and sub-second `mmap` CoW WHPX VM snapshots (`640–875 ms` restore). *(Proprietary Google Play Store / GMS binaries are not included in this repository.)*
 
-**Planned improvements:**
-1. **Full `virtio-net` TCP/UDP/DNS host forwarding** and **Vulkan `gfxstream`** support.
-2. **Remaining GLESv3 edge opcodes** (e.g. `2307`) and audio/camera devices.
-3. **Incremental dirty-page snapshot saves** (`WHvQueryGpaRangeDirtyBitmap` / write-tracking) for sub-second snapshot save times.
+**Known polish items & planned improvements:**
+1. **Shared-context texture retention in GL journal compaction** — avoid pruning `glTexImage2D`/`glTexSubImage2D` from destroyed worker contexts when textures are shared with live launcher/compositor contexts (can blank App Drawer icons after snapshot resume).
+2. **Android `StatusBar` / Settings glyph edge cases** and remaining GLESv3 opcodes (e.g. `2307`).
+3. **Full `virtio-net` TCP/UDP/DNS host forwarding**, **Vulkan `gfxstream`**, and audio/camera devices.
+4. **Incremental dirty-page snapshot saves** (`WHvQueryGpaRangeDirtyBitmap` / write-tracking) for sub-second snapshot saves.
 
 ---
 
