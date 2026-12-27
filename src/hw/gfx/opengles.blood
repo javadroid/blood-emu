@@ -986,13 +986,14 @@ priv fn dispatch_rc_packet_host(
     dispatch_rc_packet(mut host, op, args, mut fb, mut out)
 }
 
-/// Host-accelerated version of `feed_gles_bytes` routing GLESv2/v3 opcodes through `GlSys`.
-pub fn GoldfishGlesHost.feed_gles_bytes_host(
+/// Host-accelerated version of `feed_gles_bytes` appending replies directly into `out`.
+pub fn GoldfishGlesHost.feed_gles_bytes_host_into(
     mut host: GoldfishGlesHost,
     conn_id: u32,
     data: [u8],
-    mut fb: display.Framebuffer
-) -> Vec<u8> needs { GlSys } {
+    mut fb: display.Framebuffer,
+    mut out: Vec<u8>
+) needs { GlSys } {
     if host.gl_hw_mode < 0 {
         host.gl_hw_mode = GlSys.init()
     }
@@ -1012,13 +1013,12 @@ pub fn GoldfishGlesHost.feed_gles_bytes_host(
     if !host.streams[sidx].got_flags {
         if rx.len() - pos < 4 {
             host.streams[sidx].rx_buf = move rx
-            return []
+            return
         }
         pos += 4
         host.streams[sidx].got_flags = true
     }
 
-    let out: Vec<u8> = []
     loop {
         let avail = rx.len() - pos
         if avail < 8 { break }
@@ -1042,5 +1042,16 @@ pub fn GoldfishGlesHost.feed_gles_bytes_host(
         host.streams[sidx].rx_buf = move rx
         host.streams[sidx].rx_pos = pos
     }
+}
+
+/// Host-accelerated version of `feed_gles_bytes` routing GLESv2/v3 opcodes through `GlSys`.
+pub fn GoldfishGlesHost.feed_gles_bytes_host(
+    mut host: GoldfishGlesHost,
+    conn_id: u32,
+    data: [u8],
+    mut fb: display.Framebuffer
+) -> Vec<u8> needs { GlSys } {
+    let out: Vec<u8> = []
+    host.feed_gles_bytes_host_into(conn_id, data, mut fb, mut out)
     out
 }

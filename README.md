@@ -2,9 +2,9 @@
 
 A from-scratch **WHPX Hypervisor VMM**, **Android 14 Emulator**, **Hardware WGL OpenGL ES 3.0 GPU Bridge**, **Blood Guest/Image Builder**, and **VirtIO/PCI stack** written in **[Blood](https://github.com/anomalyco/blood)** (`0.0.23`) for Windows 11 x86-64.
 
-- **Single native executable:** **`~1.24 MB`** (`target\blood-android-emu.exe`, `1,297,408` bytes)
+- **Single native executable:** **`~1.27 MB`** (`target\blood-android-emu.exe`, `1,335,808` bytes)
 - **Test suite:** **`53 / 53` passing** (`blood check`, `blood test`, including `@budget(max_heap_allocs: 0)` GLES hot-path test, 4-vCPU SMP ACPI/MP table tests, `virtio-vsock` credit flow-control test, and device snapshot round-trip tests) + `gl-selftest` (`hw_wgl_es3`)
-- **Live Android 14 boot:** Boots `Linux 6.1.23-android14-4` (`kernel-ranchu`) all the way to **`sys.boot_completed=1`** and **Pixel Launcher** with **4-vCPU SMP** (`nproc=4`, CPUs `0-3`), **hardware WGL OpenGL ES 3.0** (with automatic CPU software fallback), **direct WGL `SwapBuffers` presentation** (zero `glReadPixels` stalls), **persistent 2 GiB NTFS-sparse ext4 `/data`**, **live flow-controlled `virtio-vsock` ADB (`127.0.0.1:5555`)**, and **full WHPX VM snapshots** — capable of installing and running real x86_64 APKs including Flutter/Impeller OpenGLES apps.
+- **Live Android 14 boot:** Boots `Linux 6.1.23-android14-4` (`kernel-ranchu`) all the way to **`sys.boot_completed=1`** and **Pixel Launcher** in **`22.88 s`** (`13.7 s` host CPU) with **4-vCPU SMP** (`nproc=4`, CPUs `0-3`), **hardware WGL OpenGL ES 3.0** on a **dedicated GL worker thread** with **shadow GL state validation** (and automatic CPU software fallback), **direct WGL `SwapBuffers` presentation**, **async zero-copy per-disk VirtIO-blk**, **zero-copy `goldfish_pipe` DMA**, **persistent 2 GiB NTFS-sparse ext4 `/data`**, **live flow-controlled `virtio-vsock` ADB**, and **~1 s `mmap` CoW WHPX VM snapshots** (`640–750 ms` restore, **1.1–1.2 GB RSS**, **`8.2 MB`** compacted GL journal) — capable of installing and running real x86_64 APKs including Flutter/Impeller OpenGLES apps.
 
 ---
 
@@ -13,14 +13,24 @@ A from-scratch **WHPX Hypervisor VMM**, **Android 14 Emulator**, **Hardware WGL 
 | Stage | vCPUs | Time to `sys.boot_completed=1` / Live ADB | Host CPU | Working Set | Direct WGL Posts |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Phase 4C** (baseline) | 1 | ~124–195 s | — | ~2,627 MB | 0% (`glReadPixels`) |
-| **Phase 5A** (zero-alloc GLES + direct WGL + persistent `/data` + quiet boot) | 1 | **51.2 s** | 11.1 s | 1,999 MB | 2,144 / 2,144 (100%) |
+| **Phase 5A** (zero-alloc GLES + direct WGL + persistent `/data` + quiet boot) | 1 | 51.2 s | 11.1 s | 1,999 MB | 2,144 / 2,144 (100%) |
 | **Phase 5B** (4-vCPU SMP, single `bus_mx`) | 4 (`0-3`) | 105.0 s | 44.8 s | 2,324 MB | 1,906 / 1,906 (100%) |
-| **Phase 5C** (4-vCPU SMP + split `bus_mx`/`blk_mx`/`gfx_mx` locks) | 4 (`0-3`) | **42.8 s** (2.45× faster than 5B) | 45.5 s | 2,385 MB | 1,568 / 1,568 (100%) |
-| **Phase 5C Snapshot Resume** (`--snapshot-load`) | 4 (`0-3`) | **32.0 s** (`2.2 s` host CPU, 0 s Android boot) | **2.2 s** | 2,793 MB | 100 / 100 (100%) |
+| **Phase 5C** (4-vCPU SMP + split `bus_mx`/`blk_mx`/`gfx_mx` locks) | 4 (`0-3`) | 42.8 s | 45.5 s | 2,385 MB | 1,568 / 1,568 (100%) |
+| **Phase 5C Snapshot Resume** (`ram.bin` + 226.8 MB GL journal + disk clone) | 4 (`0-3`) | 32.04 s (`32,234 ms` restore) | 2.2 s | 2,793 MB | 100 / 100 (100%) |
+| **Phase 6** (dedicated GL thread + shadow state + async zero-copy blk & pipe) | 4 (`0-3`) | **22.88 s** (1.87× faster than 5C, 4.59× vs 5B) | **13.7 s** (3.3× less CPU) | 2,674 MB | 726 / 726 (100%) |
+| **Phase 6 Snapshot Save** (coalesced sparse `ram.raw` + compacted GL journal) | 4 (`0-3`) | **11.92 s** save (`11,922 ms`, 2.68× faster vs 5C's `31.9 s`) | — | — | `gl_journal.bin`: **8.22 MB** (27.6× smaller) |
+| **Phase 6 Resume — Parallel Sparse** (`--no-snapshot-mmap`, 4-thread `VirtualAlloc`) | 4 (`0-3`) | **4.90–6.41 s** (`3,047–4,296 ms` restore, **7.5–10.6× faster** than 5C) | 12.4–14.1 s | 2,342–2,352 MB | 120–138 (100%) |
+| **Phase 6 Resume — `mmap` CoW (default)** (`FILE_MAP_COPY` + RO CoW disks) | 4 (`0-3`) | **3.76–4.21 s** (**`640–750 ms` restore**, **43–50× faster** than 5C) | 12.1–12.5 s | **1,128–1,205 MB** (**2.1× less RAM**) | 104–186 (100%) |
 
-- Phase 5A cut **IO VM exits by 12.4×** (`548,213` → `44,160`) and eliminated per-opcode `64 KiB` GLES heap churn and per-frame `glReadPixels` + GDI blits.
-- Phase 5C split the global SMP device lock into independent `bus_mx`, leaf `blk_mx`, and leaf `gfx_mx` mutexes (canonical lock order `bus_mx -> gfx_mx`), cutting 4-vCPU warm boot from `105.0 s` down to **`42.8 s`**.
-- Full 4-vCPU VM snapshots save/restore vCPU registers (`GPRs`, `CRs`, `DRs`, `XCR0`, segments, MSRs, `XSAVE`, LAPIC `InterruptControllerState2`), sparse guest RAM, full device state, sparse `/data` + `/metadata`, and a replayed GLES state journal.
+- **Phase 5A** cut IO VM exits by 12.4× (`548,213` → `44,160`) and eliminated per-opcode `64 KiB` GLES heap churn and per-frame `glReadPixels` + GDI blits.
+- **Phase 5C** split the global SMP device lock into independent `bus_mx`, leaf `blk_mx`, and leaf `gfx_mx` mutexes (`bus_mx -> gfx_mx`), cutting 4-vCPU warm boot from `105.0 s` down to `42.8 s`.
+- **Phase 6** added five orthogonal speedups:
+  1. **Sub-second `mmap` CoW Snapshots + Compacted GL Journal:** Coalesced NTFS-sparse `ram.raw`/`as_ram.raw` mapped with `PAGE_WRITECOPY` / `FILE_MAP_COPY` (with 4-thread parallel sparse `VirtualAlloc` fallback via `--no-snapshot-mmap`), zero-copy immutable read-only snapshot disks (use `--snapshot-clone-disk` to clone into `--state-dir`), and 2-pass GL journal compaction pruning dead-context texture uploads (`226.8 MB` → **`8.22 MB`**, **27.6× smaller**).
+  2. **Shadow GL State Validation (`c/gl_shim.c`):** Tracks bound FBO/VAO/VBO/EBO sizes in shadow structs to eliminate per-draw `glGetIntegerv` / `glGetVertexAttribiv` driver round-trips.
+  3. **Dedicated GL Worker Thread (`c/gl_shim.c`):** Keeps WGL contexts permanently bound on a single worker thread with a hybrid spin/event RPC queue, eliminating cross-thread `wglMakeCurrent(NULL, NULL)` churn.
+  4. **Zero-Copy Async Per-Disk VirtIO-blk Worker Pool (`c/disk_shim.c`):** 4-slot per-disk worker threads read/write directly between host files and guest RAM pointers, update the guest `used` ring with `MemoryBarrier()`, inject IOAPIC IRQs directly via `whpx_request_irq_ex`, and preserve latched ISRs across snapshot save/restore.
+  5. **Zero-Copy `goldfish_pipe` DMA & Batching (`src/hw/goldfish_pipe.blood`):** Bulk descriptor header reads, reusable `io_buf`/`cmd_hdr_buf`, cursor-based `rx_pos` reads, and direct reply appending into `rx_bytes` via `feed_gles_bytes_host_into`.
+- Snapshot immutability was verified with back-to-back resumes from `target\snapshots\fast` launching `com.foam.foam_mobile/.MainActivity` (`PIDs 2007/1896`, `screencap` `7,933/7,829 B`, `nproc=4`, `0-3`, `window_closed`) with zero changes to snapshot file sizes or timestamps.
 
 ---
 
@@ -87,13 +97,13 @@ blood build -o target\blood-android-emu.exe
 .\target\blood-android-emu.exe boot-kernel `
   --image-dir "%ANDROID_HOME%\system-images\android-34\google_apis\x86_64" `
   --ram-mb 2048 --cpus 4 --timeout-ms 0 --window `
-  --snapshot-save target\snapshots\launcher
+  --snapshot-save target\snapshots\fast
 
-# Resume instantly from a saved VM snapshot (pass --no-persist to skip copying userdata-2g.img)
+# Resume in ~0.7 s (mmap CoW RAM + read-only CoW disks + compacted 8 MB GL journal)
 .\target\blood-android-emu.exe boot-kernel `
   --image-dir "%ANDROID_HOME%\system-images\android-34\google_apis\x86_64" `
   --timeout-ms 0 --window `
-  --snapshot-load target\snapshots\launcher
+  --snapshot-load target\snapshots\fast
 ```
 
 Useful flags for `boot-kernel`:
@@ -102,7 +112,9 @@ Useful flags for `boot-kernel`:
 - `--timeout-ms <N>` — Run duration in ms (`0` = unlimited interactive mode).
 - `--window` / `--dump-fb <out.ppm>` — Show interactive Win32 window (direct WGL presentation) or dump final framebuffer.
 - `--state-dir <dir>` / `--no-persist` — Persist sparse `userdata-2g.img` & `metadata.img` across boots (default `target\state`), or run volatile.
-- `--snapshot-save <dir>` / `--snapshot-load <dir>` — Save on clean exit (`window_closed` / `timeout` / `max_exits`) or restore a full VM snapshot.
+- `--snapshot-save <dir>` / `--snapshot-load <dir>` — Save on clean exit (`window_closed` / `timeout` / `max_exits`) or restore a full VM snapshot (default: `mmap` CoW RAM + read-only CoW disks).
+- `--no-snapshot-mmap` — Use 4-thread parallel sparse `VirtualAlloc` RAM loading instead of `FILE_MAP_COPY` `mmap` CoW on `--snapshot-load`.
+- `--snapshot-clone-disk` — Clone snapshot `userdata-2g.img`/`metadata.img` into `--state-dir` on `--snapshot-load` instead of opening them read-only CoW.
 - `--verbose` — Restore verbose guest serial (`loglevel=7`, `earlyprintk`) and `logcat *:W` (quiet by default for ~12× fewer IO VM exits).
 - `--adb-port <port>` — Host loopback TCP port bridged to guest `virtio-vsock` ADB (default `5555`).
 
@@ -120,14 +132,12 @@ adb -s 127.0.0.1:5555 exec-out screencap -p > screen.png
 
 ## Scope & Next Milestones
 
-**Works today:** From-scratch 4-vCPU SMP WHPX hypervisor with split `bus`/`blk`/`gfx` locks, full Android 14 userspace boot to Pixel Launcher, hardware WGL ES 3.0 + direct `SwapBuffers` presentation (with automatic CPU fallback), persistent 2 GiB NTFS-sparse ext4 `/data`, live flow-controlled `virtio-vsock` ADB (capable of installing and running large `x86_64` Flutter/Impeller APKs), and full WHPX VM snapshots with GL state journaling. *(Proprietary Google Play Store / GMS binaries are not included in this repository.)*
+**Works today:** From-scratch 4-vCPU SMP WHPX hypervisor with split `bus`/`blk`/`gfx` locks, full Android 14 userspace boot to Pixel Launcher in `22.88 s`, dedicated-thread hardware WGL ES 3.0 with shadow GL state validation + direct `SwapBuffers` presentation (automatic CPU fallback), async zero-copy per-disk VirtIO-blk, zero-copy `goldfish_pipe` DMA, persistent 2 GiB NTFS-sparse ext4 `/data`, live flow-controlled `virtio-vsock` ADB (capable of installing and running large `x86_64` Flutter/Impeller APKs), and sub-second `mmap` CoW WHPX VM snapshots (`640–750 ms` restore, `8.22 MB` compacted GL journal). *(Proprietary Google Play Store / GMS binaries are not included in this repository.)*
 
 **Planned improvements:**
-1. **Memory-mapped (`MapViewOfFile`) snapshot RAM + GL journal compaction** — target ~1–3 s snapshot resume (avoiding the 1.86 GB RAM file copy and 226 MB GL journal replay).
-2. **Shadow GL state validation in `c/gl_shim.c`** — eliminate per-draw `glGetIntegerv` / `glGetVertexAttribiv` driver round-trips for higher FPS.
-3. **Dedicated GL worker thread & async VirtIO-blk I/O** — eliminate cross-thread `wglMakeCurrent(NULL, NULL)` handoffs and synchronous host disk waits.
-4. **Full `virtio-net` TCP/UDP/DNS host forwarding** and **Vulkan `gfxstream`** support.
-5. Remaining GLESv3 edge opcodes (e.g. `2307`) and audio/camera devices.
+1. **Full `virtio-net` TCP/UDP/DNS host forwarding** and **Vulkan `gfxstream`** support.
+2. **Remaining GLESv3 edge opcodes** (e.g. `2307`) and audio/camera devices.
+3. **Incremental dirty-page snapshot saves** (`WHvQueryGpaRangeDirtyBitmap` / write-tracking) for sub-second snapshot save times.
 
 ---
 

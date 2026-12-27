@@ -55,6 +55,7 @@ pub struct PipeChannel {
     pub closed: bool = false
     pub handshake_buf: Vec<u8> = []
     pub rx_bytes: Vec<u8> = []
+    pub rx_pos: u64 = 0
     pub tx_count: u64 = 0
 }
 
@@ -74,6 +75,9 @@ pub struct GoldfishPipe {
     pub adb_commands: u64 = 0
     pub v2_opens: u64 = 0
     pub v2_cmds: u64 = 0
+    /// Reusable DMA scratch buffers for `goldfish_pipe_v2` commands (zero per-op alloc).
+    pub io_buf: Vec<u8> = []
+    pub cmd_hdr_buf: Vec<u8> = []
 }
 
 pub fn GoldfishPipe.new() -> GoldfishPipe {
@@ -123,6 +127,17 @@ priv fn queue_signal(mut gp: GoldfishPipe, pipe_id: u32, flags: u32) {
     gp.pending_signals_flags.push(flags)
 }
 
+priv fn rd_hdr_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() |
+    (b[off + 1].to_u32() << 8) |
+    (b[off + 2].to_u32() << 16) |
+    (b[off + 3].to_u32() << 24)
+}
+
+priv fn rd_hdr_u64(b: [u8], off: u64) -> u64 {
+    rd_hdr_u32(b, off).to_u64() | (rd_hdr_u32(b, off + 4).to_u64() << 32)
+}
+
 priv fn dispatch_v2_service(
     mut gp: GoldfishPipe,
     ch_idx: u64,
@@ -139,8 +154,9 @@ priv fn dispatch_v2_service(
         for i in 0..rep.len() { gp.channels[ch_idx].rx_bytes.push(rep[i]) }
     } else if svc == "pipe:opengles" {
         gp.gles_submissions += 1
-        let rep = gles.feed_gles_bytes_host(stream_id, payload, mut fb)
-        for i in 0..rep.len() { gp.channels[ch_idx].rx_bytes.push(rep[i]) }
+        let rx_out = std.mem.take(mut gp.channels[ch_idx].rx_bytes)
+        gles.feed_gles_bytes_host_into(stream_id, payload, mut fb, mut rx_out)
+        gp.channels[ch_idx].rx_bytes = move rx_out
     } else if svc == "pipe:qemud:boot-properties" {
         let req = std.text.from_utf8_slice(payload) ?? ""
         if req.contains("list") {
@@ -264,7 +280,7 @@ pub fn GoldfishPipe.service_cmd_host(
 
     if cmd == GPIPE_CMD_POLL {
         let flags: u32 = GPIPE_POLL_OUT
-        if !gp.channels[ch_idx].rx_bytes.is_empty() { flags |= GPIPE_POLL_IN }
+        if gp.channels[ch_idx].rx_bytes.len() > gp.channels[ch_idx].rx_pos { flags |= GPIPE_POLL_IN }
         if gp.channels[ch_idx].closed { flags |= GPIPE_POLL_HUP }
         let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_STATUS, flags) catch { arch.VmmError { .. } => () }
         return flush_signals_host(mut gp, mut mem)
@@ -273,20 +289,59 @@ pub fn GoldfishPipe.service_cmd_host(
     if cmd == GPIPE_CMD_WRITE_BUFFER {
         let raw_cnt = mem.read_u32(cmd_gpa + GPIPE_CMD_OFF_BUF_COUNT) catch { arch.VmmError { .. } => 0 }
         let cnt = if raw_cnt > GPIPE_MAX_RW_BUFS { GPIPE_MAX_RW_BUFS } else { raw_cnt }
-        let gathered: Vec<u8> = []
-        for i in 0..cnt {
-            let ptr = mem.read_u64(cmd_gpa + GPIPE_CMD_OFF_PTRS + i.to_u64() * 8) catch { arch.VmmError { .. } => 0 }
-            let sz = mem.read_u32(cmd_gpa + GPIPE_CMD_OFF_SIZES + i.to_u64() * 4) catch { arch.VmmError { .. } => 0 }
-            if ptr == 0 || sz == 0 || sz > 16 * 1024 * 1024 { continue }
-            let seg = mem.read_vec(ptr, sz.to_u64()) catch { arch.VmmError { .. } => [] }
-            for k in 0..seg.len() { gathered.push(seg[k]) }
+        let cnt_u = cnt.to_u64()
+        let hdr_need = GPIPE_MAX_RW_BUFS.to_u64() * 12
+        if gp.cmd_hdr_buf.len() < hdr_need {
+            gp.cmd_hdr_buf = Vec.filled<u8>(hdr_need, 0)
         }
-        let total_len = gathered.len().to_u32()
-        gp.channels[ch_idx].tx_count += gathered.len()
+        let sizes_base = GPIPE_MAX_RW_BUFS.to_u64() * 8
+        let total_len_u64: u64 = 0
+        if cnt_u > 0 {
+            let hdr_ok = true
+            let _ = mem.read_bytes_into(cmd_gpa + GPIPE_CMD_OFF_PTRS, mut gp.cmd_hdr_buf.slice_mut(0, cnt_u * 8)) catch {
+                arch.VmmError { .. } => hdr_ok = false
+            }
+            if hdr_ok {
+                let _ = mem.read_bytes_into(cmd_gpa + GPIPE_CMD_OFF_SIZES, mut gp.cmd_hdr_buf.slice_mut(sizes_base, sizes_base + cnt_u * 4)) catch {
+                    arch.VmmError { .. } => hdr_ok = false
+                }
+            }
+            if hdr_ok {
+                for i in 0..cnt_u {
+                    let ptr = rd_hdr_u64(gp.cmd_hdr_buf.view_of(), i * 8)
+                    let sz = rd_hdr_u32(gp.cmd_hdr_buf.view_of(), sizes_base + i * 4)
+                    if ptr == 0 || sz == 0 || sz > 16 * 1024 * 1024 { continue }
+                    total_len_u64 += sz.to_u64()
+                }
+            } else {
+                cnt = 0
+                cnt_u = 0
+            }
+        }
+
+        let io = std.mem.take(mut gp.io_buf)
+        if io.len() < total_len_u64 {
+            let grow = if total_len_u64 < 65536 { 65536 } else { total_len_u64 }
+            io = Vec.filled<u8>(grow, 0)
+        }
+        let write_off: u64 = 0
+        for i in 0..cnt_u {
+            let ptr = rd_hdr_u64(gp.cmd_hdr_buf.view_of(), i * 8)
+            let sz = rd_hdr_u32(gp.cmd_hdr_buf.view_of(), sizes_base + i * 4)
+            if ptr == 0 || sz == 0 || sz > 16 * 1024 * 1024 { continue }
+            let sz_u = sz.to_u64()
+            let read_ok = true
+            let _ = mem.read_bytes_into(ptr, mut io.slice_mut(write_off, write_off + sz_u)) catch {
+                arch.VmmError { .. } => read_ok = false
+            }
+            if read_ok { write_off += sz_u }
+        }
+        let total_len = write_off.to_u32()
+        gp.channels[ch_idx].tx_count += write_off
         let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_CONSUMED, total_len) catch { arch.VmmError { .. } => () }
 
         if !gp.channels[ch_idx].opened {
-            for k in 0..gathered.len() { gp.channels[ch_idx].handshake_buf.push(gathered[k]) }
+            for k in 0..write_off { gp.channels[ch_idx].handshake_buf.push(io[k]) }
             let nul_pos: Option<u64> = .None
             for k in 0..gp.channels[ch_idx].handshake_buf.len() {
                 if gp.channels[ch_idx].handshake_buf[k] == 0 {
@@ -298,6 +353,7 @@ pub fn GoldfishPipe.service_cmd_host(
                 let svc = std.text.from_utf8_slice(gp.channels[ch_idx].handshake_buf[0..np]) ?? ""
                 if !is_supported_v2_service(svc) {
                     gp.channels[ch_idx].closed = true
+                    gp.io_buf = move io
                     let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_STATUS, GPIPE_ERR_IO) catch { arch.VmmError { .. } => () }
                     return flush_signals_host(mut gp, mut mem)
                 }
@@ -320,10 +376,11 @@ pub fn GoldfishPipe.service_cmd_host(
                 }
             }
         } else {
-            dispatch_v2_service(mut gp, ch_idx, pipe_id, gathered.view_of(), mut gles, mut fb)
+            dispatch_v2_service(mut gp, ch_idx, pipe_id, io[0..write_off], mut gles, mut fb)
         }
+        gp.io_buf = move io
 
-        if !gp.channels[ch_idx].rx_bytes.is_empty() && gp.channels[ch_idx].wake_on_read {
+        if gp.channels[ch_idx].rx_bytes.len() > gp.channels[ch_idx].rx_pos && gp.channels[ch_idx].wake_on_read {
             gp.channels[ch_idx].wake_on_read = false
             queue_signal(mut gp, pipe_id, GPIPE_WAKE_READ)
         }
@@ -332,7 +389,9 @@ pub fn GoldfishPipe.service_cmd_host(
     }
 
     if cmd == GPIPE_CMD_READ_BUFFER {
-        let avail = gp.channels[ch_idx].rx_bytes.len()
+        let rpos = gp.channels[ch_idx].rx_pos
+        let rlen = gp.channels[ch_idx].rx_bytes.len()
+        let avail = if rlen > rpos { rlen - rpos } else { 0 }
         if avail == 0 {
             let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_CONSUMED, 0) catch { arch.VmmError { .. } => () }
             let st: u32 = if gp.channels[ch_idx].closed { 0 } else { GPIPE_ERR_AGAIN }
@@ -341,25 +400,46 @@ pub fn GoldfishPipe.service_cmd_host(
         }
         let raw_cnt = mem.read_u32(cmd_gpa + GPIPE_CMD_OFF_BUF_COUNT) catch { arch.VmmError { .. } => 0 }
         let cnt = if raw_cnt > GPIPE_MAX_RW_BUFS { GPIPE_MAX_RW_BUFS } else { raw_cnt }
-        let copied: u64 = 0
-        for i in 0..cnt {
-            if copied >= avail { break }
-            let ptr = mem.read_u64(cmd_gpa + GPIPE_CMD_OFF_PTRS + i.to_u64() * 8) catch { arch.VmmError { .. } => 0 }
-            let sz = mem.read_u32(cmd_gpa + GPIPE_CMD_OFF_SIZES + i.to_u64() * 4) catch { arch.VmmError { .. } => 0 }
-            if ptr == 0 || sz == 0 || sz > 16 * 1024 * 1024 { continue }
-            let rem = avail - copied
-            let take = if sz.to_u64() < rem { sz.to_u64() } else { rem }
-            let _ = mem.write_bytes(ptr, gp.channels[ch_idx].rx_bytes[copied..copied + take]) catch { arch.VmmError { .. } => break }
-            copied += take
+        let cnt_u = cnt.to_u64()
+        let hdr_need = GPIPE_MAX_RW_BUFS.to_u64() * 12
+        if gp.cmd_hdr_buf.len() < hdr_need {
+            gp.cmd_hdr_buf = Vec.filled<u8>(hdr_need, 0)
         }
-        if copied >= avail {
-            gp.channels[ch_idx].rx_bytes = []
-        } else if copied > 0 {
-            let rem_bytes = Vec.with_capacity<u8>(avail - copied)
-            for k in copied..avail {
-                rem_bytes.push(gp.channels[ch_idx].rx_bytes[k])
+        let sizes_base = GPIPE_MAX_RW_BUFS.to_u64() * 8
+        let copied: u64 = 0
+        if cnt_u > 0 {
+            let hdr_ok = true
+            let _ = mem.read_bytes_into(cmd_gpa + GPIPE_CMD_OFF_PTRS, mut gp.cmd_hdr_buf.slice_mut(0, cnt_u * 8)) catch {
+                arch.VmmError { .. } => hdr_ok = false
             }
-            gp.channels[ch_idx].rx_bytes = rem_bytes
+            if hdr_ok {
+                let _ = mem.read_bytes_into(cmd_gpa + GPIPE_CMD_OFF_SIZES, mut gp.cmd_hdr_buf.slice_mut(sizes_base, sizes_base + cnt_u * 4)) catch {
+                    arch.VmmError { .. } => hdr_ok = false
+                }
+            }
+            if hdr_ok {
+                for i in 0..cnt_u {
+                    if copied >= avail { break }
+                    let ptr = rd_hdr_u64(gp.cmd_hdr_buf.view_of(), i * 8)
+                    let sz = rd_hdr_u32(gp.cmd_hdr_buf.view_of(), sizes_base + i * 4)
+                    if ptr == 0 || sz == 0 || sz > 16 * 1024 * 1024 { continue }
+                    let rem = avail - copied
+                    let take = if sz.to_u64() < rem { sz.to_u64() } else { rem }
+                    let _ = mem.write_bytes(ptr, gp.channels[ch_idx].rx_bytes[rpos + copied..rpos + copied + take]) catch { arch.VmmError { .. } => break }
+                    copied += take
+                }
+            }
+        }
+        let new_pos = rpos + copied
+        if new_pos >= rlen {
+            gp.channels[ch_idx].rx_bytes.clear()
+            gp.channels[ch_idx].rx_pos = 0
+        } else if new_pos >= 65536 {
+            let tail = gp.channels[ch_idx].rx_bytes.slice(new_pos, rlen)
+            gp.channels[ch_idx].rx_bytes = move tail
+            gp.channels[ch_idx].rx_pos = 0
+        } else {
+            gp.channels[ch_idx].rx_pos = new_pos
         }
         let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_CONSUMED, copied.to_u32()) catch { arch.VmmError { .. } => () }
         let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_STATUS, 0) catch { arch.VmmError { .. } => () }
@@ -374,7 +454,7 @@ pub fn GoldfishPipe.service_cmd_host(
 
     if cmd == GPIPE_CMD_WAKE_ON_READ {
         let _ = mem.write_u32(cmd_gpa + GPIPE_CMD_OFF_STATUS, 0) catch { arch.VmmError { .. } => () }
-        if !gp.channels[ch_idx].rx_bytes.is_empty() {
+        if gp.channels[ch_idx].rx_bytes.len() > gp.channels[ch_idx].rx_pos {
             queue_signal(mut gp, pipe_id, GPIPE_WAKE_READ)
         } else if gp.channels[ch_idx].closed {
             queue_signal(mut gp, pipe_id, GPIPE_WAKE_CLOSED)
@@ -436,21 +516,23 @@ pub fn GoldfishPipe.read_pipe(mut gp: GoldfishPipe, channel_id: u32, max_len: u6
     let out: Vec<u8> = []
     for i in 0..gp.channels.len() {
         if gp.channels[i].id == channel_id {
-            let take = if max_len < gp.channels[i].rx_bytes.len() {
-                max_len
-            } else {
-                gp.channels[i].rx_bytes.len()
-            }
+            let rpos = gp.channels[i].rx_pos
+            let rlen = gp.channels[i].rx_bytes.len()
+            let avail = if rlen > rpos { rlen - rpos } else { 0 }
+            let take = if max_len < avail { max_len } else { avail }
             for k in 0..take {
-                out.push(gp.channels[i].rx_bytes[k])
+                out.push(gp.channels[i].rx_bytes[rpos + k])
             }
-            let avail = gp.channels[i].rx_bytes.len()
-            if take >= avail {
-                gp.channels[i].rx_bytes = []
-            } else if take > 0 {
-                let rem = Vec.with_capacity<u8>(avail - take)
-                for k in take..avail { rem.push(gp.channels[i].rx_bytes[k]) }
-                gp.channels[i].rx_bytes = rem
+            let new_pos = rpos + take
+            if new_pos >= rlen {
+                gp.channels[i].rx_bytes.clear()
+                gp.channels[i].rx_pos = 0
+            } else if new_pos >= 65536 {
+                let tail = gp.channels[i].rx_bytes.slice(new_pos, rlen)
+                gp.channels[i].rx_bytes = move tail
+                gp.channels[i].rx_pos = 0
+            } else {
+                gp.channels[i].rx_pos = new_pos
             }
             return out
         }

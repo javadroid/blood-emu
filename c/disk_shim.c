@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern int32_t whpx_request_irq_ex(uint64_t part, uint32_t vector, uint32_t dest, uint32_t is_logical, uint32_t is_level);
+
 static uint64_t open_common(const char* path, DWORD access, DWORD disposition, uint64_t* out_size) {
     if (!path || !out_size) return 0;
     *out_size = 0;
@@ -121,6 +123,219 @@ int32_t disk_flush(uint64_t handle) {
 void disk_close(uint64_t handle) {
     if (handle != 0) {
         CloseHandle((HANDLE)(uintptr_t)handle);
+    }
+}
+
+int32_t disk_read_raw(uint64_t handle, uint64_t offset, uint64_t dst_ptr, uint64_t len) {
+    if (dst_ptr == 0) return -1;
+    return disk_read(handle, offset, (uint8_t*)(uintptr_t)dst_ptr, len);
+}
+
+int32_t disk_write_raw(uint64_t handle, uint64_t offset, uint64_t src_ptr, uint64_t len) {
+    if (src_ptr == 0) return -1;
+    return disk_write(handle, offset, (const uint8_t*)(uintptr_t)src_ptr, len);
+}
+
+/* ---- 4-slot per-disk async VirtIO-blk worker pool (zero-copy direct-to-RAM) ---- */
+#define MAX_ASYNC_BLK_SLOTS 4
+#define ASYNC_RING_CAP      256
+#define ASYNC_MAX_DESCS     128
+
+typedef struct AsyncBlkJob {
+    uint64_t handle;
+    uint64_t ram_ptr;
+    uint64_t ram_size;
+    uint64_t part;
+    uint64_t used_addr;
+    uint32_t q_num;
+    uint32_t head;
+    uint32_t is_write;
+    uint64_t disk_offset;
+    uint32_t desc_count;
+    uint64_t desc_addrs[ASYNC_MAX_DESCS];
+    uint32_t desc_lens[ASYNC_MAX_DESCS];
+    uint64_t status_addr;
+    uint64_t irq_info; /* vec[15:0] | dest[47:16] | logical[48] | level[49] */
+} AsyncBlkJob;
+
+typedef struct AsyncBlkSlot {
+    INIT_ONCE once;
+    CRITICAL_SECTION cs;
+    HANDLE thread;
+    HANDLE ev_work;
+    HANDLE ev_idle;
+    volatile LONG in_flight;
+    volatile LONG isr;
+    uint32_t head;
+    uint32_t tail;
+    AsyncBlkJob ring[ASYNC_RING_CAP];
+} AsyncBlkSlot;
+
+static AsyncBlkSlot g_blk_slots[MAX_ASYNC_BLK_SLOTS];
+
+static DWORD WINAPI blk_worker_proc(LPVOID arg) {
+    AsyncBlkSlot* s = (AsyncBlkSlot*)arg;
+    for (;;) {
+        AsyncBlkJob job;
+        int have = 0;
+        EnterCriticalSection(&s->cs);
+        if (s->head != s->tail) {
+            job = s->ring[s->head % ASYNC_RING_CAP];
+            s->head++;
+            have = 1;
+        }
+        LeaveCriticalSection(&s->cs);
+        if (!have) {
+            WaitForSingleObject(s->ev_work, 100);
+            continue;
+        }
+
+        uint8_t* ram = (uint8_t*)(uintptr_t)job.ram_ptr;
+        uint8_t status = 0; /* VIRTIO_BLK_S_OK */
+        uint32_t written = 0;
+        uint64_t off = job.disk_offset;
+
+        for (uint32_t i = 0; i < job.desc_count; ++i) {
+            uint64_t addr = job.desc_addrs[i];
+            uint32_t len = job.desc_lens[i];
+            if (addr > job.ram_size || (uint64_t)len > job.ram_size - addr) {
+                status = 1; /* VIRTIO_BLK_S_IOERR */
+                break;
+            }
+            if (len > 0) {
+                int32_t rc = job.is_write
+                    ? disk_write(job.handle, off, ram + addr, (uint64_t)len)
+                    : disk_read(job.handle, off, ram + addr, (uint64_t)len);
+                if (rc != 0) status = 1;
+                if (!job.is_write) written += len;
+                off += (uint64_t)len;
+            }
+        }
+        if (job.status_addr < job.ram_size) {
+            ram[job.status_addr] = status;
+        }
+        written += 1u;
+
+        if (job.q_num > 0 && job.used_addr <= job.ram_size &&
+            4ull + (uint64_t)job.q_num * 8ull <= job.ram_size - job.used_addr) {
+            uint16_t* used_idx_p = (uint16_t*)(ram + job.used_addr + 2);
+            uint16_t used_idx = *used_idx_p;
+            uint32_t rslot = (uint32_t)used_idx % job.q_num;
+            uint32_t* elem = (uint32_t*)(ram + job.used_addr + 4 + (uint64_t)rslot * 8ull);
+            elem[0] = job.head;
+            elem[1] = written;
+            MemoryBarrier();
+            *used_idx_p = (uint16_t)(used_idx + 1u);
+            MemoryBarrier();
+        }
+
+        InterlockedOr(&s->isr, 1);
+        if (job.part != 0) {
+            uint32_t vec = (uint32_t)(job.irq_info & 0xFFFFull);
+            uint32_t dest = (uint32_t)((job.irq_info >> 16) & 0xFFFFFFFFull);
+            uint32_t is_logical = (uint32_t)((job.irq_info >> 48) & 1ull);
+            uint32_t is_level = (uint32_t)((job.irq_info >> 49) & 1ull);
+            (void)whpx_request_irq_ex(job.part, vec, dest, is_logical, is_level);
+        }
+
+        if (InterlockedDecrement(&s->in_flight) == 0) {
+            SetEvent(s->ev_idle);
+        }
+    }
+    return 0;
+}
+
+static BOOL CALLBACK init_blk_slot_once(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)ctx;
+    AsyncBlkSlot* s = (AsyncBlkSlot*)param;
+    InitializeCriticalSection(&s->cs);
+    s->ev_work = CreateEventA(NULL, FALSE, FALSE, NULL);
+    s->ev_idle = CreateEventA(NULL, TRUE, TRUE, NULL);
+    s->in_flight = 0;
+    s->isr = 0;
+    s->head = 0;
+    s->tail = 0;
+    s->thread = CreateThread(NULL, 0, blk_worker_proc, s, 0, NULL);
+    return TRUE;
+}
+
+static AsyncBlkSlot* get_blk_slot(int32_t slot) {
+    if (slot < 0 || slot >= MAX_ASYNC_BLK_SLOTS) return NULL;
+    AsyncBlkSlot* s = &g_blk_slots[slot];
+    InitOnceExecuteOnce(&s->once, init_blk_slot_once, s, NULL);
+    return s;
+}
+
+int32_t disk_async_submit(
+    int32_t slot,
+    uint64_t handle,
+    uint64_t ram_ptr,
+    uint64_t ram_size,
+    uint64_t part,
+    uint64_t used_addr,
+    uint32_t q_num,
+    uint32_t head,
+    uint32_t is_write,
+    uint64_t disk_offset,
+    const uint64_t* desc_addrs,
+    const uint32_t* desc_lens,
+    uint32_t desc_count,
+    uint64_t status_addr,
+    uint64_t irq_info
+) {
+    AsyncBlkSlot* s = get_blk_slot(slot);
+    if (!s || !s->thread || handle == 0 || ram_ptr == 0 || desc_count > ASYNC_MAX_DESCS) return -1;
+    if (desc_count > 0 && (!desc_addrs || !desc_lens)) return -1;
+
+    EnterCriticalSection(&s->cs);
+    if ((s->tail - s->head) >= ASYNC_RING_CAP) {
+        LeaveCriticalSection(&s->cs);
+        return -2; /* ring full: caller should drain & fall back to sync */
+    }
+    AsyncBlkJob* j = &s->ring[s->tail % ASYNC_RING_CAP];
+    j->handle = handle;
+    j->ram_ptr = ram_ptr;
+    j->ram_size = ram_size;
+    j->part = part;
+    j->used_addr = used_addr;
+    j->q_num = q_num;
+    j->head = head;
+    j->is_write = is_write;
+    j->disk_offset = disk_offset;
+    j->desc_count = desc_count;
+    for (uint32_t i = 0; i < desc_count; ++i) {
+        j->desc_addrs[i] = desc_addrs[i];
+        j->desc_lens[i] = desc_lens[i];
+    }
+    j->status_addr = status_addr;
+    j->irq_info = irq_info;
+    s->tail++;
+    if (InterlockedIncrement(&s->in_flight) == 1) {
+        ResetEvent(s->ev_idle);
+    }
+    LeaveCriticalSection(&s->cs);
+    SetEvent(s->ev_work);
+    return 0;
+}
+
+int32_t disk_async_take_isr(int32_t slot) {
+    if (slot < 0 || slot >= MAX_ASYNC_BLK_SLOTS) return 0;
+    AsyncBlkSlot* s = &g_blk_slots[slot];
+    return (int32_t)InterlockedExchange(&s->isr, 0);
+}
+
+void disk_async_drain(int32_t slot) {
+    if (slot < 0 || slot >= MAX_ASYNC_BLK_SLOTS) return;
+    AsyncBlkSlot* s = &g_blk_slots[slot];
+    if (!s->thread) return;
+    while (InterlockedCompareExchange(&s->in_flight, 0, 0) > 0) {
+        WaitForSingleObject(s->ev_idle, 1);
+    }
+}
+
+void disk_async_drain_all(void) {
+    for (int32_t i = 0; i < MAX_ASYNC_BLK_SLOTS; ++i) {
+        disk_async_drain(i);
     }
 }
 

@@ -7,9 +7,31 @@ pub shareable extern service DiskSys {
     fn create_sparse(@ptr path: [u8], size: u64) -> u64 = "disk_create_sparse";
     fn read(handle: u64, offset: u64, @ptr mut dst: [u8], len: u64) -> i32 = "disk_read";
     fn write(handle: u64, offset: u64, @ptr src: [u8], len: u64) -> i32 = "disk_write";
+    fn read_raw(handle: u64, offset: u64, dst_ptr: u64, len: u64) -> i32 = "disk_read_raw";
+    fn write_raw(handle: u64, offset: u64, src_ptr: u64, len: u64) -> i32 = "disk_write_raw";
     fn flush(handle: u64) -> i32 = "disk_flush";
     fn close(handle: u64) = "disk_close";
     fn copy_sparse(@ptr src: [u8], @ptr dst: [u8]) -> i32 = "disk_copy_sparse";
+    fn async_submit(
+        slot: i32,
+        handle: u64,
+        ram_ptr: u64,
+        ram_size: u64,
+        part: u64,
+        used_addr: u64,
+        q_num: u32,
+        head: u32,
+        is_write: u32,
+        disk_offset: u64,
+        @ptr desc_addrs: [u64],
+        @ptr desc_lens: [u32],
+        desc_count: u32,
+        status_addr: u64,
+        irq_info: u64
+    ) -> i32 = "disk_async_submit";
+    fn async_take_isr(slot: i32) -> i32 = "disk_async_take_isr";
+    fn async_drain(slot: i32) = "disk_async_drain";
+    fn async_drain_all() = "disk_async_drain_all";
 }
 
 pub fn copy_sparse_file(src: str, dst: str) -> bool needs { DiskSys } {
@@ -203,4 +225,48 @@ pub fn FileCowDisk.close(mut d: FileCowDisk) needs { DiskSys } {
         DiskSys.close(d.handle)
         d.handle = 0
     }
+}
+
+/// Zero-copy read directly into host-backed guest RAM pointer (falls back to overlay if dirty).
+pub fn FileCowDisk.read_into_host_ram(mut d: FileCowDisk, offset: u64, host_dst_ptr: u64, len: u64) -> i32 needs { DiskSys } {
+    if len == 0 { return 0 }
+    d.read_sectors += (len + 511) / 512
+    if d.handle != 0 && d.dirty_blocks.len() == 0 && host_dst_ptr != 0 {
+        return DiskSys.read_raw(d.handle, offset, host_dst_ptr, len)
+    }
+    -1
+}
+
+/// Zero-copy write directly from host-backed guest RAM pointer (persistent write-through only).
+pub fn FileCowDisk.write_from_host_ram(mut d: FileCowDisk, offset: u64, host_src_ptr: u64, len: u64) -> i32 needs { DiskSys } {
+    if len == 0 { return 0 }
+    d.write_sectors += (len + 511) / 512
+    if d.writable && d.handle != 0 && d.dirty_blocks.len() == 0 && host_src_ptr != 0 {
+        return DiskSys.write_raw(d.handle, offset, host_src_ptr, len)
+    }
+    -1
+}
+
+/// Clone `src_path` sparsely to `dst_path` and apply any in-RAM CoW `dirty_blocks` on top.
+pub fn FileCowDisk.save_to_sparse(d: FileCowDisk, src_path: str, dst_path: str) -> bool needs { DiskSys } {
+    if !copy_sparse_file(src_path, dst_path) { return false }
+    if d.dirty_blocks.len() == 0 { return true }
+    let cd = c_path(dst_path)
+    let sz: u64 = 0
+    let h = DiskSys.open_rw(cd.view_of(), mut sz)
+    if h == 0 { return false }
+    let keys = d.dirty_blocks.keys_view()
+    let ok = true
+    for i in 0..keys.len() {
+        let blk = keys[i]
+        if d.dirty_blocks.get_view(blk) is .Some(db) {
+            if DiskSys.write(h, blk * d.block_size, db.view_of(), db.len()) != 0 {
+                ok = false
+                break
+            }
+        }
+    }
+    let _ = DiskSys.flush(h)
+    DiskSys.close(h)
+    ok
 }

@@ -15,6 +15,7 @@ pub shareable extern service WhpxSys {
     fn last_hresult() -> i32 = "whpx_last_hresult";
 
     fn alloc_ram(size: u64) -> u64 = "whpx_alloc_ram";
+    fn ram_mmap_cow(@ptr path: [u8], expected_size: u64) -> u64 = "whpx_ram_mmap_cow";
     fn free_ram(host_ptr: u64) = "whpx_free_ram";
     fn ram_write(host_ptr: u64, ram_size: u64, offset: u64, @ptr src: [u8], len: u64) -> i32 = "whpx_ram_write";
     fn ram_read(host_ptr: u64, ram_size: u64, offset: u64, @ptr mut dst: [u8], len: u64) -> i32 = "whpx_ram_read";
@@ -30,6 +31,8 @@ pub shareable extern service WhpxSys {
     fn vcpu_load_state(part: u64, vp: u32, @ptr src: [u8], src_len: u32) -> i32 = "whpx_vcpu_load_state";
     fn ram_save_sparse(ram_ptr: u64, ram_size: u64, as_ptr: u64, as_size: u64, @ptr path: [u8]) -> i32 = "whpx_ram_save_sparse";
     fn ram_load_sparse(ram_ptr: u64, ram_size: u64, as_ptr: u64, as_size: u64, @ptr path: [u8]) -> i32 = "whpx_ram_load_sparse";
+    fn ram_save_raw_sparse(ptr: u64, size: u64, @ptr path: [u8]) -> i32 = "whpx_ram_save_raw_sparse";
+    fn ram_load_raw_sparse(ptr: u64, size: u64, @ptr path: [u8]) -> i32 = "whpx_ram_load_raw_sparse";
     fn vcpu_set_regs(part: u64, vp: u32, regs: arch.X64Regs) -> i32 = "whpx_vcpu_set_regs";
     fn vcpu_get_regs(part: u64, vp: u32, mut regs: arch.X64Regs) -> i32 = "whpx_vcpu_get_regs";
     fn vcpu_run(part: u64, vp: u32, mut out_exit: arch.WhpxExitRaw) -> i32 = "whpx_vcpu_run";
@@ -81,6 +84,14 @@ pub fn HostRam.alloc(size: u64) -> HostRam needs { WhpxSys } fails { arch.VmmErr
         fail arch.VmmError.new("VirtualAlloc failed for guest RAM (${size} bytes)")
     }
     HostRam { ptr, size }
+}
+
+pub fn HostRam.mmap_cow(path_c: [u8], expected_size: u64) -> HostRam needs { WhpxSys } fails { arch.VmmError } {
+    let ptr = WhpxSys.ram_mmap_cow(path_c, expected_size)
+    if ptr == 0 {
+        fail arch.VmmError.new("whpx_ram_mmap_cow failed for ${expected_size} bytes")
+    }
+    HostRam { ptr, size: expected_size }
 }
 
 pub fn HostRam.raw_ptr(r: HostRam) -> u64 {

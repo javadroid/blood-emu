@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 #include <GL/gl.h>
+#include <immintrin.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -305,13 +306,30 @@ typedef struct {
     int used;
 } SurfEntry;
 
+#define MAX_CTX_VAOS 64
+#define MAX_BUF_SHADOW 8192
+
+typedef struct {
+    uint32_t id;
+    uint32_t ebo;
+    uint16_t enabled_mask;
+    uint32_t attrib_vbo[16];
+    int used;
+} VaoShadow;
+
 typedef struct {
     uint32_t ctx_id;
     HGLRC hrc;
     int owns_hrc;
     GLuint draw_fbo;
+    GLuint active_draw_fbo;
     GLuint client_vbo[16];
+    uint32_t client_vbo_size[16];
     GLuint client_ebo;
+    uint32_t client_ebo_size;
+    uint32_t bound_ab;
+    uint32_t bound_vao;
+    VaoShadow vaos[MAX_CTX_VAOS];
     uint32_t draw_surf;
     uint32_t draw_cb;
     uint32_t bound_cb_on_fbo;
@@ -324,6 +342,43 @@ typedef struct {
     uint32_t bound_rb;
     int used;
 } CtxEntry;
+
+static uint32_t g_buf_size[MAX_BUF_SHADOW];
+static uint8_t  g_buf_alive[MAX_BUF_SHADOW];
+
+static VaoShadow* get_vao_shadow(CtxEntry* c, uint32_t vao_id) {
+    if (vao_id == 0) {
+        c->vaos[0].used = 1;
+        c->vaos[0].id = 0;
+        return &c->vaos[0];
+    }
+    int free_slot = -1;
+    for (int i = 1; i < MAX_CTX_VAOS; ++i) {
+        if (c->vaos[i].used && c->vaos[i].id == vao_id) return &c->vaos[i];
+        if (!c->vaos[i].used && free_slot < 0) free_slot = i;
+    }
+    int slot = (free_slot >= 0) ? free_slot : 0;
+    if (slot > 0) {
+        memset(&c->vaos[slot], 0, sizeof(VaoShadow));
+        c->vaos[slot].used = 1;
+        c->vaos[slot].id = vao_id;
+    }
+    return &c->vaos[slot];
+}
+
+static uint32_t shadow_buf_size(CtxEntry* ctx, uint32_t id) {
+    if (id == 0) return 0;
+    if (ctx) {
+        if (id == ctx->client_ebo) return ctx->client_ebo_size;
+        for (int i = 0; i < 16; ++i) {
+            if (id == ctx->client_vbo[i]) return ctx->client_vbo_size[i];
+        }
+    }
+    if (id < MAX_BUF_SHADOW) {
+        return g_buf_alive[id] ? g_buf_size[id] : 0u;
+    }
+    return 0x7FFFFFFFu;
+}
 
 static uint8_t g_shader_is_oes[2048];
 static uint8_t g_prog_is_oes[2048];
@@ -549,9 +604,7 @@ static void ensure_ctx(CtxEntry* c) {
         if (want_cb != c->bound_cb_on_fbo && c->draw_fbo && p_glBindFramebuffer && p_glFramebufferTexture2D) {
             CbEntry* cb = find_cb(want_cb);
             if (cb && cb->tex) {
-                GLint prev_draw = 0, prev_read = 0;
-                glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &prev_draw);
-                glGetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &prev_read);
+                GLuint prev_draw = c->active_draw_fbo;
                 p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, c->draw_fbo);
                 p_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, cb->tex, 0);
                 if (cb->depth_rb && p_glFramebufferRenderbuffer) {
@@ -559,20 +612,17 @@ static void ensure_ctx(CtxEntry* c) {
                 }
                 c->bound_cb_on_fbo = want_cb;
                 if (c->guest_fbo == 0) {
-                    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, c->draw_fbo);
+                    c->active_draw_fbo = c->draw_fbo;
                 } else {
-                    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw);
+                    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw);
+                    c->active_draw_fbo = prev_draw;
                 }
-                p_glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
             }
         }
     }
-    if (c->guest_fbo == 0 && c->draw_fbo && p_glBindFramebuffer) {
-        GLint cur_draw = 0;
-        glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &cur_draw);
-        if ((GLuint)cur_draw != c->draw_fbo) {
-            p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, c->draw_fbo);
-        }
+    if (c->guest_fbo == 0 && c->draw_fbo && p_glBindFramebuffer && c->active_draw_fbo != c->draw_fbo) {
+        p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, c->draw_fbo);
+        c->active_draw_fbo = c->draw_fbo;
     }
 }
 
@@ -590,56 +640,29 @@ static void sync_draw_textures(CtxEntry* ctx) {
     if (p_glActiveTexture) p_glActiveTexture(0x84C0 + prev_act);
 }
 
-static int validate_draw_state(int need_ebo, int32_t count, uint32_t idx_type, uint32_t idx_off) {
-    if (count <= 0) return 0;
-    GLint prog = 0;
-    glGetIntegerv(0x8B8D /* GL_CURRENT_PROGRAM */, &prog);
-    if (prog == 0) return 0;
+/* Zero-query draw validation backed by shadow buffer/VAO/program state. */
+static int validate_draw_state(CtxEntry* ctx, int need_ebo, int32_t count, uint32_t idx_type, uint32_t idx_off) {
+    if (!ctx || count <= 0 || ctx->current_prog == 0) return 0;
+    VaoShadow* vao = get_vao_shadow(ctx, ctx->bound_vao);
 
     if (need_ebo) {
         uint32_t esz = (idx_type == GL_UNSIGNED_BYTE) ? 1u :
                        (idx_type == GL_UNSIGNED_SHORT) ? 2u :
                        (idx_type == GL_UNSIGNED_INT) ? 4u : 0u;
         if (esz == 0) return 0;
-        GLint eb = 0;
-        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eb);
-        if (eb == 0 || (p_glIsBuffer && !p_glIsBuffer((GLuint)eb))) return 0;
-        if (p_glGetBufferParameteriv) {
-            GLint ebsz = 0;
-            p_glGetBufferParameteriv(GL_ELEMENT_ARRAY_BUFFER, 0x8764 /* GL_BUFFER_SIZE */, &ebsz);
-            if (ebsz <= 0 || (uint64_t)idx_off + (uint64_t)count * (uint64_t)esz > (uint64_t)ebsz) {
-                return 0;
-            }
+        uint32_t eb = vao->ebo;
+        uint32_t ebsz = shadow_buf_size(ctx, eb);
+        if (eb == 0 || ebsz == 0 || (uint64_t)idx_off + (uint64_t)count * (uint64_t)esz > (uint64_t)ebsz) {
+            return 0;
         }
     }
 
-    if (p_glGetVertexAttribiv) {
-        GLint prev_ab = 0;
-        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_ab);
-        int ab_changed = 0;
-        for (GLuint loc = 0; loc < 16; ++loc) {
-            GLint en = 0;
-            p_glGetVertexAttribiv(loc, 0x8622 /* GL_VERTEX_ATTRIB_ARRAY_ENABLED */, &en);
-            if (!en) continue;
-            GLint ab = 0;
-            p_glGetVertexAttribiv(loc, 0x889F /* GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */, &ab);
-            if (ab == 0 || (p_glIsBuffer && !p_glIsBuffer((GLuint)ab))) {
-                if (ab_changed && p_glBindBuffer) p_glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_ab);
-                return 0;
-            }
-            if (p_glBindBuffer && p_glGetBufferParameteriv) {
-                p_glBindBuffer(GL_ARRAY_BUFFER, (GLuint)ab);
-                ab_changed = 1;
-                GLint vbsz = 0;
-                p_glGetBufferParameteriv(GL_ARRAY_BUFFER, 0x8764 /* GL_BUFFER_SIZE */, &vbsz);
-                if (vbsz <= 0) {
-                    p_glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_ab);
-                    return 0;
-                }
-            }
-        }
-        if (ab_changed && p_glBindBuffer) {
-            p_glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_ab);
+    uint16_t mask = vao->enabled_mask;
+    for (uint32_t loc = 0; mask != 0 && loc < 16; ++loc, mask >>= 1) {
+        if ((mask & 1u) == 0) continue;
+        uint32_t ab = vao->attrib_vbo[loc];
+        if (ab == 0 || shadow_buf_size(ctx, ab) == 0) {
+            return 0;
         }
     }
     return 1;
@@ -757,38 +780,221 @@ static int gl_op_is_query(uint32_t op) {
     }
 }
 
+static int gl_op_is_id_lifecycle(uint32_t op) {
+    switch (op) {
+    case 2097: case 2076: /* glGenBuffers, glDeleteBuffers */
+    case 2101: case 2081: /* glGenTextures, glDeleteTextures */
+    case 2099: case 2077: /* glGenFramebuffers, glDeleteFramebuffers */
+    case 2100: case 2079: /* glGenRenderbuffers, glDeleteRenderbuffers */
+    case 2074: case 2080: /* glCreateShader, glDeleteShader */
+    case 2073: case 2078: /* glCreateProgram, glDeleteProgram */
+    case 2204: case 2256: case 2203: case 2258: /* VAOs */
+    case 2351: case 2352: /* Samplers */
+    case 2361: case 2362: /* Queries */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static CRITICAL_SECTION g_gl_api_cs;
+static INIT_ONCE g_gl_cs_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK init_gl_cs_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_gl_api_cs);
+    return TRUE;
+}
+
+static void lock_gl_api(void) {
+    InitOnceExecuteOnce(&g_gl_cs_once, init_gl_cs_cb, NULL, NULL);
+    EnterCriticalSection(&g_gl_api_cs);
+}
+
+static void unlock_gl_api(void) {
+    LeaveCriticalSection(&g_gl_api_cs);
+}
+
+static int j_write_all(HANDLE h, const uint8_t* data, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        size_t rem = len - done;
+        DWORD chunk = (rem > 16u * 1024u * 1024u) ? (16u * 1024u * 1024u) : (DWORD)rem;
+        DWORD put = 0;
+        if (!WriteFile(h, data + done, chunk, &put, NULL) || put == 0) return -1;
+        done += (size_t)put;
+    }
+    return 0;
+}
+
 void gl_shim_journal_enable(int32_t enable) {
+    lock_gl_api();
     g_j_enabled = enable ? 1 : 0;
+    unlock_gl_api();
 }
 
 int32_t gl_shim_save_journal(const char* path) {
     if (!path) return -1;
+    lock_gl_api();
+
+    /* Pass 1: locate last destroy for contexts/textures and last compose per target CB. */
+    size_t* dead_ctx_off = (size_t*)calloc(4096, sizeof(size_t));
+    size_t* del_tex_off = (size_t*)calloc(65536, sizeof(size_t));
+    size_t last_compose_off[512];
+    for (int i = 0; i < 512; ++i) last_compose_off[i] = (size_t)-1;
+
+    if (dead_ctx_off && del_tex_off) {
+        size_t pos = 0;
+        while (pos + 5 <= g_jlen) {
+            size_t entry_off = pos;
+            uint8_t tag = g_jbuf[pos++];
+            uint32_t total = 0;
+            memcpy(&total, g_jbuf + pos, 4); pos += 4;
+            if (pos + (size_t)total > g_jlen) break;
+            const uint8_t* p = g_jbuf + pos;
+            pos += (size_t)total;
+            if (tag == GLJ_TAG_DESTROY_CTX && total >= 4) {
+                uint32_t cid = r_u32(p, total, 0);
+                if (cid < 4096) dead_ctx_off[cid] = entry_off;
+            } else if (tag == GLJ_TAG_COMPOSE && total >= 16) {
+                uint32_t ver = r_u32(p, total, 0);
+                uint32_t tcb = (ver == 1) ? r_u32(p, total, 4) : (ver == 2 ? r_u32(p, total, 8) : 0u);
+                if (tcb > 0 && tcb < 512) last_compose_off[tcb] = entry_off;
+            } else if (tag == GLJ_TAG_EXEC_PKT && total >= 16) {
+                uint32_t op = r_u32(p, total, 4);
+                if (op == 2081) { /* glDeleteTextures */
+                    const uint8_t* args = p + 8;
+                    uint32_t alen = total - 8;
+                    int32_t n = r_i32(args, alen, 0);
+                    uint32_t sz = r_u32(args, alen, 4);
+                    if (n > 0 && 8 + sz <= alen) {
+                        for (int32_t k = 0; k < n && (uint32_t)(k + 1) * 4 <= sz; ++k) {
+                            uint32_t tid = r_u32(args, alen, 8u + (uint32_t)k * 4u);
+                            if (tid < 65536) del_tex_off[tid] = entry_off;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return -2;
+    if (h == INVALID_HANDLE_VALUE) {
+        free(dead_ctx_off);
+        free(del_tex_off);
+        unlock_gl_api();
+        return -2;
+    }
+
+    const size_t ob_cap = 4u * 1024u * 1024u;
+    uint8_t* ob = (uint8_t*)malloc(ob_cap);
+    uint32_t* cur_tex = (uint32_t*)calloc(4096, sizeof(uint32_t));
     const char magic[8] = "BLDGLJ01";
-    uint64_t len64 = (uint64_t)g_jlen;
-    DWORD put = 0;
+    uint64_t comp_len = 0;
     int32_t rc = 0;
-    if (!WriteFile(h, magic, 8, &put, NULL) || put != 8 ||
-        !WriteFile(h, &len64, 8, &put, NULL) || put != 8) {
+
+    if (!ob || !cur_tex) {
         rc = -3;
+    } else if (j_write_all(h, (const uint8_t*)magic, 8) != 0 ||
+               j_write_all(h, (const uint8_t*)&comp_len, 8) != 0) {
+        rc = -4;
     } else {
-        size_t done = 0;
-        while (done < g_jlen) {
-            size_t rem = g_jlen - done;
-            DWORD chunk = (rem > 16u * 1024u * 1024u) ? (16u * 1024u * 1024u) : (DWORD)rem;
-            if (!WriteFile(h, g_jbuf + done, chunk, &put, NULL) || put == 0) { rc = -4; break; }
-            done += (size_t)put;
+        /* Pass 2: stream only live/non-superseded entries. */
+        size_t pos = 0;
+        size_t ob_used = 0;
+        while (pos + 5 <= g_jlen) {
+            size_t entry_off = pos;
+            uint8_t tag = g_jbuf[pos];
+            uint32_t total = 0;
+            memcpy(&total, g_jbuf + pos + 1, 4);
+            size_t rec_len = 5u + (size_t)total;
+            if (pos + rec_len > g_jlen) break;
+            const uint8_t* p = g_jbuf + pos + 5;
+            int keep = 1;
+
+            if (tag == GLJ_TAG_COMPOSE && total >= 16) {
+                uint32_t ver = r_u32(p, total, 0);
+                uint32_t tcb = (ver == 1) ? r_u32(p, total, 4) : (ver == 2 ? r_u32(p, total, 8) : 0u);
+                if (tcb > 0 && tcb < 512 && entry_off != last_compose_off[tcb]) {
+                    keep = 0;
+                }
+            } else if (tag == GLJ_TAG_EXEC_PKT && total >= 8) {
+                uint32_t ctx = r_u32(p, total, 0);
+                uint32_t op = r_u32(p, total, 4);
+                const uint8_t* args = p + 8;
+                uint32_t alen = total - 8;
+                if (op == 2054 && alen >= 8 && ctx < 4096) {
+                    cur_tex[ctx] = r_u32(args, alen, 4);
+                }
+                if (dead_ctx_off && ctx < 4096 && entry_off < dead_ctx_off[ctx] && !gl_op_is_id_lifecycle(op)) {
+                    keep = 0;
+                } else if (del_tex_off && (op == 2153 || op == 2158 || op == 2069 || op == 2070) &&
+                           ctx < 4096 && cur_tex[ctx] < 65536 && entry_off < del_tex_off[cur_tex[ctx]]) {
+                    keep = 0;
+                }
+            }
+
+            if (keep) {
+                if (rec_len > ob_cap) {
+                    if (ob_used > 0) {
+                        if (j_write_all(h, ob, ob_used) != 0) { rc = -5; break; }
+                        ob_used = 0;
+                    }
+                    if (j_write_all(h, g_jbuf + pos, rec_len) != 0) { rc = -5; break; }
+                } else {
+                    if (ob_used + rec_len > ob_cap) {
+                        if (j_write_all(h, ob, ob_used) != 0) { rc = -5; break; }
+                        ob_used = 0;
+                    }
+                    memcpy(ob + ob_used, g_jbuf + pos, rec_len);
+                    ob_used += rec_len;
+                }
+                comp_len += (uint64_t)rec_len;
+            }
+            pos += rec_len;
+        }
+        if (rc == 0 && ob_used > 0 && j_write_all(h, ob, ob_used) != 0) {
+            rc = -5;
+        }
+        if (rc == 0) {
+            LARGE_INTEGER off8; off8.QuadPart = 8;
+            if (!SetFilePointerEx(h, off8, NULL, FILE_BEGIN) ||
+                j_write_all(h, (const uint8_t*)&comp_len, 8) != 0) {
+                rc = -6;
+            }
         }
     }
     if (rc == 0) FlushFileBuffers(h);
     CloseHandle(h);
+    free(cur_tex);
+    free(ob);
+    free(dead_ctx_off);
+    free(del_tex_off);
+    unlock_gl_api();
     return rc;
 }
 
-int32_t gl_shim_load_journal(const char* path) {
+static int32_t gl_shim_init_impl(void);
+static void    gl_shim_shutdown_impl(void);
+static int32_t gl_shim_create_context_impl(uint32_t ctx_id);
+static void    gl_shim_destroy_context_impl(uint32_t ctx_id);
+static int32_t gl_shim_create_color_buffer_impl(uint32_t cb_id, uint32_t width, uint32_t height, uint32_t internal_fmt);
+static void    gl_shim_destroy_color_buffer_impl(uint32_t cb_id);
+static void    gl_shim_bind_window_cb_impl(uint32_t surf_id, uint32_t cb_id);
+static void    gl_shim_flush_window_cb_impl(uint32_t ctx_id, uint32_t surf_id);
+static int32_t gl_shim_make_current_impl(uint32_t ctx_id, uint32_t draw_surf, uint32_t read_surf);
+static int32_t gl_shim_bind_cb_texture_impl(uint32_t ctx_id, uint32_t cb_id);
+static int32_t gl_shim_bind_cb_renderbuffer_impl(uint32_t ctx_id, uint32_t cb_id);
+static int32_t gl_shim_update_color_buffer_impl(uint32_t cb_id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t fmt, uint32_t typ, const uint8_t* pixels, uint32_t len);
+static int32_t gl_shim_read_color_buffer_impl(uint32_t cb_id, uint8_t* dst_rgba, uint32_t dst_len);
+static void    gl_shim_attach_window_impl(uint64_t hwnd);
+static int32_t gl_shim_present_cb_impl(uint32_t cb_id);
+static int32_t gl_shim_compose_impl(const uint8_t* buf, uint32_t len);
+static int32_t gl_shim_exec_packet_impl(uint32_t ctx_id, uint32_t op, const uint8_t* args, uint32_t args_len, uint8_t* out_buf, uint32_t out_cap);
+
+static int32_t gl_shim_load_journal_impl(const char* path) {
     if (!path) return -1;
-    if (!g_initialized) gl_shim_init();
+    if (!g_initialized) gl_shim_init_impl();
     HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return -2;
     char magic[8];
@@ -830,32 +1036,32 @@ int32_t gl_shim_load_journal(const char* path) {
         pos += (size_t)total;
         switch (tag) {
         case GLJ_TAG_CREATE_CTX:
-            if (total >= 4) gl_shim_create_context(r_u32(p, total, 0));
+            if (total >= 4) gl_shim_create_context_impl(r_u32(p, total, 0));
             break;
         case GLJ_TAG_DESTROY_CTX:
-            if (total >= 4) gl_shim_destroy_context(r_u32(p, total, 0));
+            if (total >= 4) gl_shim_destroy_context_impl(r_u32(p, total, 0));
             break;
         case GLJ_TAG_CREATE_CB:
-            if (total >= 16) gl_shim_create_color_buffer(r_u32(p, total, 0), r_u32(p, total, 4), r_u32(p, total, 8), r_u32(p, total, 12));
+            if (total >= 16) gl_shim_create_color_buffer_impl(r_u32(p, total, 0), r_u32(p, total, 4), r_u32(p, total, 8), r_u32(p, total, 12));
             break;
         case GLJ_TAG_DESTROY_CB:
-            if (total >= 4) gl_shim_destroy_color_buffer(r_u32(p, total, 0));
+            if (total >= 4) gl_shim_destroy_color_buffer_impl(r_u32(p, total, 0));
             break;
         case GLJ_TAG_BIND_WIN_CB:
-            if (total >= 8) gl_shim_bind_window_cb(r_u32(p, total, 0), r_u32(p, total, 4));
+            if (total >= 8) gl_shim_bind_window_cb_impl(r_u32(p, total, 0), r_u32(p, total, 4));
             break;
         case GLJ_TAG_MAKE_CURRENT:
-            if (total >= 12) gl_shim_make_current(r_u32(p, total, 0), r_u32(p, total, 4), r_u32(p, total, 8));
+            if (total >= 12) gl_shim_make_current_impl(r_u32(p, total, 0), r_u32(p, total, 4), r_u32(p, total, 8));
             break;
         case GLJ_TAG_BIND_CB_TEX:
-            if (total >= 8) gl_shim_bind_cb_texture(r_u32(p, total, 0), r_u32(p, total, 4));
+            if (total >= 8) gl_shim_bind_cb_texture_impl(r_u32(p, total, 0), r_u32(p, total, 4));
             break;
         case GLJ_TAG_BIND_CB_RB:
-            if (total >= 8) gl_shim_bind_cb_renderbuffer(r_u32(p, total, 0), r_u32(p, total, 4));
+            if (total >= 8) gl_shim_bind_cb_renderbuffer_impl(r_u32(p, total, 0), r_u32(p, total, 4));
             break;
         case GLJ_TAG_UPDATE_CB:
             if (total >= 28) {
-                gl_shim_update_color_buffer(
+                gl_shim_update_color_buffer_impl(
                     r_u32(p, total, 0), r_u32(p, total, 4), r_u32(p, total, 8),
                     r_u32(p, total, 12), r_u32(p, total, 16), r_u32(p, total, 20),
                     r_u32(p, total, 24), p + 28, total - 28
@@ -863,11 +1069,11 @@ int32_t gl_shim_load_journal(const char* path) {
             }
             break;
         case GLJ_TAG_COMPOSE:
-            if (total >= 16) gl_shim_compose(p, total);
+            if (total >= 16) gl_shim_compose_impl(p, total);
             break;
         case GLJ_TAG_EXEC_PKT:
             if (total >= 8) {
-                gl_shim_exec_packet(r_u32(p, total, 0), r_u32(p, total, 4), p + 8, total - 8, scratch, 65536);
+                gl_shim_exec_packet_impl(r_u32(p, total, 0), r_u32(p, total, 4), p + 8, total - 8, scratch, 65536);
             }
             break;
         default:
@@ -891,7 +1097,7 @@ int32_t gl_shim_load_journal(const char* path) {
 
 static int g_gl_cls_registered = 0;
 
-int32_t gl_shim_init(void) {
+static int32_t gl_shim_init_impl(void) {
     if (g_initialized) return g_use_hw;
     g_initialized = 1;
     g_use_hw = 0;
@@ -982,6 +1188,8 @@ int32_t gl_shim_init(void) {
     memset(g_rb_aliases, 0, sizeof(g_rb_aliases));
     memset(g_shader_is_oes, 0, sizeof(g_shader_is_oes));
     memset(g_prog_is_oes, 0, sizeof(g_prog_is_oes));
+    memset(g_buf_size, 0, sizeof(g_buf_size));
+    memset(g_buf_alive, 0, sizeof(g_buf_alive));
 
     g_use_hw = 1;
     CtxEntry* def_ctx = get_or_create_ctx(0);
@@ -991,18 +1199,18 @@ int32_t gl_shim_init(void) {
     return 1;
 }
 
-void gl_shim_shutdown(void) {
+static void gl_shim_shutdown_impl(void) {
     if (!g_initialized) return;
     g_j_enabled = 0;
     j_reset();
     for (int i = 0; i < MAX_CTXS; ++i) {
         if (g_ctxs[i].used && g_ctxs[i].ctx_id != 0) {
-            gl_shim_destroy_context(g_ctxs[i].ctx_id);
+            gl_shim_destroy_context_impl(g_ctxs[i].ctx_id);
         }
     }
     for (int i = 0; i < MAX_CBS; ++i) {
         if (g_cbs[i].used) {
-            gl_shim_destroy_color_buffer(g_cbs[i].id);
+            gl_shim_destroy_color_buffer_impl(g_cbs[i].id);
         }
     }
     if (g_hrc) {
@@ -1023,6 +1231,8 @@ void gl_shim_shutdown(void) {
     memset(g_rb_aliases, 0, sizeof(g_rb_aliases));
     memset(g_shader_is_oes, 0, sizeof(g_shader_is_oes));
     memset(g_prog_is_oes, 0, sizeof(g_prog_is_oes));
+    memset(g_buf_size, 0, sizeof(g_buf_size));
+    memset(g_buf_alive, 0, sizeof(g_buf_alive));
     g_present_hwnd = NULL;
     g_present_hdc = NULL;
     g_present_ready = 0;
@@ -1034,15 +1244,15 @@ int32_t gl_shim_is_hw(void) {
     return g_use_hw;
 }
 
-int32_t gl_shim_create_context(uint32_t ctx_id) {
-    if (!g_initialized) gl_shim_init();
+static int32_t gl_shim_create_context_impl(uint32_t ctx_id) {
+    if (!g_initialized) gl_shim_init_impl();
     uint32_t h[1] = { ctx_id };
     j_write(GLJ_TAG_CREATE_CTX, h, 4, NULL, 0);
     CtxEntry* c = get_or_create_ctx(ctx_id);
     return c ? (int32_t)ctx_id : -1;
 }
 
-void gl_shim_destroy_context(uint32_t ctx_id) {
+static void gl_shim_destroy_context_impl(uint32_t ctx_id) {
     if (!ctx_id) return;
     uint32_t h[1] = { ctx_id };
     j_write(GLJ_TAG_DESTROY_CTX, h, 4, NULL, 0);
@@ -1067,8 +1277,8 @@ void gl_shim_destroy_context(uint32_t ctx_id) {
     memset(c, 0, sizeof(*c));
 }
 
-int32_t gl_shim_create_color_buffer(uint32_t cb_id, uint32_t width, uint32_t height, uint32_t internal_fmt) {
-    if (!g_initialized) gl_shim_init();
+static int32_t gl_shim_create_color_buffer_impl(uint32_t cb_id, uint32_t width, uint32_t height, uint32_t internal_fmt) {
+    if (!g_initialized) gl_shim_init_impl();
     if (!cb_id || width == 0 || height == 0) return -1;
     uint64_t bytes = (uint64_t)width * (uint64_t)height * 4ULL;
     if (bytes > 16ULL * 1024ULL * 1024ULL) return -1;
@@ -1077,7 +1287,7 @@ int32_t gl_shim_create_color_buffer(uint32_t cb_id, uint32_t width, uint32_t hei
     if (existing) {
         int prev_rep = g_j_replaying;
         g_j_replaying = 1;
-        gl_shim_destroy_color_buffer(cb_id);
+        gl_shim_destroy_color_buffer_impl(cb_id);
         g_j_replaying = prev_rep;
     }
     uint32_t jh[4] = { cb_id, width, height, internal_fmt };
@@ -1130,7 +1340,7 @@ int32_t gl_shim_create_color_buffer(uint32_t cb_id, uint32_t width, uint32_t hei
     return 0;
 }
 
-void gl_shim_destroy_color_buffer(uint32_t cb_id) {
+static void gl_shim_destroy_color_buffer_impl(uint32_t cb_id) {
     uint32_t jh[1] = { cb_id };
     j_write(GLJ_TAG_DESTROY_CB, jh, 4, NULL, 0);
     CbEntry* cb = find_cb(cb_id);
@@ -1156,7 +1366,7 @@ void gl_shim_destroy_color_buffer(uint32_t cb_id) {
     memset(cb, 0, sizeof(*cb));
 }
 
-void gl_shim_bind_window_cb(uint32_t surf_id, uint32_t cb_id) {
+static void gl_shim_bind_window_cb_impl(uint32_t surf_id, uint32_t cb_id) {
     uint32_t jh[2] = { surf_id, cb_id };
     j_write(GLJ_TAG_BIND_WIN_CB, jh, 8, NULL, 0);
     SurfEntry* s = get_or_add_surf(surf_id);
@@ -1169,7 +1379,7 @@ void gl_shim_bind_window_cb(uint32_t surf_id, uint32_t cb_id) {
     }
 }
 
-void gl_shim_flush_window_cb(uint32_t ctx_id, uint32_t surf_id) {
+static void gl_shim_flush_window_cb_impl(uint32_t ctx_id, uint32_t surf_id) {
     (void)surf_id;
     if (!g_use_hw) return;
     CtxEntry* c = get_or_create_ctx(ctx_id);
@@ -1177,11 +1387,11 @@ void gl_shim_flush_window_cb(uint32_t ctx_id, uint32_t surf_id) {
     glFinish();
 }
 
-int32_t gl_shim_make_current(uint32_t ctx_id, uint32_t draw_surf, uint32_t read_surf) {
+static int32_t gl_shim_make_current_impl(uint32_t ctx_id, uint32_t draw_surf, uint32_t read_surf) {
     uint32_t jh[3] = { ctx_id, draw_surf, read_surf };
     j_write(GLJ_TAG_MAKE_CURRENT, jh, 12, NULL, 0);
     (void)read_surf;
-    if (!g_initialized) gl_shim_init();
+    if (!g_initialized) gl_shim_init_impl();
     CtxEntry* c = get_or_create_ctx(ctx_id);
     c->draw_surf = draw_surf;
     SurfEntry* s = find_surf(draw_surf);
@@ -1197,7 +1407,7 @@ int32_t gl_shim_make_current(uint32_t ctx_id, uint32_t draw_surf, uint32_t read_
     return 1;
 }
 
-int32_t gl_shim_bind_cb_texture(uint32_t ctx_id, uint32_t cb_id) {
+static int32_t gl_shim_bind_cb_texture_impl(uint32_t ctx_id, uint32_t cb_id) {
     uint32_t jh[2] = { ctx_id, cb_id };
     j_write(GLJ_TAG_BIND_CB_TEX, jh, 8, NULL, 0);
     CbEntry* cb = find_cb(cb_id);
@@ -1215,7 +1425,7 @@ int32_t gl_shim_bind_cb_texture(uint32_t ctx_id, uint32_t cb_id) {
     return 0;
 }
 
-int32_t gl_shim_bind_cb_renderbuffer(uint32_t ctx_id, uint32_t cb_id) {
+static int32_t gl_shim_bind_cb_renderbuffer_impl(uint32_t ctx_id, uint32_t cb_id) {
     uint32_t jh[2] = { ctx_id, cb_id };
     j_write(GLJ_TAG_BIND_CB_RB, jh, 8, NULL, 0);
     CbEntry* cb = find_cb(cb_id);
@@ -1227,7 +1437,7 @@ int32_t gl_shim_bind_cb_renderbuffer(uint32_t ctx_id, uint32_t cb_id) {
     return 0;
 }
 
-int32_t gl_shim_update_color_buffer(
+static int32_t gl_shim_update_color_buffer_impl(
     uint32_t cb_id, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
     uint32_t fmt, uint32_t typ, const uint8_t* pixels, uint32_t len
 ) {
@@ -1259,7 +1469,7 @@ int32_t gl_shim_update_color_buffer(
     return 0;
 }
 
-int32_t gl_shim_read_color_buffer(uint32_t cb_id, uint8_t* dst_rgba, uint32_t dst_len) {
+static int32_t gl_shim_read_color_buffer_impl(uint32_t cb_id, uint8_t* dst_rgba, uint32_t dst_len) {
     CbEntry* cb = find_cb(cb_id);
     if (!cb || !dst_rgba) return -1;
     uint64_t need = (uint64_t)cb->w * (uint64_t)cb->h * 4ULL;
@@ -1307,20 +1517,18 @@ static size_t g_present_bgra_cap = 0;
 
 static int setup_present_gl(void);
 
-void gl_shim_attach_window(uint64_t hwnd) {
+static void gl_shim_attach_window_impl(uint64_t hwnd) {
     g_present_hwnd = (HWND)(uintptr_t)hwnd;
     g_present_hdc = NULL;
     g_present_ready = 0;
-    /* Run SetPixelFormat + wglSwapIntervalEXT(0) eagerly on the window creator thread. */
+    /* Run SetPixelFormat + wglSwapIntervalEXT(0) eagerly on the GL worker thread. */
     if (g_initialized && g_use_hw && g_present_hwnd) {
         setup_present_gl();
     }
 }
 
 void gl_shim_release_thread(void) {
-    if (g_use_hw) {
-        wglMakeCurrent(NULL, NULL);
-    }
+    /* Dedicated GL worker thread owns all WGL contexts permanently; no-op. */
 }
 
 static int setup_present_gl(void) {
@@ -1394,7 +1602,7 @@ static int32_t present_cpu_gdi(CbEntry* cb) {
  * HW: glBlitFramebuffer(cb->fbo -> window back buffer, vertical flip) + SwapBuffers.
  * CPU: one tight RGBA->BGRA pass + StretchDIBits.
  * Returns 1 when presented, <= 0 when the caller must fall back to readback. */
-int32_t gl_shim_present_cb(uint32_t cb_id) {
+static int32_t gl_shim_present_cb_impl(uint32_t cb_id) {
     if (!g_present_hwnd || !IsWindow(g_present_hwnd)) return 0;
     CbEntry* cb = find_cb(cb_id);
     if (!cb) return -1;
@@ -1592,8 +1800,8 @@ static void cpu_compose_layer(
     }
 }
 
-int32_t gl_shim_compose(const uint8_t* buf, uint32_t len) {
-    if (!g_initialized) gl_shim_init();
+static int32_t gl_shim_compose_impl(const uint8_t* buf, uint32_t len) {
+    if (!g_initialized) gl_shim_init_impl();
     if (!buf || len < 16) return -1;
     j_write(GLJ_TAG_COMPOSE, NULL, 0, buf, len);
 
@@ -1880,7 +2088,7 @@ static uint8_t clamp_u8(float f) {
     return (uint8_t)(f * 255.0f + 0.5f);
 }
 
-int32_t gl_shim_exec_packet(
+static int32_t gl_shim_exec_packet_impl(
     uint32_t ctx_id,
     uint32_t op,
     const uint8_t* args,
@@ -1888,7 +2096,7 @@ int32_t gl_shim_exec_packet(
     uint8_t* out_buf,
     uint32_t out_cap
 ) {
-    if (!g_initialized) gl_shim_init();
+    if (!g_initialized) gl_shim_init_impl();
     CtxEntry* ctx = get_or_create_ctx(ctx_id);
     if (g_use_hw) ensure_ctx(ctx);
     if (g_j_enabled && !g_j_replaying && !gl_op_is_query(op)) {
@@ -2406,19 +2614,42 @@ int32_t gl_shim_exec_packet(
         if (sz > 0) memset(out_buf, 0, sz);
         if (g_use_hw && p_glGenBuffers && n > 0 && sz >= (uint32_t)n * 4) p_glGenBuffers(n, (GLuint*)out_buf);
         else for (int32_t i = 0; i < n && (uint32_t)(i + 1) * 4 <= sz; ++i) w_u32(out_buf, out_cap, (uint32_t)i * 4, g_next_dummy_id++);
+        for (int32_t i = 0; i < n && (uint32_t)(i + 1) * 4 <= sz; ++i) {
+            uint32_t id = r_u32(out_buf, sz, (uint32_t)i * 4);
+            if (id > 0 && id < MAX_BUF_SHADOW) { g_buf_alive[id] = 1; g_buf_size[id] = 0; }
+        }
         return (int32_t)sz;
     }
     case 2076: { /* glDeleteBuffers */
         int32_t n = r_i32(args, args_len, 0); uint32_t sz = r_u32(args, args_len, 4);
-        if (g_use_hw && p_glDeleteBuffers && n > 0 && 8 + sz <= args_len) p_glDeleteBuffers(n, (const GLuint*)(args + 8));
+        if (n > 0 && 8 + sz <= args_len) {
+            const GLuint* ids = (const GLuint*)(args + 8);
+            for (int32_t i = 0; i < n && (uint32_t)(i + 1) * 4 <= sz; ++i) {
+                uint32_t id = ids[i];
+                if (id < MAX_BUF_SHADOW) { g_buf_alive[id] = 0; g_buf_size[id] = 0; }
+            }
+            if (g_use_hw && p_glDeleteBuffers) p_glDeleteBuffers(n, ids);
+        }
         return 0;
     }
-    case 2051: if (g_use_hw && p_glBindBuffer) p_glBindBuffer(r_u32(args, args_len, 0), r_u32(args, args_len, 4)); return 0;
+    case 2051: { /* glBindBuffer */
+        uint32_t target = r_u32(args, args_len, 0), buf = r_u32(args, args_len, 4);
+        if (target == GL_ARRAY_BUFFER) {
+            ctx->bound_ab = buf;
+        } else if (target == GL_ELEMENT_ARRAY_BUFFER) {
+            get_vao_shadow(ctx, ctx->bound_vao)->ebo = buf;
+        }
+        if (g_use_hw && p_glBindBuffer) p_glBindBuffer(target, buf);
+        return 0;
+    }
     case 2060: { /* glBufferData */
         uint32_t target = r_u32(args, args_len, 0), size = r_u32(args, args_len, 4);
         uint32_t dsz = r_u32(args, args_len, 8);
         const void* ptr = (dsz > 0 && 12 + dsz <= args_len) ? (const void*)(args + 12) : NULL;
         uint32_t usage = r_u32(args, args_len, 12 + dsz);
+        uint32_t b = (target == GL_ARRAY_BUFFER) ? ctx->bound_ab :
+                     (target == GL_ELEMENT_ARRAY_BUFFER ? get_vao_shadow(ctx, ctx->bound_vao)->ebo : 0u);
+        if (b > 0 && b < MAX_BUF_SHADOW) { g_buf_alive[b] = 1; g_buf_size[b] = size; }
         if (g_use_hw && p_glBufferData) p_glBufferData(target, (GLsizeiptr)size, ptr, usage);
         return 0;
     }
@@ -2427,6 +2658,9 @@ int32_t gl_shim_exec_packet(
         uint32_t dsz = r_u32(args, args_len, 8);
         const void* ptr = (dsz > 0 && 12 + dsz <= args_len) ? (const void*)(args + 12) : NULL;
         uint32_t usage = r_u32(args, args_len, 12 + dsz);
+        uint32_t b = (target == GL_ARRAY_BUFFER) ? ctx->bound_ab :
+                     (target == GL_ELEMENT_ARRAY_BUFFER ? get_vao_shadow(ctx, ctx->bound_vao)->ebo : 0u);
+        if (b > 0 && b < MAX_BUF_SHADOW) { g_buf_alive[b] = 1; g_buf_size[b] = size; }
         if (g_use_hw && p_glBufferData) p_glBufferData(target, (GLsizeiptr)size, ptr, usage);
         w_u32(out_buf, out_cap, 0, 0);
         return 4;
@@ -2500,16 +2734,41 @@ int32_t gl_shim_exec_packet(
         else for (int32_t i = 0; i < n && (uint32_t)(i + 1) * 4 <= sz; ++i) w_u32(out_buf, out_cap, (uint32_t)i * 4, g_next_dummy_id++);
         return (int32_t)sz;
     }
-    case 2202: case 2257:
-        if (g_use_hw && p_glBindVertexArray) p_glBindVertexArray(r_u32(args, args_len, 0));
-        return 0;
-    case 2203: case 2258: {
-        int32_t n = r_i32(args, args_len, 0); uint32_t sz = r_u32(args, args_len, 4);
-        if (g_use_hw && p_glDeleteVertexArrays && n > 0 && 8 + sz <= args_len) p_glDeleteVertexArrays(n, (const GLuint*)(args + 8));
+    case 2202: case 2257: { /* glBindVertexArray* */
+        uint32_t vao = r_u32(args, args_len, 0);
+        ctx->bound_vao = vao;
+        if (g_use_hw && p_glBindVertexArray) p_glBindVertexArray(vao);
         return 0;
     }
-    case 2087: if (g_use_hw && p_glDisableVertexAttribArray) p_glDisableVertexAttribArray(r_u32(args, args_len, 0)); return 0;
-    case 2091: if (g_use_hw && p_glEnableVertexAttribArray) p_glEnableVertexAttribArray(r_u32(args, args_len, 0)); return 0;
+    case 2203: case 2258: { /* glDeleteVertexArrays* */
+        int32_t n = r_i32(args, args_len, 0); uint32_t sz = r_u32(args, args_len, 4);
+        if (n > 0 && 8 + sz <= args_len) {
+            const GLuint* ids = (const GLuint*)(args + 8);
+            for (int32_t i = 0; i < n && (uint32_t)(i + 1) * 4 <= sz; ++i) {
+                uint32_t vid = ids[i];
+                for (int s = 1; s < MAX_CTX_VAOS; ++s) {
+                    if (ctx->vaos[s].used && ctx->vaos[s].id == vid) {
+                        memset(&ctx->vaos[s], 0, sizeof(VaoShadow));
+                    }
+                }
+                if (ctx->bound_vao == vid) ctx->bound_vao = 0;
+            }
+            if (g_use_hw && p_glDeleteVertexArrays) p_glDeleteVertexArrays(n, ids);
+        }
+        return 0;
+    }
+    case 2087: {
+        uint32_t loc = r_u32(args, args_len, 0);
+        if (loc < 16) get_vao_shadow(ctx, ctx->bound_vao)->enabled_mask &= (uint16_t)~(1u << loc);
+        if (g_use_hw && p_glDisableVertexAttribArray) p_glDisableVertexAttribArray(loc);
+        return 0;
+    }
+    case 2091: {
+        uint32_t loc = r_u32(args, args_len, 0);
+        if (loc < 16) get_vao_shadow(ctx, ctx->bound_vao)->enabled_mask |= (uint16_t)(1u << loc);
+        if (g_use_hw && p_glEnableVertexAttribArray) p_glEnableVertexAttribArray(loc);
+        return 0;
+    }
     case 2249: { /* glVertexAttribPointerData */
         uint32_t indx = r_u32(args, args_len, 0);
         int32_t size = r_i32(args, args_len, 4);
@@ -2518,12 +2777,16 @@ int32_t gl_shim_exec_packet(
         int32_t stride = r_i32(args, args_len, 13);
         uint32_t dsz = r_u32(args, args_len, 17);
         if (g_use_hw && dsz > 0 && p_glBindBuffer && p_glBufferData && p_glVertexAttribPointer && 21 + dsz <= args_len) {
-            GLint prev_ab = 0;
-            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_ab);
-            p_glBindBuffer(GL_ARRAY_BUFFER, ctx->client_vbo[indx & 15]);
+            uint32_t prev_ab = ctx->bound_ab;
+            uint32_t slot = indx & 15;
+            uint32_t cvbo = ctx->client_vbo[slot];
+            p_glBindBuffer(GL_ARRAY_BUFFER, cvbo);
             p_glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)dsz, args + 21, GL_DYNAMIC_DRAW);
+            ctx->client_vbo_size[slot] = dsz;
+            if (cvbo < MAX_BUF_SHADOW) { g_buf_alive[cvbo] = 1; g_buf_size[cvbo] = dsz; }
             p_glVertexAttribPointer(indx, size, type, norm, stride, (const void*)0);
-            p_glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_ab);
+            if (indx < 16) get_vao_shadow(ctx, ctx->bound_vao)->attrib_vbo[indx] = cvbo;
+            p_glBindBuffer(GL_ARRAY_BUFFER, prev_ab);
         }
         return 0;
     }
@@ -2534,12 +2797,9 @@ int32_t gl_shim_exec_packet(
         uint8_t norm = r_u8(args, args_len, 12);
         int32_t stride = r_i32(args, args_len, 13);
         uint32_t off = r_u32(args, args_len, 17);
-        if (g_use_hw && p_glVertexAttribPointer) {
-            GLint ab = 0;
-            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &ab);
-            if (ab != 0) {
-                p_glVertexAttribPointer(indx, size, type, norm, stride, (const void*)(uintptr_t)off);
-            }
+        if (g_use_hw && p_glVertexAttribPointer && ctx->bound_ab != 0) {
+            p_glVertexAttribPointer(indx, size, type, norm, stride, (const void*)(uintptr_t)off);
+            if (indx < 16) get_vao_shadow(ctx, ctx->bound_vao)->attrib_vbo[indx] = ctx->bound_ab;
         }
         return 0;
     }
@@ -2667,10 +2927,12 @@ int32_t gl_shim_exec_packet(
     }
     case 2052: { /* glBindFramebuffer */
         uint32_t tgt = r_u32(args, args_len, 0), fb = r_u32(args, args_len, 4);
+        GLuint host_fb = (fb == 0) ? ctx->draw_fbo : fb;
         if (tgt == GL_FRAMEBUFFER || tgt == GL_DRAW_FRAMEBUFFER) {
             ctx->guest_fbo = fb;
+            ctx->active_draw_fbo = host_fb;
         }
-        if (g_use_hw && p_glBindFramebuffer) p_glBindFramebuffer(tgt, fb == 0 ? ctx->draw_fbo : fb);
+        if (g_use_hw && p_glBindFramebuffer) p_glBindFramebuffer(tgt, host_fb);
         return 0;
     }
     case 2094: { /* glFramebufferRenderbuffer */
@@ -2817,7 +3079,7 @@ int32_t gl_shim_exec_packet(
     /* --- Draw / ClearBuffer / Sync --- */
     case 2088: { /* glDrawArrays */
         int32_t count = r_i32(args, args_len, 8);
-        if (g_use_hw && validate_draw_state(0, count, 0, 0)) {
+        if (g_use_hw && validate_draw_state(ctx, 0, count, 0, 0)) {
             sync_draw_textures(ctx);
             glDrawArrays(r_u32(args, args_len, 0), r_i32(args, args_len, 4), count);
         }
@@ -2826,7 +3088,7 @@ int32_t gl_shim_exec_packet(
     case 2312: { /* glDrawArraysInstanced */
         int32_t count = r_i32(args, args_len, 8);
         int32_t prim = r_i32(args, args_len, 12);
-        if (g_use_hw && p_glDrawArraysInstanced && prim > 0 && validate_draw_state(0, count, 0, 0)) {
+        if (g_use_hw && p_glDrawArraysInstanced && prim > 0 && validate_draw_state(ctx, 0, count, 0, 0)) {
             sync_draw_textures(ctx);
             p_glDrawArraysInstanced(r_u32(args, args_len, 0), r_i32(args, args_len, 4), count, prim);
         }
@@ -2836,7 +3098,7 @@ int32_t gl_shim_exec_packet(
         int32_t count = r_i32(args, args_len, 4);
         uint32_t type = r_u32(args, args_len, 8);
         uint32_t off = r_u32(args, args_len, 12);
-        if (g_use_hw && validate_draw_state(1, count, type, off)) {
+        if (g_use_hw && validate_draw_state(ctx, 1, count, type, off)) {
             sync_draw_textures(ctx);
             glDrawElements(r_u32(args, args_len, 0), count, type, (const void*)(uintptr_t)off);
         }
@@ -2848,15 +3110,19 @@ int32_t gl_shim_exec_packet(
         uint32_t type = r_u32(args, args_len, 8);
         uint32_t dsz = r_u32(args, args_len, 12);
         if (g_use_hw && count > 0 && dsz > 0 && p_glBindBuffer && p_glBufferData && 16 + dsz <= args_len) {
-            GLint prev_eb = 0;
-            glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prev_eb);
+            VaoShadow* vao = get_vao_shadow(ctx, ctx->bound_vao);
+            uint32_t prev_eb = vao->ebo;
             p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->client_ebo);
             p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)dsz, args + 16, GL_DYNAMIC_DRAW);
-            if (validate_draw_state(1, count, type, 0)) {
+            ctx->client_ebo_size = dsz;
+            if (ctx->client_ebo < MAX_BUF_SHADOW) { g_buf_alive[ctx->client_ebo] = 1; g_buf_size[ctx->client_ebo] = dsz; }
+            vao->ebo = ctx->client_ebo;
+            if (validate_draw_state(ctx, 1, count, type, 0)) {
                 sync_draw_textures(ctx);
                 glDrawElements(mode, count, type, (const void*)0);
             }
-            p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)prev_eb);
+            vao->ebo = prev_eb;
+            p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prev_eb);
         }
         return 0;
     }
@@ -2867,15 +3133,19 @@ int32_t gl_shim_exec_packet(
         uint32_t dsz = r_u32(args, args_len, 12);
         int32_t prim = r_i32(args, args_len, 16 + dsz);
         if (g_use_hw && count > 0 && dsz > 0 && prim > 0 && p_glDrawElementsInstanced && p_glBindBuffer && p_glBufferData && 20 + dsz <= args_len) {
-            GLint prev_eb = 0;
-            glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prev_eb);
+            VaoShadow* vao = get_vao_shadow(ctx, ctx->bound_vao);
+            uint32_t prev_eb = vao->ebo;
             p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->client_ebo);
             p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)dsz, args + 16, GL_DYNAMIC_DRAW);
-            if (validate_draw_state(1, count, type, 0)) {
+            ctx->client_ebo_size = dsz;
+            if (ctx->client_ebo < MAX_BUF_SHADOW) { g_buf_alive[ctx->client_ebo] = 1; g_buf_size[ctx->client_ebo] = dsz; }
+            vao->ebo = ctx->client_ebo;
+            if (validate_draw_state(ctx, 1, count, type, 0)) {
                 sync_draw_textures(ctx);
                 p_glDrawElementsInstanced(mode, count, type, (const void*)0, prim);
             }
-            p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)prev_eb);
+            vao->ebo = prev_eb;
+            p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prev_eb);
         }
         return 0;
     }
@@ -2884,7 +3154,7 @@ int32_t gl_shim_exec_packet(
         uint32_t type = r_u32(args, args_len, 8);
         uint32_t off = r_u32(args, args_len, 12);
         int32_t prim = r_i32(args, args_len, 16);
-        if (g_use_hw && p_glDrawElementsInstanced && prim > 0 && validate_draw_state(1, count, type, off)) {
+        if (g_use_hw && p_glDrawElementsInstanced && prim > 0 && validate_draw_state(ctx, 1, count, type, off)) {
             sync_draw_textures(ctx);
             p_glDrawElementsInstanced(r_u32(args, args_len, 0), count, type,
                                       (const void*)(uintptr_t)off, prim);
@@ -2922,6 +3192,182 @@ int32_t gl_shim_exec_packet(
     default:
         return -1;
     }
+}
+
+/* ---- Dedicated GL Worker Thread (eliminates cross-thread wglMakeCurrent churn) ---- */
+typedef enum {
+    GL_RPC_NONE = 0,
+    GL_RPC_INIT,
+    GL_RPC_SHUTDOWN,
+    GL_RPC_CREATE_CTX,
+    GL_RPC_DESTROY_CTX,
+    GL_RPC_CREATE_CB,
+    GL_RPC_DESTROY_CB,
+    GL_RPC_BIND_WIN_CB,
+    GL_RPC_FLUSH_WIN_CB,
+    GL_RPC_MAKE_CURRENT,
+    GL_RPC_BIND_CB_TEX,
+    GL_RPC_BIND_CB_RB,
+    GL_RPC_UPDATE_CB,
+    GL_RPC_READ_CB,
+    GL_RPC_ATTACH_WIN,
+    GL_RPC_PRESENT_CB,
+    GL_RPC_COMPOSE,
+    GL_RPC_EXEC_PKT,
+    GL_RPC_LOAD_JOURNAL
+} GlRpcOp;
+
+typedef struct {
+    GlRpcOp op;
+    uint32_t u0, u1, u2, u3, u4, u5, u6;
+    uint64_t u64_0;
+    const void* in_ptr;
+    void* out_ptr;
+    uint32_t in_len;
+    uint32_t out_cap;
+    int32_t ret;
+} GlRpcReq;
+
+static HANDLE g_gl_thread = NULL;
+static HANDLE g_gl_ev_req = NULL;
+static HANDLE g_gl_ev_done = NULL;
+static volatile LONG g_gl_rpc_state = 0; /* 0=IDLE, 1=REQ_READY, 2=RESP_READY */
+static volatile LONG g_gl_worker_sleeping = 0;
+static GlRpcReq g_gl_req;
+
+static DWORD WINAPI gl_worker_proc(LPVOID param) {
+    (void)param;
+    for (;;) {
+        int spun = 0;
+        while (InterlockedCompareExchange(&g_gl_rpc_state, 1, 1) != 1) {
+            if (spun < 4000) {
+                spun++;
+                _mm_pause();
+            } else {
+                InterlockedExchange(&g_gl_worker_sleeping, 1);
+                if (InterlockedCompareExchange(&g_gl_rpc_state, 1, 1) == 1) {
+                    InterlockedExchange(&g_gl_worker_sleeping, 0);
+                    break;
+                }
+                WaitForSingleObject(g_gl_ev_req, 5);
+                InterlockedExchange(&g_gl_worker_sleeping, 0);
+                spun = 0;
+            }
+        }
+        GlRpcReq* r = &g_gl_req;
+        int stop = 0;
+        switch (r->op) {
+        case GL_RPC_INIT:         r->ret = gl_shim_init_impl(); break;
+        case GL_RPC_SHUTDOWN:     gl_shim_shutdown_impl(); r->ret = 0; stop = 1; break;
+        case GL_RPC_CREATE_CTX:   r->ret = gl_shim_create_context_impl(r->u0); break;
+        case GL_RPC_DESTROY_CTX:  gl_shim_destroy_context_impl(r->u0); r->ret = 0; break;
+        case GL_RPC_CREATE_CB:    r->ret = gl_shim_create_color_buffer_impl(r->u0, r->u1, r->u2, r->u3); break;
+        case GL_RPC_DESTROY_CB:   gl_shim_destroy_color_buffer_impl(r->u0); r->ret = 0; break;
+        case GL_RPC_BIND_WIN_CB:  gl_shim_bind_window_cb_impl(r->u0, r->u1); r->ret = 0; break;
+        case GL_RPC_FLUSH_WIN_CB: gl_shim_flush_window_cb_impl(r->u0, r->u1); r->ret = 0; break;
+        case GL_RPC_MAKE_CURRENT: r->ret = gl_shim_make_current_impl(r->u0, r->u1, r->u2); break;
+        case GL_RPC_BIND_CB_TEX:  r->ret = gl_shim_bind_cb_texture_impl(r->u0, r->u1); break;
+        case GL_RPC_BIND_CB_RB:   r->ret = gl_shim_bind_cb_renderbuffer_impl(r->u0, r->u1); break;
+        case GL_RPC_UPDATE_CB:
+            r->ret = gl_shim_update_color_buffer_impl(r->u0, r->u1, r->u2, r->u3, r->u4, r->u5, r->u6, (const uint8_t*)r->in_ptr, r->in_len);
+            break;
+        case GL_RPC_READ_CB:
+            r->ret = gl_shim_read_color_buffer_impl(r->u0, (uint8_t*)r->out_ptr, r->out_cap);
+            break;
+        case GL_RPC_ATTACH_WIN:   gl_shim_attach_window_impl(r->u64_0); r->ret = 0; break;
+        case GL_RPC_PRESENT_CB:   r->ret = gl_shim_present_cb_impl(r->u0); break;
+        case GL_RPC_COMPOSE:      r->ret = gl_shim_compose_impl((const uint8_t*)r->in_ptr, r->in_len); break;
+        case GL_RPC_EXEC_PKT:
+            r->ret = gl_shim_exec_packet_impl(r->u0, r->u1, (const uint8_t*)r->in_ptr, r->in_len, (uint8_t*)r->out_ptr, r->out_cap);
+            break;
+        case GL_RPC_LOAD_JOURNAL: r->ret = gl_shim_load_journal_impl((const char*)r->in_ptr); break;
+        default: r->ret = -1; break;
+        }
+        InterlockedExchange(&g_gl_rpc_state, 2);
+        SetEvent(g_gl_ev_done);
+        if (stop) break;
+    }
+    return 0;
+}
+
+static int32_t gl_rpc_call(GlRpcReq* req) {
+    lock_gl_api();
+    if (!g_gl_thread) {
+        if (req->op == GL_RPC_SHUTDOWN) {
+            unlock_gl_api();
+            return 0;
+        }
+        if (!g_gl_ev_req) g_gl_ev_req = CreateEventA(NULL, FALSE, FALSE, NULL);
+        if (!g_gl_ev_done) g_gl_ev_done = CreateEventA(NULL, FALSE, FALSE, NULL);
+        g_gl_rpc_state = 0;
+        g_gl_worker_sleeping = 0;
+        g_gl_thread = CreateThread(NULL, 0, gl_worker_proc, NULL, 0, NULL);
+        if (!g_gl_thread) {
+            unlock_gl_api();
+            return -1;
+        }
+    }
+    g_gl_req = *req;
+    g_gl_req.ret = 0;
+    InterlockedExchange(&g_gl_rpc_state, 1);
+    if (InterlockedCompareExchange(&g_gl_worker_sleeping, 0, 0) != 0) {
+        SetEvent(g_gl_ev_req);
+    }
+    int spun = 0;
+    while (InterlockedCompareExchange(&g_gl_rpc_state, 2, 2) != 2) {
+        if (spun < 4000) {
+            spun++;
+            _mm_pause();
+        } else {
+            WaitForSingleObject(g_gl_ev_done, 1);
+        }
+    }
+    int32_t ret = g_gl_req.ret;
+    InterlockedExchange(&g_gl_rpc_state, 0);
+    if (req->op == GL_RPC_SHUTDOWN) {
+        WaitForSingleObject(g_gl_thread, 5000);
+        CloseHandle(g_gl_thread);
+        g_gl_thread = NULL;
+    }
+    unlock_gl_api();
+    return ret;
+}
+
+int32_t gl_shim_init(void) { GlRpcReq r = { GL_RPC_INIT }; return gl_rpc_call(&r); }
+void    gl_shim_shutdown(void) { GlRpcReq r = { GL_RPC_SHUTDOWN }; (void)gl_rpc_call(&r); }
+int32_t gl_shim_create_context(uint32_t ctx_id) { GlRpcReq r = { GL_RPC_CREATE_CTX, ctx_id }; return gl_rpc_call(&r); }
+void    gl_shim_destroy_context(uint32_t ctx_id) { GlRpcReq r = { GL_RPC_DESTROY_CTX, ctx_id }; (void)gl_rpc_call(&r); }
+int32_t gl_shim_create_color_buffer(uint32_t cb_id, uint32_t w, uint32_t h, uint32_t fmt) { GlRpcReq r = { GL_RPC_CREATE_CB, cb_id, w, h, fmt }; return gl_rpc_call(&r); }
+void    gl_shim_destroy_color_buffer(uint32_t cb_id) { GlRpcReq r = { GL_RPC_DESTROY_CB, cb_id }; (void)gl_rpc_call(&r); }
+void    gl_shim_bind_window_cb(uint32_t surf_id, uint32_t cb_id) { GlRpcReq r = { GL_RPC_BIND_WIN_CB, surf_id, cb_id }; (void)gl_rpc_call(&r); }
+void    gl_shim_flush_window_cb(uint32_t ctx_id, uint32_t surf_id) { GlRpcReq r = { GL_RPC_FLUSH_WIN_CB, ctx_id, surf_id }; (void)gl_rpc_call(&r); }
+int32_t gl_shim_make_current(uint32_t ctx_id, uint32_t d, uint32_t rd) { GlRpcReq r = { GL_RPC_MAKE_CURRENT, ctx_id, d, rd }; return gl_rpc_call(&r); }
+int32_t gl_shim_bind_cb_texture(uint32_t ctx_id, uint32_t cb_id) { GlRpcReq r = { GL_RPC_BIND_CB_TEX, ctx_id, cb_id }; return gl_rpc_call(&r); }
+int32_t gl_shim_bind_cb_renderbuffer(uint32_t ctx_id, uint32_t cb_id) { GlRpcReq r = { GL_RPC_BIND_CB_RB, ctx_id, cb_id }; return gl_rpc_call(&r); }
+int32_t gl_shim_update_color_buffer(uint32_t cb_id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t fmt, uint32_t typ, const uint8_t* pixels, uint32_t len) {
+    GlRpcReq r = { GL_RPC_UPDATE_CB, cb_id, x, y, w, h, fmt, typ, 0, pixels, NULL, len, 0, 0 };
+    return gl_rpc_call(&r);
+}
+int32_t gl_shim_read_color_buffer(uint32_t cb_id, uint8_t* dst_rgba, uint32_t dst_len) {
+    GlRpcReq r = { GL_RPC_READ_CB, cb_id, 0, 0, 0, 0, 0, 0, 0, NULL, dst_rgba, 0, dst_len, 0 };
+    return gl_rpc_call(&r);
+}
+void    gl_shim_attach_window(uint64_t hwnd) {
+    GlRpcReq r = { GL_RPC_ATTACH_WIN, 0, 0, 0, 0, 0, 0, 0, hwnd, NULL, NULL, 0, 0, 0 };
+    (void)gl_rpc_call(&r);
+}
+int32_t gl_shim_present_cb(uint32_t cb_id) { GlRpcReq r = { GL_RPC_PRESENT_CB, cb_id }; return gl_rpc_call(&r); }
+int32_t gl_shim_compose(const uint8_t* buf, uint32_t len) {
+    GlRpcReq r = { GL_RPC_COMPOSE, 0, 0, 0, 0, 0, 0, 0, 0, buf, NULL, len, 0, 0 };
+    return gl_rpc_call(&r);
+}
+int32_t gl_shim_exec_packet(uint32_t ctx_id, uint32_t op, const uint8_t* args, uint32_t args_len, uint8_t* out_buf, uint32_t out_cap) {
+    GlRpcReq r = { GL_RPC_EXEC_PKT, ctx_id, op, 0, 0, 0, 0, 0, 0, args, out_buf, args_len, out_cap, 0 };
+    return gl_rpc_call(&r);
+}
+int32_t gl_shim_load_journal(const char* path) {
+    GlRpcReq r = { GL_RPC_LOAD_JOURNAL, 0, 0, 0, 0, 0, 0, 0, 0, path, NULL, 0, 0, 0 };
+    return gl_rpc_call(&r);
 }
 
 #else

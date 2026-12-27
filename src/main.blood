@@ -356,6 +356,8 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { std.tasks.Tasks, vmm.WhpxSys,
     let state_dir = if has_flag(args, "--no-persist") { "" } else { flag_value(args, "--state-dir") ?? "target\\state" }
     let snapshot_save = flag_value(args, "--snapshot-save") ?? ""
     let snapshot_load = flag_value(args, "--snapshot-load") ?? ""
+    let snapshot_clone_disk = has_flag(args, "--snapshot-clone-disk")
+    let snapshot_mmap = !has_flag(args, "--no-snapshot-mmap")
     let adb_port: u16 = if flag_value(args, "--adb-port") is .Some(s) {
         (std.num.parse_u64(s) ?? 5555).to_u16()
     } else {
@@ -374,7 +376,7 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { std.tasks.Tasks, vmm.WhpxSys,
     if !snapshot_save.is_empty() { println("  snap_save    : ${snapshot_save}") }
     println("--- SERIAL CONSOLE (COM1 0x3F8) BEGIN ---")
 
-    let stats = vmm.boot_android_kernel(dir, ram_mb, timeout_ms, extra_cmd, dump_fb, show_window, adb_port, state_dir, verbose, cpus, snapshot_save, snapshot_load) catch {
+    let stats = vmm.boot_android_kernel(dir, ram_mb, timeout_ms, extra_cmd, dump_fb, show_window, adb_port, state_dir, verbose, cpus, snapshot_save, snapshot_load, snapshot_clone_disk, snapshot_mmap) catch {
         arch.VmmError { msg } => {
             println("ERROR: ${msg}")
             return 1
@@ -789,7 +791,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     println("  blood-android-emu build-image [--out-dir <dir>]")
     println("  blood-android-emu boot-guest [--guest <path>] [--timeout-ms 5000]")
     println("  blood-android-emu inspect-image [--image-dir <path>]")
-    println("  blood-android-emu boot-kernel [--image-dir <path>] [--ram-mb 512] [--cpus 4] [--timeout-ms 8000] [--adb-port 5555] [--window] [--dump-fb <out.ppm>] [--state-dir target\\state | --no-persist] [--snapshot-save <dir>] [--snapshot-load <dir>] [--verbose]")
+    println("  blood-android-emu boot-kernel [--image-dir <path>] [--ram-mb 512] [--cpus 4] [--timeout-ms 8000] [--adb-port 5555] [--window] [--dump-fb <out.ppm>] [--state-dir target\\state | --no-persist] [--snapshot-save <dir>] [--snapshot-load <dir>] [--snapshot-clone-disk] [--no-snapshot-mmap] [--verbose]")
     println("  blood-android-emu run-emu [--demo | --dex <file> | --apk <file>] [--window | --headless <out.ppm>]")
 }
 

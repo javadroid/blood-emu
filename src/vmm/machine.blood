@@ -377,6 +377,17 @@ priv fn fill_stats_from_bus(mut stats: BootRunStats, bus: hw.IoBus) {
     stats.irqs_injected = bus.irqs_injected
 }
 
+priv fn pack_gsi_irq(bus: hw.IoBus, gsi: u32) -> u64 {
+    let target = bus.platform.ioapic_entry_for_gsi(gsi) ?? (0x20 + gsi, 0u32, false, false)
+    let (vec, dest, is_logical, is_level) = target
+    let log_b: u64 = if is_logical { 1 } else { 0 }
+    let lvl_b: u64 = if is_level { 1 } else { 0 }
+    (vec.to_u64() & 0xFFFF) |
+    ((dest.to_u64() & 0xFFFF_FFFF) << 16) |
+    (log_b << 48) |
+    (lvl_b << 49)
+}
+
 /// Worker loop for Application Processors (vCPU `1..vcpu_count-1`).
 /// Uses 3 fine-grained locks (`bus_mx`, leaf `blk_mx`, leaf `gfx_mx`) with canonical
 /// lock order `bus_mx -> gfx_mx` so disk I/O runs concurrently with GLES/WGL rendering.
@@ -415,9 +426,12 @@ priv fn run_ap_vcpu(
                     let total = n * s64
                     let buf = mem.read_vec(gpa, total) catch { arch.VmmError { .. } => [] }
                     if hw.BlkBus.owns_port(port) {
+                        let (irq0, irq1, irq2, irq3) = bus_mx.with { bus =>
+                            (pack_gsi_irq(bus, 16), pack_gsi_irq(bus, 17), pack_gsi_irq(bus, 18), pack_gsi_irq(bus, 21))
+                        }
                         let irq_mask = blk_mx.with { mut blk =>
                             for i in 0..buf.len() { blk.pio_out(port, 1, buf[i].to_u64()) }
-                            blk.service_virtio_blk(mut mem)
+                            blk.service_virtio_blk_async(mut mem, part, irq0, irq1, irq2, irq3)
                         }
                         if irq_mask != 0 {
                             bus_mx.with { mut bus =>
@@ -443,9 +457,21 @@ priv fn run_ap_vcpu(
                         if reset { stop_flag.store(true, std.sync.Ordering.Release); break }
                     }
                 } else if hw.BlkBus.owns_port(port) {
+                    let is_notify = (port & 0xFF) == virtio.LPCI_QUEUE_NOTIFY
+                    let (irq0, irq1, irq2, irq3) = if is_notify {
+                        bus_mx.with { bus =>
+                            (pack_gsi_irq(bus, 16), pack_gsi_irq(bus, 17), pack_gsi_irq(bus, 18), pack_gsi_irq(bus, 21))
+                        }
+                    } else {
+                        (0u64, 0u64, 0u64, 0u64)
+                    }
                     let irq_mask = blk_mx.with { mut blk =>
                         blk.pio_out(port, size, value)
-                        blk.service_virtio_blk(mut mem)
+                        if is_notify {
+                            blk.service_virtio_blk_async(mut mem, part, irq0, irq1, irq2, irq3)
+                        } else {
+                            0u32
+                        }
                     }
                     if irq_mask != 0 {
                         bus_mx.with { mut bus =>
@@ -638,9 +664,12 @@ priv fn run_bsp_vcpu(
                     let total = n * s64
                     let buf = mem.read_vec(gpa, total) catch { arch.VmmError { .. } => [] }
                     if hw.BlkBus.owns_port(port) {
+                        let (irq0, irq1, irq2, irq3) = bus_mx.with { bus =>
+                            (pack_gsi_irq(bus, 16), pack_gsi_irq(bus, 17), pack_gsi_irq(bus, 18), pack_gsi_irq(bus, 21))
+                        }
                         let irq_mask = blk_mx.with { mut blk =>
                             for i in 0..buf.len() { blk.pio_out(port, 1, buf[i].to_u64()) }
-                            blk.service_virtio_blk(mut mem)
+                            blk.service_virtio_blk_async(mut mem, part, irq0, irq1, irq2, irq3)
                         }
                         if irq_mask != 0 {
                             bus_mx.with { mut bus =>
@@ -666,9 +695,21 @@ priv fn run_bsp_vcpu(
                         if reset { stats.stop_reason = "guest_reset"; break }
                     }
                 } else if hw.BlkBus.owns_port(port) {
+                    let is_notify = (port & 0xFF) == virtio.LPCI_QUEUE_NOTIFY
+                    let (irq0, irq1, irq2, irq3) = if is_notify {
+                        bus_mx.with { bus =>
+                            (pack_gsi_irq(bus, 16), pack_gsi_irq(bus, 17), pack_gsi_irq(bus, 18), pack_gsi_irq(bus, 21))
+                        }
+                    } else {
+                        (0u64, 0u64, 0u64, 0u64)
+                    }
                     let irq_mask = blk_mx.with { mut blk =>
                         blk.pio_out(port, size, value)
-                        blk.service_virtio_blk(mut mem)
+                        if is_notify {
+                            blk.service_virtio_blk_async(mut mem, part, irq0, irq1, irq2, irq3)
+                        } else {
+                            0u32
+                        }
                     }
                     if irq_mask != 0 {
                         bus_mx.with { mut bus =>
@@ -998,6 +1039,30 @@ priv fn c_str_bytes(s: str) -> Vec<u8> {
     out
 }
 
+priv fn alloc_and_map_ram_pair(part: u64, ram_size: u64, as_ram_size: u64) -> (HostRam, HostRam) needs { WhpxSys } fails { arch.VmmError } {
+    let rp = WhpxSys.alloc_ram(ram_size)
+    if rp == 0 {
+        fail arch.VmmError.new("VirtualAlloc failed for guest RAM (${ram_size} bytes)")
+    }
+    let map_rc = WhpxSys.map_gpa(part, rp, 0, ram_size, MAP_RWX)
+    if map_rc != 0 {
+        WhpxSys.free_ram(rp)
+        fail arch.VmmError.new("WHvMapGpaRange failed (HRESULT=${map_rc})")
+    }
+    let ap = WhpxSys.alloc_ram(as_ram_size)
+    if ap == 0 {
+        WhpxSys.free_ram(rp)
+        fail arch.VmmError.new("VirtualAlloc failed for address_space RAM (${as_ram_size} bytes)")
+    }
+    let as_map_rc = WhpxSys.map_gpa(part, ap, hw.AS_BAR1_BASE, as_ram_size, MAP_RWX)
+    if as_map_rc != 0 {
+        WhpxSys.free_ram(ap)
+        WhpxSys.free_ram(rp)
+        fail arch.VmmError.new("WHvMapGpaRange (address_space BAR1) failed (HRESULT=${as_map_rc})")
+    }
+    (HostRam { ptr: rp, size: ram_size }, HostRam { ptr: ap, size: as_ram_size })
+}
+
 /// Boot real Android 14 `kernel-ranchu` + `ramdisk.img` (or resume instantly from a
 /// full WHPX VM snapshot when `snapshot_load_dir` is non-empty).
 pub fn boot_android_kernel(
@@ -1012,7 +1077,9 @@ pub fn boot_android_kernel(
     verbose: bool,
     vcpu_count: u32,
     snapshot_save_dir: str,
-    snapshot_load_dir: str
+    snapshot_load_dir: str,
+    snapshot_clone_disk: bool,
+    snapshot_mmap: bool
 ) -> BootRunStats needs { std.tasks.Tasks, WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
     if WhpxSys.is_present() == 0 {
         fail arch.VmmError.new("WHPX hypervisor is not present on this host")
@@ -1049,22 +1116,45 @@ pub fn boot_android_kernel(
         cpus = if cpus_raw > max_pool_cpus { max_pool_cpus } else { cpus_raw }
     }
 
-    let ram = HostRam.alloc(ram_size)?
-    defer ram.free()
+    let raw_ram_path = if loading_snap { std.path.join(snapshot_load_dir, "ram.raw") } else { "" }
+    let raw_as_path = if loading_snap { std.path.join(snapshot_load_dir, "as_ram.raw") } else { "" }
+    let has_raw_ram = loading_snap && (std.sys.Fs.exists(raw_ram_path) ?? false) && (std.sys.Fs.exists(raw_as_path) ?? false)
 
     let part = WhpxPartition.open(cpus, true)?
     defer part.close()
 
-    let map_rc = WhpxSys.map_gpa(part.raw(), ram.raw_ptr(), 0, ram_size, MAP_RWX)
-    if map_rc != 0 {
-        fail arch.VmmError.new("WHvMapGpaRange failed (HRESULT=${map_rc})")
+    let ram_c = if has_raw_ram { c_str_bytes(raw_ram_path) } else { [] }
+    let as_c = if has_raw_ram { c_str_bytes(raw_as_path) } else { [] }
+
+    let (ram, as_ram, used_mmap_cow) = if has_raw_ram && snapshot_mmap {
+        let m_ram_p = WhpxSys.ram_mmap_cow(ram_c.view_of(), ram_size)
+        let m_as_p = WhpxSys.ram_mmap_cow(as_c.view_of(), as_ram_size)
+        if m_ram_p != 0 && m_as_p != 0 {
+            let rc1 = WhpxSys.map_gpa(part.raw(), m_ram_p, 0, ram_size, MAP_RWX)
+            let rc2 = WhpxSys.map_gpa(part.raw(), m_as_p, hw.AS_BAR1_BASE, as_ram_size, MAP_RWX)
+            if rc1 == 0 && rc2 == 0 {
+                std.sys.Stdio.eprintln("[blood-emu] guest RAM mapped CoW (ram.raw + as_ram.raw)")
+                (HostRam { ptr: m_ram_p, size: ram_size }, HostRam { ptr: m_as_p, size: as_ram_size }, true)
+            } else {
+                std.sys.Stdio.eprintln("[blood-emu] warning: WHvMapGpaRange on mmap CoW failed (rc1=${rc1}, rc2=${rc2}); falling back to parallel sparse")
+                WhpxSys.free_ram(m_ram_p)
+                WhpxSys.free_ram(m_as_p)
+                let (r, a) = alloc_and_map_ram_pair(part.raw(), ram_size, as_ram_size)?
+                (move r, move a, false)
+            }
+        } else {
+            if m_ram_p != 0 { WhpxSys.free_ram(m_ram_p) }
+            if m_as_p != 0 { WhpxSys.free_ram(m_as_p) }
+            let (r, a) = alloc_and_map_ram_pair(part.raw(), ram_size, as_ram_size)?
+            (move r, move a, false)
+        }
+    } else {
+        let (r, a) = alloc_and_map_ram_pair(part.raw(), ram_size, as_ram_size)?
+        (move r, move a, false)
     }
-    let as_ram = HostRam.alloc(as_ram_size)?
+    defer ram.free()
     defer as_ram.free()
-    let as_map_rc = WhpxSys.map_gpa(part.raw(), as_ram.raw_ptr(), hw.AS_BAR1_BASE, as_ram_size, MAP_RWX)
-    if as_map_rc != 0 {
-        fail arch.VmmError.new("WHvMapGpaRange (address_space BAR1) failed (HRESULT=${as_map_rc})")
-    }
+
     for vp in 0..cpus {
         let vc_rc = WhpxSys.vcpu_create(part.raw(), vp)
         if vc_rc != 0 {
@@ -1073,13 +1163,25 @@ pub fn boot_android_kernel(
     }
 
     let persistent = !state_dir.is_empty() && (try std.sys.Fs.make_dir_all(state_dir)).is_ok()
+    let clone_snap_disks = loading_snap && snapshot_clone_disk && persistent
     if loading_snap {
-        let ram_path = c_str_bytes(std.path.join(snapshot_load_dir, "ram.bin"))
-        let rl_rc = WhpxSys.ram_load_sparse(ram.raw_ptr(), ram_size, as_ram.raw_ptr(), as_ram_size, ram_path.view_of())
-        if rl_rc != 0 {
-            fail arch.VmmError.new("whpx_ram_load_sparse failed (rc=${rl_rc})")
+        if !used_mmap_cow {
+            if has_raw_ram {
+                let r1 = WhpxSys.ram_load_raw_sparse(ram.raw_ptr(), ram_size, ram_c.view_of())
+                let r2 = WhpxSys.ram_load_raw_sparse(as_ram.raw_ptr(), as_ram_size, as_c.view_of())
+                if r1 != 0 || r2 != 0 {
+                    fail arch.VmmError.new("whpx_ram_load_raw_sparse failed (r1=${r1}, r2=${r2})")
+                }
+                std.sys.Stdio.eprintln("[blood-emu] guest RAM loaded parallel sparse (ram.raw + as_ram.raw)")
+            } else {
+                let ram_path = c_str_bytes(std.path.join(snapshot_load_dir, "ram.bin"))
+                let rl_rc = WhpxSys.ram_load_sparse(ram.raw_ptr(), ram_size, as_ram.raw_ptr(), as_ram_size, ram_path.view_of())
+                if rl_rc != 0 {
+                    fail arch.VmmError.new("whpx_ram_load_sparse failed (rc=${rl_rc})")
+                }
+            }
         }
-        if persistent {
+        if clone_snap_disks {
             let su = std.path.join(snapshot_load_dir, "userdata-2g.img")
             let du = std.path.join(state_dir, "userdata-2g.img")
             if (std.sys.Fs.exists(su) ?? false) {
@@ -1093,20 +1195,21 @@ pub fn boot_android_kernel(
         }
     }
 
-    // Open Android disk images read-only with 4 KiB CoW overlays (or persistent writable state_dir)
+    // Open Android disk images read-only with 4 KiB CoW overlays (or persistent writable state_dir).
+    // On `--snapshot-load`, default to zero-copy read-only immutable snapshot disks unless `--snapshot-clone-disk`.
     let vda = open_or_empty(image_dir, "system.img", "android-system")
     let vdb = open_or_empty(image_dir, "vendor.img", "android-vendor")
-    let vdc = if persistent {
-        open_persistent_userdata(state_dir)
-    } else if loading_snap {
+    let vdc = if loading_snap && !clone_snap_disks {
         open_or_empty(snapshot_load_dir, "userdata-2g.img", "android-userdata")
+    } else if persistent {
+        open_persistent_userdata(state_dir)
     } else {
         open_or_format_userdata(image_dir)
     }
-    let vdd = if persistent {
-        open_persistent_metadata(image_dir, state_dir)
-    } else if loading_snap {
+    let vdd = if loading_snap && !clone_snap_disks {
         open_or_empty(snapshot_load_dir, "metadata.img", "android-metadata")
+    } else if persistent {
+        open_persistent_metadata(image_dir, state_dir)
     } else {
         open_or_empty(image_dir, "encryptionkey.img", "android-metadata")
     }
@@ -1217,6 +1320,11 @@ pub fn boot_android_kernel(
                 fail arch.VmmError.new("whpx_vcpu_load_state(vp=${vp}) failed (HRESULT=${lr_rc})")
             }
         }
+        // Re-inject any pending VirtIO-blk GSI whose ISR was latched during snapshot save.
+        if bus.pci_blk0.transport.isr != 0 { bus.inject_gsi(part.raw(), bus.pci_blk0.irq_gsi) }
+        if bus.pci_blk1.transport.isr != 0 { bus.inject_gsi(part.raw(), bus.pci_blk1.irq_gsi) }
+        if bus.pci_blk2.transport.isr != 0 { bus.inject_gsi(part.raw(), bus.pci_blk2.irq_gsi) }
+        if bus.pci_blk3.transport.isr != 0 { bus.inject_gsi(part.raw(), bus.pci_blk3.irq_gsi) }
         restore_ms = WhpxSys.monotonic_ms() - restore_start_ms
         std.sys.Stdio.eprintln("[blood-emu] snapshot restored from ${snapshot_load_dir} (${cpus} vCPUs) in ${restore_ms}ms")
     }
@@ -1246,6 +1354,11 @@ pub fn boot_android_kernel(
     let can_save = saving_snap && (stats.stop_reason == "window_closed" || stats.stop_reason == "timeout" || stats.stop_reason == "max_exits")
     if can_save {
         let save_start = WhpxSys.monotonic_ms()
+        img.DiskSys.async_drain_all()
+        if img.DiskSys.async_take_isr(final_bus.pci_blk0.async_slot) != 0 { final_bus.pci_blk0.transport.isr |= 1 }
+        if img.DiskSys.async_take_isr(final_bus.pci_blk1.async_slot) != 0 { final_bus.pci_blk1.transport.isr |= 1 }
+        if img.DiskSys.async_take_isr(final_bus.pci_blk2.async_slot) != 0 { final_bus.pci_blk2.transport.isr |= 1 }
+        if img.DiskSys.async_take_isr(final_bus.pci_blk3.async_slot) != 0 { final_bus.pci_blk3.transport.isr |= 1 }
         final_bus.pci_blk2.disk.sync()
         final_bus.pci_blk3.disk.sync()
         let _ = try std.sys.Fs.make_dir_all(snapshot_save_dir)
@@ -1261,10 +1374,15 @@ pub fn boot_android_kernel(
         let vcpu_hdr = encode_vcpus_header(cpus, ram_size, as_ram_size, saved_blobs.view_of())
         let _ = try std.sys.Fs.write(std.path.join(snapshot_save_dir, "vcpus.bin"), vcpu_hdr)
 
-        let ram_path = c_str_bytes(std.path.join(snapshot_save_dir, "ram.bin"))
-        let rs_rc = WhpxSys.ram_save_sparse(ram.raw_ptr(), ram_size, as_ram.raw_ptr(), as_ram_size, ram_path.view_of())
+        let save_ram_path = c_str_bytes(std.path.join(snapshot_save_dir, "ram.raw"))
+        let save_as_path = c_str_bytes(std.path.join(snapshot_save_dir, "as_ram.raw"))
+        let rs_rc = WhpxSys.ram_save_raw_sparse(ram.raw_ptr(), ram_size, save_ram_path.view_of())
         if rs_rc != 0 {
-            fail arch.VmmError.new("whpx_ram_save_sparse failed (rc=${rs_rc})")
+            fail arch.VmmError.new("whpx_ram_save_raw_sparse(ram.raw) failed (rc=${rs_rc})")
+        }
+        let as_rc = WhpxSys.ram_save_raw_sparse(as_ram.raw_ptr(), as_ram_size, save_as_path.view_of())
+        if as_rc != 0 {
+            fail arch.VmmError.new("whpx_ram_save_raw_sparse(as_ram.raw) failed (rc=${as_rc})")
         }
         let dev_blob = encode_bus_snapshot(final_bus)
         let _ = try std.sys.Fs.write(std.path.join(snapshot_save_dir, "devices.bin"), dev_blob)
@@ -1274,7 +1392,16 @@ pub fn boot_android_kernel(
         if gls_rc != 0 {
             std.sys.Stdio.eprintln("[blood-emu] warning: gl_shim_save_journal failed (rc=${gls_rc})")
         }
-        if persistent {
+        if loading_snap && !clone_snap_disks {
+            let _ = final_bus.pci_blk2.disk.save_to_sparse(
+                std.path.join(snapshot_load_dir, "userdata-2g.img"),
+                std.path.join(snapshot_save_dir, "userdata-2g.img")
+            )
+            let _ = final_bus.pci_blk3.disk.save_to_sparse(
+                std.path.join(snapshot_load_dir, "metadata.img"),
+                std.path.join(snapshot_save_dir, "metadata.img")
+            )
+        } else if persistent {
             let _ = img.copy_sparse_file(
                 std.path.join(state_dir, "userdata-2g.img"),
                 std.path.join(snapshot_save_dir, "userdata-2g.img")

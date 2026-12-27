@@ -173,6 +173,9 @@ pub struct VirtioPciBlk {
     pub transport: LegacyPciTransport
     pub disk: img.FileCowDisk
     pub irq_gsi: u32
+    pub async_slot: i32 = -1
+    pub desc_addrs: Vec<u64> = []
+    pub desc_lens: Vec<u32> = []
 }
 
 pub fn VirtioPciBlk.new(move disk: img.FileCowDisk, irq_gsi: u32) -> VirtioPciBlk {
@@ -242,6 +245,150 @@ pub fn VirtioPciBlk.process_host(
         let _ = push_legacy_used_host(mut mem, blk.transport.queues[0], head, written) catch { arch.VmmError { .. } => () }
         blk.transport.isr |= 1
         fired = true
+    }
+    fired
+}
+
+priv fn complete_blk_sync(
+    mut blk: VirtioPciBlk,
+    mut mem: vmm.GuestMemory,
+    head: u16,
+    chain: [VringDesc]
+) -> bool needs { vmm.WhpxSys, img.DiskSys } {
+    if blk.async_slot >= 0 {
+        img.DiskSys.async_drain(blk.async_slot)
+    }
+    let written: u32 = 0
+    if chain.len() >= 2 {
+        let hdr_addr = chain[0].addr
+        let req_type = mem.read_u32(hdr_addr) catch { arch.VmmError { .. } => BLK_T_FLUSH }
+        let sector = mem.read_u64(hdr_addr + 8) catch { arch.VmmError { .. } => 0 }
+        let status_desc = chain[chain.len() - 1]
+        let status: u8 = BLK_S_OK
+
+        if req_type == BLK_T_IN && chain.len() >= 3 {
+            let off = sector * 512
+            for di in 1..(chain.len() - 1) {
+                let d = chain[di]
+                if mem.is_host && blk.disk.handle != 0 && blk.disk.dirty_blocks.len() == 0 &&
+                   d.addr <= mem.size && d.len.to_u64() <= mem.size - d.addr {
+                    let rc = blk.disk.read_into_host_ram(off, mem.host_ptr + d.addr, d.len.to_u64())
+                    if rc != 0 { status = BLK_S_IOERR }
+                } else {
+                    let buf = blk.disk.read_range(off, d.len.to_u64())
+                    let _ = mem.write_bytes(d.addr, buf.view_of()) catch { arch.VmmError { .. } => status = BLK_S_IOERR }
+                }
+                off += d.len.to_u64()
+                written += d.len
+            }
+        } else if req_type == BLK_T_OUT && chain.len() >= 3 {
+            let off = sector * 512
+            for di in 1..(chain.len() - 1) {
+                let d = chain[di]
+                if mem.is_host && blk.disk.writable && blk.disk.handle != 0 && blk.disk.dirty_blocks.len() == 0 &&
+                   d.addr <= mem.size && d.len.to_u64() <= mem.size - d.addr {
+                    let rc = blk.disk.write_from_host_ram(off, mem.host_ptr + d.addr, d.len.to_u64())
+                    if rc != 0 { status = BLK_S_IOERR }
+                } else {
+                    let data = mem.read_vec(d.addr, d.len.to_u64()) catch { arch.VmmError { .. } => [] }
+                    if data.len() > 0 {
+                        blk.disk.write_range(off, data.view_of())
+                    }
+                }
+                off += d.len.to_u64()
+            }
+        } else if req_type == BLK_T_GET_ID && chain.len() >= 3 {
+            let d = chain[1]
+            let out = Vec.filled<u8>(d.len.to_u64(), 0)
+            let lb = std.bytes.of_str(blk.disk.label)
+            let n = if lb.len() < out.len() { lb.len() } else { out.len() }
+            for k in 0..n { out[k] = lb[k] }
+            let _ = mem.write_bytes(d.addr, out.view_of()) catch { arch.VmmError { .. } => status = BLK_S_IOERR }
+            written += d.len
+        }
+        let _ = mem.write_u8(status_desc.addr, status) catch { arch.VmmError { .. } => () }
+        written += 1
+    }
+    let _ = push_legacy_used_host(mut mem, blk.transport.queues[0], head, written) catch { arch.VmmError { .. } => () }
+    blk.transport.isr |= 1
+    true
+}
+
+/// Async zero-copy VirtIO-blk submission: pushes clean `BLK_T_IN`/`BLK_T_OUT` descriptor chains
+/// straight to this disk's dedicated C worker thread (reading/writing guest RAM with zero copies),
+/// falling back to `complete_blk_sync` for `FLUSH`, `GET_ID`, CoW overlays, or full rings.
+pub fn VirtioPciBlk.process_host_async(
+    mut blk: VirtioPciBlk,
+    mut mem: vmm.GuestMemory,
+    part: u64,
+    irq_info: u64
+) -> bool needs { vmm.WhpxSys, img.DiskSys } {
+    let fired = false
+    blk.transport.notify_pending = .None
+    if blk.transport.queues.is_empty() { return false }
+    loop {
+        let q = blk.transport.queues[0]
+        let head_opt = pop_legacy_avail_host(mem, mut q) catch { arch.VmmError { .. } => return fired }
+        blk.transport.queues[0] = q
+        let .Some(head) = head_opt else { break }
+
+        let chain = read_legacy_chain_host(mem, blk.transport.queues[0], head) catch {
+            arch.VmmError { .. } => break
+        }
+        let submitted = false
+        if chain.len() >= 3 && chain.len() - 2 <= 128 &&
+           mem.is_host && blk.async_slot >= 0 && blk.disk.handle != 0 &&
+           blk.disk.dirty_blocks.len() == 0 && blk.transport.queues[0].num > 0 {
+            let hdr_addr = chain[0].addr
+            let req_type = mem.read_u32(hdr_addr) catch { arch.VmmError { .. } => BLK_T_FLUSH }
+            let is_read = req_type == BLK_T_IN
+            let is_write = req_type == BLK_T_OUT && blk.disk.writable
+            if is_read || is_write {
+                let sector = mem.read_u64(hdr_addr + 8) catch { arch.VmmError { .. } => 0 }
+                let status_desc = chain[chain.len() - 1]
+                blk.desc_addrs.clear()
+                blk.desc_lens.clear()
+                let total_bytes: u64 = 0
+                for di in 1..(chain.len() - 1) {
+                    let d = chain[di]
+                    blk.desc_addrs.push(d.addr)
+                    blk.desc_lens.push(d.len)
+                    total_bytes += d.len.to_u64()
+                }
+                let dcnt = (chain.len() - 2).to_u32()
+                let q0 = blk.transport.queues[0]
+                let rc = img.DiskSys.async_submit(
+                    blk.async_slot,
+                    blk.disk.handle,
+                    mem.host_ptr,
+                    mem.size,
+                    part,
+                    q0.used_addr,
+                    q0.num,
+                    head.to_u32(),
+                    if is_write { 1 } else { 0 },
+                    sector * 512,
+                    blk.desc_addrs.view_of(),
+                    blk.desc_lens.view_of(),
+                    dcnt,
+                    status_desc.addr,
+                    irq_info
+                )
+                if rc == 0 {
+                    if is_write {
+                        blk.disk.write_sectors += (total_bytes + 511) / 512
+                    } else {
+                        blk.disk.read_sectors += (total_bytes + 511) / 512
+                    }
+                    submitted = true
+                }
+            }
+        }
+        if !submitted {
+            if complete_blk_sync(mut blk, mut mem, head, chain.view_of()) {
+                fired = true
+            }
+        }
     }
     fired
 }

@@ -52,16 +52,104 @@ uint64_t whpx_monotonic_ms(void) {
     return (uint64_t)GetTickCount64();
 }
 
+#include <winioctl.h>
+
+#define MAX_MMAP_SLOTS 8
+typedef struct WhpxMmapSlot {
+    void*  view;
+    HANDLE hmap;
+    HANDLE hfile;
+} WhpxMmapSlot;
+
+static WhpxMmapSlot g_mmap_slots[MAX_MMAP_SLOTS];
+static INIT_ONCE g_mmap_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_mmap_cs;
+
+static BOOL CALLBACK init_mmap_cs(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_mmap_cs);
+    return TRUE;
+}
+
 uint64_t whpx_alloc_ram(uint64_t size) {
     if (size == 0) return 0;
     void* p = VirtualAlloc(NULL, (SIZE_T)size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     return (uint64_t)(uintptr_t)p;
 }
 
-void whpx_free_ram(uint64_t host_ptr) {
-    if (host_ptr != 0) {
-        VirtualFree((void*)(uintptr_t)host_ptr, 0, MEM_RELEASE);
+uint64_t whpx_ram_mmap_cow(const char* path, uint64_t expected_size) {
+    if (!path || expected_size == 0) return 0;
+    InitOnceExecuteOnce(&g_mmap_once, init_mmap_cs, NULL, NULL);
+    HANDLE hfile = CreateFileA(
+        path,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS,
+        NULL
+    );
+    if (hfile == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(hfile, &sz) || (uint64_t)sz.QuadPart != expected_size) {
+        CloseHandle(hfile);
+        return 0;
     }
+    DWORD hi = (DWORD)(expected_size >> 32);
+    DWORD lo = (DWORD)(expected_size & 0xFFFFFFFFull);
+    HANDLE hmap = CreateFileMappingA(hfile, NULL, PAGE_WRITECOPY, hi, lo, NULL);
+    if (!hmap) {
+        CloseHandle(hfile);
+        return 0;
+    }
+    void* view = MapViewOfFile(hmap, FILE_MAP_COPY, 0, 0, (SIZE_T)expected_size);
+    if (!view) {
+        CloseHandle(hmap);
+        CloseHandle(hfile);
+        return 0;
+    }
+    EnterCriticalSection(&g_mmap_cs);
+    int placed = 0;
+    for (int i = 0; i < MAX_MMAP_SLOTS; ++i) {
+        if (g_mmap_slots[i].view == NULL) {
+            g_mmap_slots[i].view = view;
+            g_mmap_slots[i].hmap = hmap;
+            g_mmap_slots[i].hfile = hfile;
+            placed = 1;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_mmap_cs);
+    if (!placed) {
+        UnmapViewOfFile(view);
+        CloseHandle(hmap);
+        CloseHandle(hfile);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)view;
+}
+
+void whpx_free_ram(uint64_t host_ptr) {
+    if (host_ptr == 0) return;
+    InitOnceExecuteOnce(&g_mmap_once, init_mmap_cs, NULL, NULL);
+    void* target = (void*)(uintptr_t)host_ptr;
+    EnterCriticalSection(&g_mmap_cs);
+    for (int i = 0; i < MAX_MMAP_SLOTS; ++i) {
+        if (g_mmap_slots[i].view == target) {
+            HANDLE hmap = g_mmap_slots[i].hmap;
+            HANDLE hfile = g_mmap_slots[i].hfile;
+            g_mmap_slots[i].view = NULL;
+            g_mmap_slots[i].hmap = NULL;
+            g_mmap_slots[i].hfile = NULL;
+            LeaveCriticalSection(&g_mmap_cs);
+            UnmapViewOfFile(target);
+            if (hmap) CloseHandle(hmap);
+            if (hfile) CloseHandle(hfile);
+            return;
+        }
+    }
+    LeaveCriticalSection(&g_mmap_cs);
+    VirtualFree(target, 0, MEM_RELEASE);
 }
 
 int32_t whpx_ram_write(uint64_t host_ptr, uint64_t ram_size, uint64_t offset, const uint8_t* src, uint64_t len) {
@@ -1026,5 +1114,248 @@ int32_t whpx_ram_load_sparse(uint64_t ram_ptr, uint64_t ram_size, uint64_t as_pt
     }
     free(io_buf);
     CloseHandle(h);
+    return rc;
+}
+
+static int32_t ram_write_at(HANDLE h, uint64_t offset, const uint8_t* src, uint64_t len) {
+    uint64_t done = 0;
+    while (done < len) {
+        uint64_t rem = len - done;
+        DWORD chunk = (rem > 0x10000000ull) ? 0x10000000u : (DWORD)rem;
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        uint64_t at = offset + done;
+        ov.Offset = (DWORD)(at & 0xFFFFFFFFull);
+        ov.OffsetHigh = (DWORD)(at >> 32);
+        DWORD put = 0;
+        if (!WriteFile(h, src + done, chunk, &put, &ov) || put == 0) return -1;
+        done += (uint64_t)put;
+    }
+    return 0;
+}
+
+static int page_is_zero(const uint8_t* p) {
+    const uint64_t* q = (const uint64_t*)p;
+    for (int i = 0; i < 512; ++i) {
+        if (q[i] != 0) return 0;
+    }
+    return 1;
+}
+
+/* Save guest RAM as an NTFS-sparse raw image of exact logical size `size`.
+ * Contiguous non-zero 4 KiB pages are coalesced up to 4 MiB per WriteFile. */
+int32_t whpx_ram_save_raw_sparse(uint64_t ptr, uint64_t size, const char* path) {
+    if (!ptr || size == 0 || !path) return -1;
+    HANDLE h = CreateFileA(
+        path,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (h == INVALID_HANDLE_VALUE) return -2;
+    DWORD ret = 0;
+    DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &ret, NULL);
+    LARGE_INTEGER pos;
+    pos.QuadPart = (LONGLONG)size;
+    if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN) || !SetEndOfFile(h)) {
+        CloseHandle(h);
+        return -3;
+    }
+
+    const uint8_t* base = (const uint8_t*)(uintptr_t)ptr;
+    const uint64_t max_run = 4ull * 1024ull * 1024ull;
+    uint64_t off = 0;
+    int32_t rc = 0;
+    while (off < size && rc == 0) {
+        uint64_t rem = size - off;
+        if (rem >= 4096ull && page_is_zero(base + off)) {
+            off += 4096ull;
+            continue;
+        }
+        uint64_t run_start = off;
+        off += (rem < 4096ull) ? rem : 4096ull;
+        while (off < size && (off - run_start) < max_run) {
+            uint64_t r2 = size - off;
+            if (r2 >= 4096ull && page_is_zero(base + off)) break;
+            off += (r2 < 4096ull) ? r2 : 4096ull;
+        }
+        if (ram_write_at(h, run_start, base + run_start, off - run_start) != 0) {
+            rc = -4;
+            break;
+        }
+    }
+    if (rc == 0) FlushFileBuffers(h);
+    CloseHandle(h);
+    return rc;
+}
+
+/* Parallel sparse loader for `ram.raw` / `as_ram.raw` into VirtualAlloc PAGE_READWRITE RAM.
+ * Splits allocated NTFS ranges into <= 16 MiB chunks and reads across up to 4 worker threads. */
+typedef struct RamLoadChunk {
+    uint64_t off;
+    uint64_t len;
+} RamLoadChunk;
+
+typedef struct RamLoadCtx {
+    const char* path;
+    uint8_t* base;
+    uint64_t size;
+    const RamLoadChunk* chunks;
+    LONG count;
+    volatile LONG next;
+    volatile LONG error;
+} RamLoadCtx;
+
+static DWORD WINAPI ram_load_worker(LPVOID arg) {
+    RamLoadCtx* ctx = (RamLoadCtx*)arg;
+    HANDLE h = CreateFileA(
+        ctx->path,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        NULL
+    );
+    if (h == INVALID_HANDLE_VALUE) {
+        InterlockedExchange(&ctx->error, -10);
+        return 1;
+    }
+    for (;;) {
+        LONG idx = InterlockedIncrement(&ctx->next) - 1;
+        if (idx >= ctx->count || InterlockedCompareExchange(&ctx->error, 0, 0) != 0) break;
+        uint64_t roff = ctx->chunks[idx].off;
+        uint64_t rlen = ctx->chunks[idx].len;
+        if (roff > ctx->size || rlen > ctx->size - roff) {
+            InterlockedExchange(&ctx->error, -4);
+            break;
+        }
+        uint64_t done = 0;
+        while (done < rlen) {
+            uint64_t rem = rlen - done;
+            DWORD chunk = (rem > 0x04000000ull) ? 0x04000000u : (DWORD)rem;
+            OVERLAPPED ov;
+            memset(&ov, 0, sizeof(ov));
+            uint64_t at = roff + done;
+            ov.Offset = (DWORD)(at & 0xFFFFFFFFull);
+            ov.OffsetHigh = (DWORD)(at >> 32);
+            DWORD got = 0;
+            if (!ReadFile(h, ctx->base + at, chunk, &got, &ov) || got == 0) {
+                InterlockedExchange(&ctx->error, -5);
+                break;
+            }
+            done += (uint64_t)got;
+        }
+    }
+    CloseHandle(h);
+    return 0;
+}
+
+int32_t whpx_ram_load_raw_sparse(uint64_t ptr, uint64_t size, const char* path) {
+    if (!ptr || size == 0 || !path) return -1;
+    HANDLE h = CreateFileA(
+        path,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (h == INVALID_HANDLE_VALUE) return -2;
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(h, &sz) || (uint64_t)sz.QuadPart != size) {
+        CloseHandle(h);
+        return -3;
+    }
+
+    uint8_t* base = (uint8_t*)(uintptr_t)ptr;
+    const uint64_t split_sz = 16ull * 1024ull * 1024ull;
+    uint32_t cap = 256;
+    uint32_t count = 0;
+    uint64_t total_alloc = 0;
+    RamLoadChunk* chunks = (RamLoadChunk*)malloc(sizeof(RamLoadChunk) * cap);
+    if (!chunks) { CloseHandle(h); return -7; }
+
+    FILE_ALLOCATED_RANGE_BUFFER query;
+    FILE_ALLOCATED_RANGE_BUFFER ranges[256];
+    uint64_t cur = 0;
+    int fallback = 0;
+    while (cur < size) {
+        query.FileOffset.QuadPart = (LONGLONG)cur;
+        query.Length.QuadPart = (LONGLONG)(size - cur);
+        DWORD bytes_ret = 0;
+        BOOL ok = DeviceIoControl(h, FSCTL_QUERY_ALLOCATED_RANGES, &query, sizeof(query), ranges, sizeof(ranges), &bytes_ret, NULL);
+        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        if (!ok && err != ERROR_MORE_DATA) { fallback = 1; break; }
+        uint32_t rcount = bytes_ret / (uint32_t)sizeof(FILE_ALLOCATED_RANGE_BUFFER);
+        if (rcount == 0) break;
+        for (uint32_t i = 0; i < rcount; ++i) {
+            uint64_t roff = (uint64_t)ranges[i].FileOffset.QuadPart;
+            uint64_t rlen = (uint64_t)ranges[i].Length.QuadPart;
+            uint64_t sub = 0;
+            while (sub < rlen) {
+                uint64_t take = (rlen - sub > split_sz) ? split_sz : (rlen - sub);
+                if (count == cap) {
+                    uint32_t ncap = cap * 2u;
+                    RamLoadChunk* nc = (RamLoadChunk*)realloc(chunks, sizeof(RamLoadChunk) * ncap);
+                    if (!nc) { free(chunks); CloseHandle(h); return -8; }
+                    chunks = nc;
+                    cap = ncap;
+                }
+                chunks[count].off = roff + sub;
+                chunks[count].len = take;
+                count++;
+                total_alloc += take;
+                sub += take;
+            }
+            cur = roff + rlen;
+        }
+        if (err != ERROR_MORE_DATA) break;
+    }
+
+    int32_t rc = 0;
+    if (fallback) {
+        rc = (ram_read_all(h, base, size) == 0) ? 0 : -6;
+        CloseHandle(h);
+        free(chunks);
+        return rc;
+    }
+    CloseHandle(h);
+
+    if (count == 0) {
+        free(chunks);
+        return 0;
+    }
+
+    RamLoadCtx ctx;
+    ctx.path = path;
+    ctx.base = base;
+    ctx.size = size;
+    ctx.chunks = chunks;
+    ctx.count = (LONG)count;
+    ctx.next = 0;
+    ctx.error = 0;
+
+    if (total_alloc <= split_sz || count <= 1) {
+        ram_load_worker(&ctx);
+    } else {
+        uint32_t nthreads = (count < 4u) ? count : 4u;
+        HANDLE th[4] = { NULL, NULL, NULL, NULL };
+        for (uint32_t t = 0; t < nthreads; ++t) {
+            th[t] = CreateThread(NULL, 0, ram_load_worker, &ctx, 0, NULL);
+        }
+        for (uint32_t t = 0; t < nthreads; ++t) {
+            if (th[t]) {
+                WaitForSingleObject(th[t], INFINITE);
+                CloseHandle(th[t]);
+            }
+        }
+    }
+    rc = (int32_t)ctx.error;
+    free(chunks);
     return rc;
 }

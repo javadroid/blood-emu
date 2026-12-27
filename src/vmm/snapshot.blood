@@ -343,7 +343,8 @@ pub fn encode_bus_snapshot(bus: hw.IoBus) -> Vec<u8> {
         w.push_byte(if c.wake_on_read { 1 } else { 0 })
         w.push_byte(if c.closed { 1 } else { 0 })
         push_bytes(mut w, c.handshake_buf.view_of())
-        push_bytes(mut w, c.rx_bytes.view_of())
+        let rx_tail = if c.rx_pos < c.rx_bytes.len() { c.rx_bytes.slice(c.rx_pos, c.rx_bytes.len()) } else { [] }
+        push_bytes(mut w, rx_tail.view_of())
         w.push_u64_le(c.tx_count)
     }
     w.push_u32_le(bus.gpipe.next_id)
@@ -546,6 +547,22 @@ pub fn decode_bus_snapshot(data: [u8], mut bus: hw.IoBus) fails { arch.VmmError 
     bus.pci_vsock.adb_connected = false
     bus.pci_vsock.adb_credit_requested = false
     bus.pci_vsock.adb_tx_queue = []
+    // Reset any previously opened host->guest ADB vsock ports so guest `adbd` tears down zombies.
+    if bus.pci_vsock.next_adb_host_port > 15555 {
+        let end_port = bus.pci_vsock.next_adb_host_port
+        let start_port = if end_port > 15563 { end_port - 8 } else { 15555 }
+        for p in start_port..end_port {
+            bus.pci_vsock.rx_queue.push(virtio.VsockPacket {
+                src_cid: virtio.VSOCK_HOST_CID
+                dst_cid: virtio.VSOCK_GUEST_CID
+                src_port: p
+                dst_port: virtio.VSOCK_ADB_PORT
+                op: virtio.VSOCK_OP_RST
+                fwd_cnt: 0
+                payload: []
+            })
+        }
+    }
 
     // 6. Goldfish address space
     let ahn = r.read_u64()?
@@ -584,6 +601,7 @@ pub fn decode_bus_snapshot(data: [u8], mut bus: hw.IoBus) fails { arch.VmmError 
             closed: r.read_bool()?
             handshake_buf: r.read_bytes()?
             rx_bytes: r.read_bytes()?
+            rx_pos: 0
             tx_count: r.read_u64()?
         })
     }

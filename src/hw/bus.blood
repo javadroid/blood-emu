@@ -74,16 +74,24 @@ pub fn IoBus.new_with_disks(
     move vdd: img.FileCowDisk
 ) -> IoBus {
     let empty_store = img.CowBlockStore.empty(16, 4096)
+    let b0 = virtio.VirtioPciBlk.new(move vda, 16)
+    b0.async_slot = 0
+    let b1 = virtio.VirtioPciBlk.new(move vdb, 17)
+    b1.async_slot = 1
+    let b2 = virtio.VirtioPciBlk.new(move vdc, 18)
+    b2.async_slot = 2
+    let b3 = virtio.VirtioPciBlk.new(move vdd, 21)
+    b3.async_slot = 3
     IoBus {
         uart: Uart16550.new()
         platform: PlatformDevices.new()
         pci: PciBus.new()
-        pci_blk0: virtio.VirtioPciBlk.new(move vda, 16)
-        pci_blk1: virtio.VirtioPciBlk.new(move vdb, 17)
-        pci_blk2: virtio.VirtioPciBlk.new(move vdc, 18)
+        pci_blk0: move b0
+        pci_blk1: move b1
+        pci_blk2: move b2
         pci_con: virtio.VirtioPciConsole.new(19)
         pci_rng: virtio.VirtioPciRng.new(20)
-        pci_blk3: virtio.VirtioPciBlk.new(move vdd, 21)
+        pci_blk3: move b3
         pci_net: virtio.VirtioPciNet.new(23)
         pci_con1: virtio.VirtioPciConsole.new(14)
         pci_gpu: virtio.VirtioPciGpu.new(fb_width, fb_height, 22)
@@ -115,9 +123,32 @@ pub fn BlkBus.owns_port(port: u32) -> bool {
     (port >= 0xC000 && port < 0xC300) || (port >= 0xC500 && port < 0xC600)
 }
 
-pub fn BlkBus.pio_in(mut blk: BlkBus, port: u32, size: u32) -> u32 {
+pub fn BlkBus.pio_in(mut blk: BlkBus, port: u32, size: u32) -> u32 needs { img.DiskSys } {
     let slot = (port - 0xC000) / 0x100
     let off = (port - 0xC000) % 0x100
+    if off == virtio.LPCI_ISR {
+        if slot == 0 {
+            let v = blk.pci_blk0.transport.read_port(off, size)
+            let a = img.DiskSys.async_take_isr(blk.pci_blk0.async_slot)
+            return v | (if a != 0 { 1 } else { 0 })
+        }
+        if slot == 1 {
+            let v = blk.pci_blk1.transport.read_port(off, size)
+            let a = img.DiskSys.async_take_isr(blk.pci_blk1.async_slot)
+            return v | (if a != 0 { 1 } else { 0 })
+        }
+        if slot == 2 {
+            let v = blk.pci_blk2.transport.read_port(off, size)
+            let a = img.DiskSys.async_take_isr(blk.pci_blk2.async_slot)
+            return v | (if a != 0 { 1 } else { 0 })
+        }
+        if slot == 5 {
+            let v = blk.pci_blk3.transport.read_port(off, size)
+            let a = img.DiskSys.async_take_isr(blk.pci_blk3.async_slot)
+            return v | (if a != 0 { 1 } else { 0 })
+        }
+        return 0xFFFF_FFFF
+    }
     if slot == 0 { return blk.pci_blk0.transport.read_port(off, size) }
     if slot == 1 { return blk.pci_blk1.transport.read_port(off, size) }
     if slot == 2 { return blk.pci_blk2.transport.read_port(off, size) }
@@ -125,14 +156,43 @@ pub fn BlkBus.pio_in(mut blk: BlkBus, port: u32, size: u32) -> u32 {
     0xFFFF_FFFF
 }
 
-pub fn BlkBus.pio_out(mut blk: BlkBus, port: u32, size: u32, val: u64) {
+pub fn BlkBus.pio_out(mut blk: BlkBus, port: u32, size: u32, val: u64) needs { img.DiskSys } {
     let v32 = (val & 0xFFFF_FFFF).to_u32()
     let slot = (port - 0xC000) / 0x100
     let off = (port - 0xC000) % 0x100
-    if slot == 0 { blk.pci_blk0.transport.write_port(off, size, v32); return }
-    if slot == 1 { blk.pci_blk1.transport.write_port(off, size, v32); return }
-    if slot == 2 { blk.pci_blk2.transport.write_port(off, size, v32); return }
-    if slot == 5 { blk.pci_blk3.transport.write_port(off, size, v32); return }
+    let resetting = off == virtio.LPCI_STATUS && (v32 & 0xFF) == 0
+    if slot == 0 {
+        if resetting && blk.pci_blk0.async_slot >= 0 {
+            img.DiskSys.async_drain(blk.pci_blk0.async_slot)
+            let _ = img.DiskSys.async_take_isr(blk.pci_blk0.async_slot)
+        }
+        blk.pci_blk0.transport.write_port(off, size, v32)
+        return
+    }
+    if slot == 1 {
+        if resetting && blk.pci_blk1.async_slot >= 0 {
+            img.DiskSys.async_drain(blk.pci_blk1.async_slot)
+            let _ = img.DiskSys.async_take_isr(blk.pci_blk1.async_slot)
+        }
+        blk.pci_blk1.transport.write_port(off, size, v32)
+        return
+    }
+    if slot == 2 {
+        if resetting && blk.pci_blk2.async_slot >= 0 {
+            img.DiskSys.async_drain(blk.pci_blk2.async_slot)
+            let _ = img.DiskSys.async_take_isr(blk.pci_blk2.async_slot)
+        }
+        blk.pci_blk2.transport.write_port(off, size, v32)
+        return
+    }
+    if slot == 5 {
+        if resetting && blk.pci_blk3.async_slot >= 0 {
+            img.DiskSys.async_drain(blk.pci_blk3.async_slot)
+            let _ = img.DiskSys.async_take_isr(blk.pci_blk3.async_slot)
+        }
+        blk.pci_blk3.transport.write_port(off, size, v32)
+        return
+    }
 }
 
 /// Service notified VirtIO-blk queues and return a 4-bit IRQ mask:
@@ -153,6 +213,33 @@ pub fn BlkBus.service_virtio_blk(
     }
     if blk.pci_blk3.transport.notify_pending is .Some(_) {
         if blk.pci_blk3.process_host(mut mem) { mask |= 8 }
+    }
+    mask
+}
+
+/// Service notified VirtIO-blk queues asynchronously using per-disk worker threads.
+/// Returns a 4-bit IRQ mask only for requests that completed synchronously.
+pub fn BlkBus.service_virtio_blk_async(
+    mut blk: BlkBus,
+    mut mem: vmm.GuestMemory,
+    part: u64,
+    irq0: u64,
+    irq1: u64,
+    irq2: u64,
+    irq3: u64
+) -> u32 needs { vmm.WhpxSys, img.DiskSys } {
+    let mask: u32 = 0
+    if blk.pci_blk0.transport.notify_pending is .Some(_) {
+        if blk.pci_blk0.process_host_async(mut mem, part, irq0) { mask |= 1 }
+    }
+    if blk.pci_blk1.transport.notify_pending is .Some(_) {
+        if blk.pci_blk1.process_host_async(mut mem, part, irq1) { mask |= 2 }
+    }
+    if blk.pci_blk2.transport.notify_pending is .Some(_) {
+        if blk.pci_blk2.process_host_async(mut mem, part, irq2) { mask |= 4 }
+    }
+    if blk.pci_blk3.transport.notify_pending is .Some(_) {
+        if blk.pci_blk3.process_host_async(mut mem, part, irq3) { mask |= 8 }
     }
     mask
 }
@@ -218,6 +305,7 @@ pub fn IoBus.put_gfx_bus(mut bus: IoBus, move g: GfxBus) {
 }
 
 pub fn IoBus.close_disks(mut bus: IoBus) needs { img.DiskSys } {
+    img.DiskSys.async_drain_all()
     // Persistent (write-through) disks: flush host file buffers before closing
     bus.pci_blk2.disk.sync()
     bus.pci_blk3.disk.sync()
@@ -436,6 +524,12 @@ pub fn IoBus.poll_adb_bridge(
     mut mem: vmm.GuestMemory,
     part: u64
 ) needs { vmm.WhpxSys, NetSys } {
+    // Flush any queued vsock packets (e.g. VSOCK_OP_RST queued by snapshot restore) before accepting ADB.
+    if !bus.pci_vsock.rx_queue.is_empty() {
+        if bus.pci_vsock.flush_rx_host(mut mem) {
+            inject_gsi(mut bus, part, bus.pci_vsock.irq_gsi)
+        }
+    }
     if bus.pci_vsock.adb_tcp_listen != 0 && bus.pci_vsock.adb_tcp_client == 0 {
         let client = NetSys.accept_nb(bus.pci_vsock.adb_tcp_listen)
         if client != 0 {

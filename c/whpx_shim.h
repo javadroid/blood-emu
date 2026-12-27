@@ -101,6 +101,7 @@ uint64_t whpx_monotonic_ms(void);
 int32_t whpx_last_hresult(void);
 
 uint64_t whpx_alloc_ram(uint64_t size);
+uint64_t whpx_ram_mmap_cow(const char* path, uint64_t expected_size);
 void whpx_free_ram(uint64_t host_ptr);
 int32_t whpx_ram_write(uint64_t host_ptr, uint64_t ram_size, uint64_t offset, const uint8_t* src, uint64_t len);
 int32_t whpx_ram_read(uint64_t host_ptr, uint64_t ram_size, uint64_t offset, uint8_t* dst, uint64_t len);
@@ -116,6 +117,8 @@ int32_t whpx_vcpu_save_state(uint64_t part, uint32_t vp, uint8_t* dst, uint32_t 
 int32_t whpx_vcpu_load_state(uint64_t part, uint32_t vp, const uint8_t* src, uint32_t src_len);
 int32_t whpx_ram_save_sparse(uint64_t ram_ptr, uint64_t ram_size, uint64_t as_ptr, uint64_t as_size, const char* path);
 int32_t whpx_ram_load_sparse(uint64_t ram_ptr, uint64_t ram_size, uint64_t as_ptr, uint64_t as_size, const char* path);
+int32_t whpx_ram_save_raw_sparse(uint64_t ptr, uint64_t size, const char* path);
+int32_t whpx_ram_load_raw_sparse(uint64_t ptr, uint64_t size, const char* path);
 int32_t whpx_vcpu_set_regs(uint64_t part, uint32_t vp, const WhpxRegs* regs);
 int32_t whpx_vcpu_get_regs(uint64_t part, uint32_t vp, WhpxRegs* regs);
 int32_t whpx_vcpu_run(uint64_t part, uint32_t vp, WhpxExit* out_exit);
