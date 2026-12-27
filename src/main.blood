@@ -830,6 +830,10 @@ priv fn cmd_gl_selftest() -> u8 needs { gfx.GlSys, std.sys.Stdio } {
     let ubo: Vec<u8> = []
     push_u32_le(mut ubo, 0); push_u32_le(mut ubo, 0); push_u32_le(mut ubo, 0x8A41); push_u32_le(mut ubo, 4)
     let ubo_rc = gfx.GlSys.exec_packet(1, 2284, ubo.view_of(), ubo.len().to_u32(), mut reply.slice_mut(0, 64), 64)
+    // OP 2285 = glGetActiveUniformBlockName (required by Flutter/Impeller)
+    let ubn: Vec<u8> = []
+    push_u32_le(mut ubn, 0); push_u32_le(mut ubn, 0); push_u32_le(mut ubn, 16); push_u32_le(mut ubn, 4); push_u32_le(mut ubn, 16)
+    let ubn_rc = gfx.GlSys.exec_packet(1, 2285, ubn.view_of(), ubn.len().to_u32(), mut reply.slice_mut(0, 64), 64)
 
     let rgba = Vec.filled<u8>(64 * 64 * 4, 0)
     let read_n = gfx.GlSys.read_color_buffer(1, mut rgba.slice_mut(0, 64 * 64 * 4), 64 * 64 * 4)
@@ -841,10 +845,10 @@ priv fn cmd_gl_selftest() -> u8 needs { gfx.GlSys, std.sys.Stdio } {
 
     println("  gl_backend   : ${mode_lbl} (is_hw=${is_hw})")
     println("  cb_mc_err    : cb=${cb_rc} mc=${mc_rc} gl_err=${gl_err} rt_len=${rt_len}")
-    println("  gles3_text   : ip_ptr_2307=${ip_rc} ubo_iv_2284=${ubo_rc}")
+    println("  gles3_text   : ip_ptr_2307=${ip_rc} ubo_iv_2284=${ubo_rc} ubo_name_2285=${ubn_rc}")
     println("  readback     : bytes=${read_n} rgba=(${r}, ${g}, ${b}, ${a})")
 
-    if cb_rc == 0 && mc_rc == 1 && gl_err == 0 && rt_len == 4 && ip_rc == 0 && ubo_rc == 4 && read_n == 16384 && color_ok {
+    if cb_rc == 0 && mc_rc == 1 && gl_err == 0 && rt_len == 4 && ip_rc == 0 && ubo_rc == 4 && ubn_rc == 20 && read_n == 16384 && color_ok {
         println("GL-SELFTEST: PASS")
         return 0
     }

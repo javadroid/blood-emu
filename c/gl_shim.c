@@ -123,6 +123,8 @@ typedef GLint (APIENTRY *PFN_glGetAttribLocation)(GLuint, const GLchar*);
 typedef void (APIENTRY *PFN_glGetBufferParameteriv)(GLenum, GLenum, GLint*);
 typedef GLint (APIENTRY *PFN_glGetFragDataLocation)(GLuint, const GLchar*);
 typedef void (APIENTRY *PFN_glGetActiveUniformBlockiv)(GLuint, GLuint, GLenum, GLint*);
+typedef void (APIENTRY *PFN_glGetActiveUniformBlockName)(GLuint, GLuint, GLsizei, GLsizei*, GLchar*);
+typedef void (APIENTRY *PFN_glGetActiveUniformsiv)(GLuint, GLsizei, const GLuint*, GLenum, GLint*);
 typedef void (APIENTRY *PFN_glGetFramebufferAttachmentParameteriv)(GLenum, GLenum, GLenum, GLint*);
 typedef void (APIENTRY *PFN_glGetInteger64v)(GLenum, GLint64*);
 typedef void (APIENTRY *PFN_glGetIntegeri_v)(GLenum, GLuint, GLint*);
@@ -232,7 +234,7 @@ typedef void (APIENTRY *PFN_glClearBufferfi)(GLenum, GLint, GLfloat, GLint);
     X(glGenBuffers) X(glGenerateMipmap) X(glGenFramebuffers) X(glGenQueries) \
     X(glGenRenderbuffers) X(glGenSamplers) X(glGenVertexArrays) \
     X(glGetActiveAttrib) X(glGetActiveUniform) X(glGetAttachedShaders) X(glGetAttribLocation) \
-    X(glGetBufferParameteriv) X(glGetFragDataLocation) X(glGetActiveUniformBlockiv) X(glGetFramebufferAttachmentParameteriv) \
+    X(glGetBufferParameteriv) X(glGetFragDataLocation) X(glGetActiveUniformBlockiv) X(glGetActiveUniformBlockName) X(glGetActiveUniformsiv) X(glGetFramebufferAttachmentParameteriv) \
     X(glGetInteger64v) X(glGetIntegeri_v) X(glGetInternalformativ) \
     X(glGetProgramInfoLog) X(glGetProgramiv) X(glGetRenderbufferParameteriv) \
     X(glGetShaderInfoLog) X(glGetShaderiv) X(glGetShaderPrecisionFormat) \
@@ -285,11 +287,11 @@ static uint64_t g_next_sync_id = 1;
 /* CPU software fallback clear color */
 static uint8_t g_clear_r = 0, g_clear_g = 0, g_clear_b = 0, g_clear_a = 255;
 
-#define MAX_CBS         512
-#define MAX_SURFS       128
-#define MAX_CTXS        64
-#define MAX_TEX_ALIASES 1024
-#define MAX_RB_ALIASES  256
+#define MAX_CBS         2048
+#define MAX_SURFS       4096
+#define MAX_CTXS        256
+#define MAX_TEX_ALIASES 4096
+#define MAX_RB_ALIASES  1024
 
 typedef struct {
     uint32_t id;
@@ -422,6 +424,8 @@ static SurfEntry* find_surf(uint32_t sid) {
     return NULL;
 }
 
+static int g_surf_evict = 0;
+
 static SurfEntry* get_or_add_surf(uint32_t sid) {
     SurfEntry* s = find_surf(sid);
     if (s) return s;
@@ -433,7 +437,12 @@ static SurfEntry* get_or_add_surf(uint32_t sid) {
             return &g_surfs[i];
         }
     }
-    return NULL;
+    int slot = g_surf_evict % MAX_SURFS;
+    g_surf_evict = (g_surf_evict + 1) % MAX_SURFS;
+    g_surfs[slot].used = 1;
+    g_surfs[slot].surf_id = sid;
+    g_surfs[slot].cb_id = 0;
+    return &g_surfs[slot];
 }
 
 static void set_alias(AliasEntry* tbl, int cap, uint32_t guest_id, uint32_t cb_id) {
@@ -509,7 +518,7 @@ static GLenum map_tex_type(GLenum t) {
 static HGLRC enter_master_ctx(void) {
     if (!g_use_hw || !g_hdc || !g_hrc) return NULL;
     HGLRC prev = wglGetCurrentContext();
-    if (prev != g_hrc) {
+    if (prev != g_hrc || wglGetCurrentDC() != g_hdc) {
         wglMakeCurrent(g_hdc, g_hrc);
     }
     return prev;
@@ -771,7 +780,7 @@ static int gl_op_is_query(uint32_t op) {
     case 2120: case 2121: case 2124:
     case 2129: case 2130: case 2131: case 2132: case 2133: case 2134: case 2135:
     case 2140: case 2141:
-    case 2205: case 2253: case 2255: case 2259: case 2266: case 2281: case 2284:
+    case 2205: case 2253: case 2255: case 2259: case 2266: case 2281: case 2283: case 2284: case 2285:
     case 2326: case 2327: case 2329: case 2330:
     case 2339:
     case 2365: case 2366: case 2367:
@@ -1668,12 +1677,18 @@ static int32_t gl_shim_present_cb_impl(uint32_t cb_id) {
 
     HGLRC prev = wglGetCurrentContext();
     HDC prev_dc = wglGetCurrentDC();
+    if (prev && prev != g_hrc) {
+        glFlush();
+    }
     if (!wglMakeCurrent(g_present_hdc, g_hrc)) return present_cpu_gdi(cb);
     GLint prev_read = 0, prev_draw = 0;
+    GLboolean prev_cmask[4] = {1, 1, 1, 1};
     glGetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &prev_read);
     glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &prev_draw);
+    glGetBooleanv(GL_COLOR_WRITEMASK, prev_cmask);
     GLboolean sc = glIsEnabled(GL_SCISSOR_TEST);
     if (sc) glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
     p_glBindFramebuffer(GL_READ_FRAMEBUFFER, cb->fbo);
     p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
@@ -1681,14 +1696,18 @@ static int32_t gl_shim_present_cb_impl(uint32_t cb_id) {
     p_glBlitFramebuffer(0, 0, (GLint)cb->w, (GLint)cb->h,
                         0, 0, dw, dh,
                         GL_COLOR_BUFFER_BIT, GL_LINEAR);
-    SwapBuffers(g_present_hdc);
+    BOOL swapped = SwapBuffers(g_present_hdc);
+    if (!swapped) {
+        g_present_ready = 0;
+    }
 
+    glColorMask(prev_cmask[0], prev_cmask[1], prev_cmask[2], prev_cmask[3]);
     if (sc) glEnable(GL_SCISSOR_TEST);
     p_glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
     p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw);
     if (prev) wglMakeCurrent(prev_dc ? prev_dc : g_hdc, prev);
     else wglMakeCurrent(g_hdc, g_hrc);
-    return 1;
+    return swapped ? 1 : present_cpu_gdi(cb);
 }
 
 /* Internal GLES2/3 shader program for rcCompose layer blitting */
@@ -2643,6 +2662,19 @@ static int32_t gl_shim_exec_packet_impl(
         w_u32(out_buf, out_cap, 0, idx);
         return 4;
     }
+    case 2283: { /* glGetActiveUniformsiv */
+        uint32_t prog = r_u32(args, args_len, 0);
+        int32_t cnt = r_i32(args, args_len, 4);
+        uint32_t isz = r_u32(args, args_len, 8);
+        uint32_t pname = r_u32(args, args_len, 12 + isz);
+        uint32_t psz = r_u32(args, args_len, 16 + isz);
+        if (psz > out_cap) psz = out_cap;
+        if (psz > 0) memset(out_buf, 0, psz);
+        if (g_use_hw && p_glGetActiveUniformsiv && cnt > 0 && 20 + isz <= args_len && psz >= (uint32_t)cnt * 4) {
+            p_glGetActiveUniformsiv(prog, cnt, (const GLuint*)(args + 12), pname, (GLint*)out_buf);
+        }
+        return (int32_t)psz;
+    }
     case 2284: { /* glGetActiveUniformBlockiv */
         uint32_t prog = r_u32(args, args_len, 0);
         uint32_t idx = r_u32(args, args_len, 4);
@@ -2654,6 +2686,24 @@ static int32_t gl_shim_exec_packet_impl(
             p_glGetActiveUniformBlockiv(prog, idx, pname, (GLint*)out_buf);
         }
         return (int32_t)sz;
+    }
+    case 2285: { /* glGetActiveUniformBlockName */
+        uint32_t prog = r_u32(args, args_len, 0);
+        uint32_t idx = r_u32(args, args_len, 4);
+        uint32_t bs = r_u32(args, args_len, 8);
+        uint32_t lsz = r_u32(args, args_len, 12);
+        uint32_t nsz = r_u32(args, args_len, 16);
+        uint32_t tot = lsz + nsz;
+        if (tot > out_cap) return 0;
+        memset(out_buf, 0, tot);
+        if (g_use_hw && p_glGetActiveUniformBlockName) {
+            GLsizei tmp_len = 0; char tmp_nm[2] = {0, 0};
+            GLsizei* p_len = (lsz >= 4) ? (GLsizei*)out_buf : &tmp_len;
+            GLchar*  p_nm  = (nsz > 0) ? (GLchar*)(out_buf + lsz) : tmp_nm;
+            GLsizei  cap_n = (nsz > 0) ? (GLsizei)(bs < nsz ? bs : nsz) : 1;
+            p_glGetActiveUniformBlockName(prog, idx, cap_n, p_len, p_nm);
+        }
+        return (int32_t)tot;
     }
     case 2286: if (g_use_hw && p_glUniform1ui) p_glUniform1ui(r_i32(args, args_len, 0), r_u32(args, args_len, 4)); return 0;
     case 2287: if (g_use_hw && p_glUniform2ui) p_glUniform2ui(r_i32(args, args_len, 0), r_u32(args, args_len, 4), r_u32(args, args_len, 8)); return 0;
