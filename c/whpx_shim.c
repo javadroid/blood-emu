@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int32_t g_last_hr = 0;
+static __declspec(thread) int32_t g_last_hr = 0;
 
 int32_t whpx_last_hresult(void) {
     return g_last_hr;
@@ -131,8 +131,8 @@ uint64_t whpx_partition_create(uint32_t vcpu_count, uint32_t enable_apic) {
         return 0;
     }
 
-    // Intercept hypervisor CPUID leaf 0x40000000, leaf 0x1, leaf 0x15
-    UINT32 cpuid_exits[4] = { 0x00000001u, 0x00000015u, 0x40000000u, 0x40000001u };
+    // Intercept hypervisor CPUID leaf 0x40000000, leaf 0x1, leaf 0xB, leaf 0x15
+    UINT32 cpuid_exits[5] = { 0x00000001u, 0x0000000Bu, 0x00000015u, 0x40000000u, 0x40000001u };
     hr = WHvSetPartitionProperty(part, WHvPartitionPropertyCodeCpuidExitList, cpuid_exits, sizeof(cpuid_exits));
     if (FAILED(hr)) {
         // Non-fatal on older builds, continue
@@ -185,6 +185,32 @@ int32_t whpx_map_gpa(uint64_t part, uint64_t host_ptr, uint64_t gpa, uint64_t si
 int32_t whpx_vcpu_create(uint64_t part, uint32_t vp) {
     if (part == 0) return -1;
     HRESULT hr = WHvCreateVirtualProcessor((WHV_PARTITION_HANDLE)(uintptr_t)part, vp, 0);
+    g_last_hr = (int32_t)hr;
+    return FAILED(hr) ? (int32_t)hr : 0;
+}
+
+int32_t whpx_vcpu_set_wait_for_sipi(uint64_t part, uint32_t vp) {
+    if (part == 0) return -1;
+    WHV_PARTITION_HANDLE ph = (WHV_PARTITION_HANDLE)(uintptr_t)part;
+    // Best-effort: mark APIC enabled with BSP=0 on APs
+    WHV_REGISTER_NAME apic_name = WHvX64RegisterApicBase;
+    WHV_REGISTER_VALUE apic_val;
+    memset(&apic_val, 0, sizeof(apic_val));
+    apic_val.Reg64 = 0xFEE00800ull;
+    WHvSetVirtualProcessorRegisters(ph, vp, &apic_name, 1, &apic_val);
+
+    WHV_REGISTER_NAME act_name = WHvRegisterInternalActivityState;
+    WHV_REGISTER_VALUE act_val;
+    memset(&act_val, 0, sizeof(act_val));
+    act_val.InternalActivity.StartupSuspend = 1;
+    HRESULT hr = WHvSetVirtualProcessorRegisters(ph, vp, &act_name, 1, &act_val);
+    g_last_hr = (int32_t)hr;
+    return FAILED(hr) ? (int32_t)hr : 0;
+}
+
+int32_t whpx_vcpu_cancel(uint64_t part, uint32_t vp) {
+    if (part == 0) return -1;
+    HRESULT hr = WHvCancelRunVirtualProcessor((WHV_PARTITION_HANDLE)(uintptr_t)part, vp, 0);
     g_last_hr = (int32_t)hr;
     return FAILED(hr) ? (int32_t)hr : 0;
 }
@@ -634,7 +660,7 @@ int32_t whpx_request_irq(uint64_t part, uint32_t vector, uint32_t dest_apic) {
 
 typedef struct WhpxWatchdog {
     WHV_PARTITION_HANDLE part;
-    uint32_t vp;
+    uint32_t vcpu_count;
     uint64_t timeout_ms;
     uint32_t irq_vector;
     uint32_t irq_period_ms;
@@ -666,7 +692,9 @@ static DWORD WINAPI whpx_watchdog_proc(LPVOID param) {
         }
         if (wd->timeout_ms > 0 && (now - start_ms) >= wd->timeout_ms) {
             if (last_cancel_ms == 0 || (now - last_cancel_ms) >= 50) {
-                WHvCancelRunVirtualProcessor(wd->part, wd->vp, 0);
+                for (uint32_t i = 0; i < wd->vcpu_count; ++i) {
+                    WHvCancelRunVirtualProcessor(wd->part, i, 0);
+                }
                 last_cancel_ms = now;
             }
         }
@@ -679,7 +707,7 @@ uint64_t whpx_watchdog_start(uint64_t part, uint32_t vp, uint64_t timeout_ms, ui
     WhpxWatchdog* wd = (WhpxWatchdog*)calloc(1, sizeof(WhpxWatchdog));
     if (!wd) return 0;
     wd->part = (WHV_PARTITION_HANDLE)(uintptr_t)part;
-    wd->vp = vp;
+    wd->vcpu_count = (vp == 0) ? 1u : vp;
     wd->timeout_ms = timeout_ms;
     wd->irq_vector = irq_vector;
     wd->irq_period_ms = irq_period_ms;
@@ -696,7 +724,9 @@ void whpx_watchdog_stop(uint64_t handle) {
     WhpxWatchdog* wd = (WhpxWatchdog*)(uintptr_t)handle;
     if (!wd) return;
     InterlockedExchange(&wd->stop_flag, 1);
-    WHvCancelRunVirtualProcessor(wd->part, wd->vp, 0);
+    for (uint32_t i = 0; i < wd->vcpu_count; ++i) {
+        WHvCancelRunVirtualProcessor(wd->part, i, 0);
+    }
     if (wd->thread) {
         WaitForSingleObject(wd->thread, 2000);
         CloseHandle(wd->thread);

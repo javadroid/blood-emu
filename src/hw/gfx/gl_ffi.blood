@@ -2,7 +2,7 @@ namespace gfx
 
 /// Foreign interface to `c/gl_shim.c` (Windows WGL OpenGL ES 3.0 offscreen context
 /// with automatic CPU software fallback when no hardware GPU is available).
-pub extern service GlSys {
+pub shareable extern service GlSys {
     fn init() -> i32 = "gl_shim_init";
     fn shutdown() = "gl_shim_shutdown";
     fn is_hw() -> i32 = "gl_shim_is_hw";
@@ -22,6 +22,7 @@ pub extern service GlSys {
     fn read_color_buffer(cb_id: u32, @ptr mut dst_rgba: [u8], dst_len: u32) -> i32 = "gl_shim_read_color_buffer";
     fn compose(@ptr buf: [u8], len: u32) -> i32 = "gl_shim_compose";
     fn attach_window(hwnd: u64) = "gl_shim_attach_window";
+    fn release_thread() = "gl_shim_release_thread";
     fn present_cb(cb_id: u32) -> i32 = "gl_shim_present_cb";
     fn exec_packet(
         ctx_id: u32, op: u32,

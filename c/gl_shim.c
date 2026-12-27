@@ -269,6 +269,9 @@ static int g_has_oes_ext = 0;
 static HWND g_hwnd = NULL;
 static HDC g_hdc = NULL;
 static HGLRC g_hrc = NULL;
+static HWND g_present_hwnd = NULL;
+static HDC g_present_hdc = NULL;
+static int g_present_ready = 0;   /* 1 = GL swapchain on window, -1 = GL unusable -> GDI */
 static HMODULE g_gl_dll = NULL;
 static PFN_wglCreateContextAttribsARB p_wglCreateContextAttribsARB = NULL;
 
@@ -678,6 +681,8 @@ static void w_i32(uint8_t* out, uint32_t cap, uint32_t off, int32_t v) {
     w_u32(out, cap, off, (uint32_t)v);
 }
 
+static int g_gl_cls_registered = 0;
+
 int32_t gl_shim_init(void) {
     if (g_initialized) return g_use_hw;
     g_initialized = 1;
@@ -686,7 +691,19 @@ int32_t gl_shim_init(void) {
     g_gl_dll = GetModuleHandleA("opengl32.dll");
     if (!g_gl_dll) g_gl_dll = LoadLibraryA("opengl32.dll");
 
-    g_hwnd = CreateWindowExA(0, "STATIC", "blood_gl_ctx", 0, 0, 0, 16, 16, NULL, NULL, NULL, NULL);
+    HINSTANCE hinst = GetModuleHandleA(NULL);
+    const char* cls_name = "BloodGlHiddenCtx";
+    if (!g_gl_cls_registered) {
+        WNDCLASSA wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.style = CS_OWNDC; /* private persistent DC valid across threads */
+        wc.lpfnWndProc = DefWindowProcA;
+        wc.hInstance = hinst;
+        wc.lpszClassName = cls_name;
+        RegisterClassA(&wc);
+        g_gl_cls_registered = 1;
+    }
+    g_hwnd = CreateWindowExA(0, cls_name, "blood_gl_ctx", 0, 0, 0, 16, 16, NULL, NULL, hinst, NULL);
     if (!g_hwnd) return 0;
     g_hdc = GetDC(g_hwnd);
     if (!g_hdc) return 0;
@@ -794,6 +811,9 @@ void gl_shim_shutdown(void) {
     memset(g_rb_aliases, 0, sizeof(g_rb_aliases));
     memset(g_shader_is_oes, 0, sizeof(g_shader_is_oes));
     memset(g_prog_is_oes, 0, sizeof(g_prog_is_oes));
+    g_present_hwnd = NULL;
+    g_present_hdc = NULL;
+    g_present_ready = 0;
     g_use_hw = 0;
     g_initialized = 0;
 }
@@ -1047,16 +1067,25 @@ int32_t gl_shim_read_color_buffer(uint32_t cb_id, uint8_t* dst_rgba, uint32_t ds
 
 /* ---- Direct window presentation (zero glReadPixels, zero CPU pixel loop) ---- */
 typedef BOOL (WINAPI *PFN_wglSwapIntervalEXT)(int);
-static HWND g_present_hwnd = NULL;
-static HDC g_present_hdc = NULL;
-static int g_present_ready = 0;   /* 1 = GL swapchain on window, -1 = GL unusable -> GDI */
 static uint8_t* g_present_bgra = NULL;
 static size_t g_present_bgra_cap = 0;
+
+static int setup_present_gl(void);
 
 void gl_shim_attach_window(uint64_t hwnd) {
     g_present_hwnd = (HWND)(uintptr_t)hwnd;
     g_present_hdc = NULL;
     g_present_ready = 0;
+    /* Run SetPixelFormat + wglSwapIntervalEXT(0) eagerly on the window creator thread. */
+    if (g_initialized && g_use_hw && g_present_hwnd) {
+        setup_present_gl();
+    }
+}
+
+void gl_shim_release_thread(void) {
+    if (g_use_hw) {
+        wglMakeCurrent(NULL, NULL);
+    }
 }
 
 static int setup_present_gl(void) {
@@ -2673,6 +2702,7 @@ int32_t gl_shim_update_color_buffer(uint32_t cb_id, uint32_t x, uint32_t y, uint
 int32_t gl_shim_read_color_buffer(uint32_t cb_id, uint8_t* d, uint32_t l) { (void)cb_id;(void)d;(void)l; return -1; }
 int32_t gl_shim_compose(const uint8_t* b, uint32_t l) { (void)b;(void)l; return -1; }
 void    gl_shim_attach_window(uint64_t hwnd) { (void)hwnd; }
+void    gl_shim_release_thread(void) {}
 int32_t gl_shim_present_cb(uint32_t cb_id) { (void)cb_id; return 0; }
 int32_t gl_shim_exec_packet(uint32_t c, uint32_t op, const uint8_t* a, uint32_t al, uint8_t* o, uint32_t oc) { (void)c;(void)op;(void)a;(void)al;(void)o;(void)oc; return -1; }
 #endif

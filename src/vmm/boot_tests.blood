@@ -98,3 +98,35 @@ test "build_boot_params sets loader, ramdisk, cmdline, and e820" {
     assert zp[E820_COUNT_OFF] == 3
     assert zp[0x202] == 'H'
 }
+
+test "build_acpi_tables_smp emits 4 LAPICs and non-colliding IOAPIC ID 8" {
+    let (rsdp, rsdt, madt) = build_acpi_tables_smp(4)
+    assert sum_bytes(rsdp.view_of()) == 0
+    assert sum_bytes(rsdt.view_of()) == 0
+    assert sum_bytes(madt.view_of()) == 0
+    assert madt.len() == 88 // 44 + 4*8 + 12
+    for i in 0..4u64 {
+        let off = 44 + i * 8
+        assert madt[off] == 0 && madt[off + 1] == 8
+        assert madt[off + 2] == i.to_u8() && madt[off + 3] == i.to_u8()
+        assert madt[off + 4] == 1
+    }
+    let ioa_off = 44 + 32
+    assert madt[ioa_off] == 1 && madt[ioa_off + 1] == 12 && madt[ioa_off + 2] == 8
+}
+
+test "build_mp_tables_smp emits 4 CPUs with BSP on CPU 0 and IOAPIC ID 8" {
+    let (mpf, pcmp) = build_mp_tables_smp(4)
+    assert sum_bytes(mpf.view_of()) == 0
+    assert sum_bytes(pcmp.view_of()) == 0
+    for i in 0..4u64 {
+        let off = 44 + i * 20
+        assert pcmp[off] == 0
+        assert pcmp[off + 1] == i.to_u8()
+        let expect_flags: u8 = if i == 0 { 0x03 } else { 0x01 }
+        assert pcmp[off + 3] == expect_flags
+    }
+    // IOAPIC entry follows 4*20 cpu + 8 pci + 8 isa = 96 bytes after 44-byte header
+    let ioa_off = 44 + 96
+    assert pcmp[ioa_off] == 2 && pcmp[ioa_off + 1] == 8
+}

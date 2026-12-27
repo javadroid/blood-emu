@@ -317,7 +317,7 @@ priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.s
     0
 }
 
-priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+priv fn cmd_boot_kernel(args: [str]) -> u8 needs { std.tasks.Tasks, vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let dir_opt = flag_value(args, "--image-dir")
     let dir = if dir_opt is .Some(d) {
         d
@@ -342,6 +342,11 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, display.WinDispS
     let dump_fb = flag_value(args, "--dump-fb") ?? ""
     let show_window = has_flag(args, "--window")
     let verbose = has_flag(args, "--verbose")
+    let cpus: u32 = if flag_value(args, "--cpus") is .Some(s) {
+        (std.num.parse_u64(s) ?? 4).to_u32()
+    } else {
+        4
+    }
     let state_dir = if has_flag(args, "--no-persist") { "" } else { flag_value(args, "--state-dir") ?? "target\\state" }
     let adb_port: u16 = if flag_value(args, "--adb-port") is .Some(s) {
         (std.num.parse_u64(s) ?? 5555).to_u16()
@@ -352,13 +357,14 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, display.WinDispS
     println("Booting Android kernel-ranchu via Blood WHPX VMM...")
     println("  image_dir    : ${dir}")
     println("  ram_mb       : ${ram_mb}")
+    println("  vcpus        : ${cpus}")
     println("  timeout_ms   : ${timeout_ms}")
     println("  adb_listen   : 127.0.0.1:${adb_port}")
     let sd_show = if state_dir.is_empty() { "(volatile, --no-persist)" } else { state_dir.clone() }
     println("  state_dir    : ${sd_show}")
     println("--- SERIAL CONSOLE (COM1 0x3F8) BEGIN ---")
 
-    let stats = vmm.boot_android_kernel(dir, ram_mb, timeout_ms, extra_cmd, dump_fb, show_window, adb_port, state_dir, verbose) catch {
+    let stats = vmm.boot_android_kernel(dir, ram_mb, timeout_ms, extra_cmd, dump_fb, show_window, adb_port, state_dir, verbose, cpus) catch {
         arch.VmmError { msg } => {
             println("ERROR: ${msg}")
             return 1
@@ -368,6 +374,7 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { vmm.WhpxSys, display.WinDispS
     println("")
     println("--- SERIAL CONSOLE END ---")
     println("  stop_reason  : ${stats.stop_reason}")
+    println("  vcpus        : ${stats.vcpu_count} (ap_exits=${stats.ap_exits})")
     println("  total_exits  : ${stats.total_exits} (io=${stats.io_exits}, mmio=${stats.mmio_exits}, cpuid=${stats.cpuid_exits}, msr=${stats.msr_exits})")
     println("  serial_bytes : ${stats.serial_bytes}")
     println("  blk_io       : read=${stats.blk_read_sectors} write=${stats.blk_write_sectors} sectors")
@@ -769,12 +776,12 @@ priv fn print_usage() needs { std.sys.Stdio } {
     println("  blood-android-emu build-image [--out-dir <dir>]")
     println("  blood-android-emu boot-guest [--guest <path>] [--timeout-ms 5000]")
     println("  blood-android-emu inspect-image [--image-dir <path>]")
-    println("  blood-android-emu boot-kernel [--image-dir <path>] [--ram-mb 512] [--timeout-ms 8000] [--adb-port 5555] [--window] [--dump-fb <out.ppm>] [--state-dir target\\state | --no-persist] [--verbose]")
+    println("  blood-android-emu boot-kernel [--image-dir <path>] [--ram-mb 512] [--cpus 4] [--timeout-ms 8000] [--adb-port 5555] [--window] [--dump-fb <out.ppm>] [--state-dir target\\state | --no-persist] [--verbose]")
     println("  blood-android-emu run-emu [--demo | --dex <file> | --apk <file>] [--window | --headless <out.ppm>]")
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
-    provide { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys } {
+    provide { std.tasks.PoolTasks, vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys } {
         let args = std.os.args()
         if args.is_empty() {
             return cmd_probe()

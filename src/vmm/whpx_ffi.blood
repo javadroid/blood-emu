@@ -7,7 +7,7 @@ pub const MAP_EXECUTE: u32 = 4
 pub const MAP_RWX: u32 = 7
 
 /// Foreign interface to `c/whpx_shim.c` (Windows Hypervisor Platform).
-pub extern service WhpxSys {
+pub shareable extern service WhpxSys {
     fn is_present() -> i32 = "whpx_is_present";
     fn get_features() -> u64 = "whpx_get_features";
     fn get_ext_exits() -> u64 = "whpx_get_ext_exits";
@@ -24,6 +24,8 @@ pub extern service WhpxSys {
     fn partition_destroy(part: u64) = "whpx_partition_destroy";
     fn map_gpa(part: u64, host_ptr: u64, gpa: u64, size: u64, flags: u32) -> i32 = "whpx_map_gpa";
     fn vcpu_create(part: u64, vp: u32) -> i32 = "whpx_vcpu_create";
+    fn vcpu_set_wait_for_sipi(part: u64, vp: u32) -> i32 = "whpx_vcpu_set_wait_for_sipi";
+    fn vcpu_cancel(part: u64, vp: u32) -> i32 = "whpx_vcpu_cancel";
     fn vcpu_set_regs(part: u64, vp: u32, regs: arch.X64Regs) -> i32 = "whpx_vcpu_set_regs";
     fn vcpu_get_regs(part: u64, vp: u32, mut regs: arch.X64Regs) -> i32 = "whpx_vcpu_get_regs";
     fn vcpu_run(part: u64, vp: u32, mut out_exit: arch.WhpxExitRaw) -> i32 = "whpx_vcpu_run";

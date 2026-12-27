@@ -179,25 +179,39 @@ priv fn acpi_checksum(bytes: [u8]) -> u8 {
     0 - sum
 }
 
-/// Build minimal valid ACPI 1.0 RSDP, RSDT, and MADT tables (1 LAPIC + 1 IOAPIC).
-pub fn build_acpi_tables() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    // MADT ("APIC"): 36 header + 8 local_apic/flags + 8 LAPIC entry + 12 IOAPIC entry = 64 bytes
-    let madt = Vec.filled<u8>(64, 0)
-    let ms = madt.slice_mut(0, 64)
+/// Build minimal valid ACPI 1.0 RSDP, RSDT, and MADT tables (`vcpu_count` LAPICs + 1 IOAPIC).
+pub fn build_acpi_tables_smp(vcpu_count: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let n: u64 = if vcpu_count < 1 { 1 } else if vcpu_count > 8 { 8 } else { vcpu_count.to_u64() }
+    // Avoid colliding IOAPIC ID with CPU 1's Local APIC ID when SMP is enabled.
+    let ioapic_id: u8 = if n > 1 { 8 } else { 1 }
+    // MADT ("APIC"): 36 header + 8 local_apic/flags + n*8 LAPIC entries + 12 IOAPIC entry
+    let madt_len: u64 = 44 + n * 8 + 12
+    let madt = Vec.filled<u8>(madt_len, 0)
+    let ms = madt.slice_mut(0, madt_len)
     ms[0] = 'A'; ms[1] = 'P'; ms[2] = 'I'; ms[3] = 'C'
-    write_le32_slice(mut ms, 4, 64)
+    write_le32_slice(mut ms, 4, madt_len.to_u32())
     ms[8] = 1 // revision
     // OEM ID "BLDVMM"
     ms[10] = 'B'; ms[11] = 'L'; ms[12] = 'D'; ms[13] = 'V'; ms[14] = 'M'; ms[15] = 'M'
     write_le32_slice(mut ms, 36, LAPIC_ADDR.to_u32())
     write_le32_slice(mut ms, 40, 1) // PCAT_COMPAT
-    // Entry type 0: Processor Local APIC (length 8)
-    ms[44] = 0; ms[45] = 8; ms[46] = 0; ms[47] = 0
-    write_le32_slice(mut ms, 48, 1) // enabled
+    for cpu_id in 0..n {
+        let off = 44 + cpu_id * 8
+        // Entry type 0: Processor Local APIC (length 8)
+        ms[off] = 0
+        ms[off + 1] = 8
+        ms[off + 2] = cpu_id.to_u8() // ACPI Processor ID
+        ms[off + 3] = cpu_id.to_u8() // APIC ID
+        write_le32_slice(mut ms, off + 4, 1) // enabled
+    }
+    let ioa_off = 44 + n * 8
     // Entry type 1: IOAPIC (length 12)
-    ms[52] = 1; ms[53] = 12; ms[54] = 1; ms[55] = 0
-    write_le32_slice(mut ms, 56, IOAPIC_ADDR.to_u32())
-    write_le32_slice(mut ms, 60, 0) // GSI base
+    ms[ioa_off] = 1
+    ms[ioa_off + 1] = 12
+    ms[ioa_off + 2] = ioapic_id
+    ms[ioa_off + 3] = 0
+    write_le32_slice(mut ms, ioa_off + 4, IOAPIC_ADDR.to_u32())
+    write_le32_slice(mut ms, ioa_off + 8, 0) // GSI base
     madt[9] = acpi_checksum(madt.view_of())
 
     // RSDT: 36 header + 8 (FADT + MADT pointers) = 44 bytes
@@ -223,6 +237,11 @@ pub fn build_acpi_tables() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     rsdp[8] = acpi_checksum(rsdp.view_of())
 
     (rsdp, rsdt, madt)
+}
+
+/// Build minimal valid ACPI 1.0 RSDP, RSDT, and MADT tables (1 LAPIC + 1 IOAPIC).
+pub fn build_acpi_tables() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    build_acpi_tables_smp(1)
 }
 
 priv fn push_aml_pkg(mut out: Vec<u8>, body: [u8]) {
@@ -392,22 +411,26 @@ pub fn initial_long_mode_regs(entry_rip: u64, rsi_boot_params: u64, rsp: u64) ->
 }
 
 /// Build Intel MP Specification 1.4 Floating Pointer (`_MP_`) and Configuration Table (`PCMP`)
-/// declaring CPU 0, PCI bus 0, ISA bus 1, IOAPIC 1 (`0xFEC0_0000`), ISA COM1/PIT IRQs, and
-/// PCI INT A# routing for slots `00:01.0`..`00:08.0` -> IOAPIC pins `16..23` and `00:09.0` -> `11`.
-pub fn build_mp_tables() -> (Vec<u8>, Vec<u8>) {
+/// declaring `vcpu_count` CPUs, PCI bus 0, ISA bus 1, IOAPIC (`0xFEC0_0000`), ISA COM1/PIT IRQs,
+/// and PCI INT A# routing for slots `00:01.0`..`00:0C.0`.
+pub fn build_mp_tables_smp(vcpu_count: u32) -> (Vec<u8>, Vec<u8>) {
+    let n: u64 = if vcpu_count < 1 { 1 } else if vcpu_count > 8 { 8 } else { vcpu_count.to_u64() }
+    let ioapic_id: u8 = if n > 1 { 8 } else { 1 }
     let entries: Vec<u8> = []
     let entry_count: u16 = 0
 
-    // Entry Type 0: Processor (20 bytes)
-    let cpu = Vec.filled<u8>(20, 0)
-    cpu[0] = 0 // Type 0: Processor
-    cpu[1] = 0 // Local APIC ID 0
-    cpu[2] = 0x14 // LAPIC version
-    cpu[3] = 0x03 // EN | BSP
-    cpu[5] = 0x06 // CPU signature family 6
-    cpu[8] = 0x01; cpu[9] = 0x02 // features: FPU | APIC
-    for i in 0..20u64 { entries.push(cpu[i]) }
-    entry_count += 1
+    // Entry Type 0: Processor (20 bytes each)
+    for cpu_id in 0..n {
+        let cpu = Vec.filled<u8>(20, 0)
+        cpu[0] = 0 // Type 0: Processor
+        cpu[1] = cpu_id.to_u8() // Local APIC ID
+        cpu[2] = 0x14 // LAPIC version
+        cpu[3] = if cpu_id == 0 { 0x03 } else { 0x01 } // EN | BSP on CPU 0, EN on APs
+        cpu[5] = 0x06 // CPU signature family 6
+        cpu[8] = 0x01; cpu[9] = 0x02 // features: FPU | APIC
+        for i in 0..20u64 { entries.push(cpu[i]) }
+        entry_count += 1
+    }
 
     // Entry Type 1: Bus 0 = "PCI   " (8 bytes)
     entries.push(1); entries.push(0)
@@ -420,7 +443,7 @@ pub fn build_mp_tables() -> (Vec<u8>, Vec<u8>) {
     entry_count += 1
 
     // Entry Type 2: I/O APIC (8 bytes)
-    entries.push(2); entries.push(1); entries.push(0x11); entries.push(0x01)
+    entries.push(2); entries.push(ioapic_id); entries.push(0x11); entries.push(0x01)
     let ioa = IOAPIC_ADDR.to_u32()
     entries.push((ioa & 0xFF).to_u8())
     entries.push(((ioa >> 8) & 0xFF).to_u8())
@@ -428,12 +451,12 @@ pub fn build_mp_tables() -> (Vec<u8>, Vec<u8>) {
     entries.push(((ioa >> 24) & 0xFF).to_u8())
     entry_count += 1
 
-    // Entry Type 3: ISA IRQ 0 (PIT) & IRQ 4 (COM1) -> IOAPIC 1 pins 0 and 4
+    // Entry Type 3: ISA IRQ 0 (PIT) & IRQ 4 (COM1) -> IOAPIC pins 0 and 4
     let isa_irqs = [0u8, 4u8]
     for k in 0..isa_irqs.len() {
         let q = isa_irqs[k]
         entries.push(3); entries.push(0); entries.push(0); entries.push(0)
-        entries.push(1); entries.push(q); entries.push(1); entries.push(q)
+        entries.push(1); entries.push(q); entries.push(ioapic_id); entries.push(q)
         entry_count += 1
     }
 
@@ -447,7 +470,7 @@ pub fn build_mp_tables() -> (Vec<u8>, Vec<u8>) {
         entries.push(0)
         entries.push(0)    // Source Bus 0 (PCI)
         entries.push(src_irq)
-        entries.push(1)    // Dest IOAPIC ID 1
+        entries.push(ioapic_id)
         entries.push(dst_pin)
         entry_count += 1
     }
@@ -480,8 +503,12 @@ pub fn build_mp_tables() -> (Vec<u8>, Vec<u8>) {
     (mpf, pcmp)
 }
 
+pub fn build_mp_tables() -> (Vec<u8>, Vec<u8>) {
+    build_mp_tables_smp(1)
+}
+
 /// Load page tables, GDT, ACPI tables, and Intel MP tables into guest RAM via `WhpxSys`.
-pub fn install_firmware_tables(mut mem: GuestMemory) needs { WhpxSys } fails { arch.VmmError } {
+pub fn install_firmware_tables_smp(mut mem: GuestMemory, vcpu_count: u32) needs { WhpxSys } fails { arch.VmmError } {
     let gdt = build_gdt_bytes()
     mem.write_bytes(GDT_ADDR, gdt.view_of())?
 
@@ -490,7 +517,7 @@ pub fn install_firmware_tables(mut mem: GuestMemory) needs { WhpxSys } fails { a
     mem.write_bytes(PDPT_ADDR, pdpt.view_of())?
     mem.write_bytes(PD_BASE_ADDR, pds.view_of())?
 
-    let (rsdp, rsdt, madt) = build_acpi_tables()
+    let (rsdp, rsdt, madt) = build_acpi_tables_smp(vcpu_count)
     mem.write_bytes(ACPI_RSDP_ADDR, rsdp.view_of())?
     mem.write_bytes(ACPI_RSDT_ADDR, rsdt.view_of())?
     mem.write_bytes(ACPI_MADT_ADDR, madt.view_of())?
@@ -499,24 +526,29 @@ pub fn install_firmware_tables(mut mem: GuestMemory) needs { WhpxSys } fails { a
     mem.write_bytes(ACPI_FADT_ADDR, fadt.view_of())?
     mem.write_bytes(ACPI_DSDT_ADDR, dsdt.view_of())?
 
-    let (mpf, pcmp) = build_mp_tables()
+    let (mpf, pcmp) = build_mp_tables_smp(vcpu_count)
     mem.write_bytes(MP_FLOAT_ADDR, mpf.view_of())?
     mem.write_bytes(MP_TABLE_ADDR, pcmp.view_of())?
 }
 
+pub fn install_firmware_tables(mut mem: GuestMemory) needs { WhpxSys } fails { arch.VmmError } {
+    install_firmware_tables_smp(mut mem, 1)?
+}
+
 /// Load Linux `bzImage`, optional `ramdisk.img`, command line, and `boot_params` into guest RAM.
-pub fn load_linux_kernel(
+pub fn load_linux_kernel_smp(
     mut mem: GuestMemory,
     kernel: [u8],
     ramdisk: [u8],
-    cmdline: str
+    cmdline: str,
+    vcpu_count: u32
 ) -> (BzImageHeader, arch.X64Regs) needs { WhpxSys } fails { arch.VmmError } {
     let hdr = parse_bzimage_header(kernel)?
     if (hdr.xloadflags & XLF_KERNEL_64) == 0 {
         fail arch.VmmError.new("kernel does not advertise XLF_KERNEL_64 (xloadflags=${hdr.xloadflags})")
     }
 
-    install_firmware_tables(mut mem)?
+    install_firmware_tables_smp(mut mem, vcpu_count)?
 
     // Copy protected-mode / 64-bit kernel payload to pref_addr
     let load_addr = hdr.pref_addr
@@ -547,4 +579,13 @@ pub fn load_linux_kernel(
     // Enter Linux x86-64 64-bit entry point at startup_64 = load_addr + 0x200
     let regs = initial_long_mode_regs(load_addr + 0x200, BOOT_PARAMS_ADDR, BOOT_STACK_ADDR)
     (hdr, regs)
+}
+
+pub fn load_linux_kernel(
+    mut mem: GuestMemory,
+    kernel: [u8],
+    ramdisk: [u8],
+    cmdline: str
+) -> (BzImageHeader, arch.X64Regs) needs { WhpxSys } fails { arch.VmmError } {
+    load_linux_kernel_smp(mut mem, kernel, ramdisk, cmdline, 1)?
 }

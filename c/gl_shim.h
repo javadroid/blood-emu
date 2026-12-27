@@ -29,6 +29,7 @@ int32_t gl_shim_compose(const uint8_t* buf, uint32_t len);
 
 /* Direct presentation onto a Win32 window (HWND); see gl_shim.c. */
 void    gl_shim_attach_window(uint64_t hwnd);
+void    gl_shim_release_thread(void);
 int32_t gl_shim_present_cb(uint32_t cb_id);
 
 /* Execute a single Goldfish GLESv2/v3 emugen packet.

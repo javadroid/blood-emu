@@ -1,7 +1,7 @@
 namespace hw
 
 /// Foreign interface to `c/net_shim.c` (non-blocking 127.0.0.1 loopback TCP bridge).
-pub extern service NetSys {
+pub shareable extern service NetSys {
     fn init() -> i32 = "net_init";
     fn listen_local(port: u16) -> u64 = "net_listen_local";
     fn accept_nb(listen_fd: u64) -> u64 = "net_accept_nb";

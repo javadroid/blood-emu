@@ -1,7 +1,7 @@
 namespace img
 
 /// Foreign interface to `c/disk_shim.c` (read-only Win32 random-access disk I/O).
-pub extern service DiskSys {
+pub shareable extern service DiskSys {
     fn open_ro(@ptr path: [u8], mut out_size: u64) -> u64 = "disk_open_ro";
     fn open_rw(@ptr path: [u8], mut out_size: u64) -> u64 = "disk_open_rw";
     fn create_sparse(@ptr path: [u8], size: u64) -> u64 = "disk_create_sparse";

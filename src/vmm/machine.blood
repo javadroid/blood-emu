@@ -33,6 +33,8 @@ pub struct BootRunStats {
     pub gl_hw_mode: i32 = -1
     pub irqs_injected: u64 = 0
     pub elapsed_ms: u64 = 0
+    pub vcpu_count: u32 = 1
+    pub ap_exits: u64 = 0
     pub stop_reason: str = "unknown"
     pub last_rip: u64 = 0
     pub last_gpa: u64 = 0
@@ -42,11 +44,33 @@ priv fn pack_fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
     a.to_u32() | (b.to_u32() << 8) | (c.to_u32() << 16) | (d.to_u32() << 24)
 }
 
-priv fn handle_cpuid(leaf: u32, def_eax: u32, def_ebx: u32, def_ecx: u32, def_edx: u32) -> (u32, u32, u32, u32) {
+priv fn handle_cpuid(
+    vp: u32,
+    vcpu_count: u32,
+    leaf: u32,
+    subleaf: u32,
+    def_eax: u32,
+    def_ebx: u32,
+    def_ecx: u32,
+    def_edx: u32
+) -> (u32, u32, u32, u32) {
     if leaf == 0x0000_0001 {
+        let ebx = (def_ebx & 0x0000_FFFF) | ((vcpu_count & 0xFF) << 16) | ((vp & 0xFF) << 24)
         let ecx = (def_ecx | 0x8000_0000) & (0xFFFF_FFFF ^ 0x0120_0008)
-        let edx = def_edx | 0x0000_0211 // APIC | TSC | MSR
-        return (def_eax, def_ebx, ecx, edx)
+        let htt: u32 = if vcpu_count > 1 { 0x1000_0000 } else { 0 }
+        let edx = def_edx | 0x0000_0211 | htt // APIC | TSC | MSR | HTT
+        return (def_eax, ebx, ecx, edx)
+    }
+    if leaf == 0x0000_000B {
+        // Extended Topology Enumeration (x2APIC ID / SMT / Core)
+        if subleaf == 0 {
+            return (0, 1, 0x0100, vp)
+        }
+        if subleaf == 1 {
+            let shift: u32 = if vcpu_count <= 1 { 0 } else if vcpu_count <= 2 { 1 } else if vcpu_count <= 4 { 2 } else { 3 }
+            return (shift, vcpu_count, 0x0201, vp)
+        }
+        return (0, 0, subleaf & 0xFF, vp)
     }
     if leaf == 0x0000_0015 {
         return (2, 200, 24_000_000, 0)
@@ -65,8 +89,10 @@ priv fn handle_cpuid(leaf: u32, def_eax: u32, def_ebx: u32, def_ecx: u32, def_ed
     (def_eax, def_ebx, def_ecx, def_edx)
 }
 
-priv fn read_msr(msr: u32, efer: u64, fs_base: u64, gs_base: u64, kernel_gs_base: u64, pat: u64) -> u64 {
-    if msr == 0x0000_001B { return LAPIC_ADDR | 0x0900 }
+priv fn read_msr(vp: u32, msr: u32, efer: u64, fs_base: u64, gs_base: u64, kernel_gs_base: u64, pat: u64) -> u64 {
+    if msr == 0x0000_001B {
+        return if vp == 0 { LAPIC_ADDR | 0x0900 } else { LAPIC_ADDR | 0x0800 }
+    }
     if msr == 0x0000_01A0 { return 0x0000_0001 }
     if msr == 0x0000_0277 { return pat }
     if msr == 0xC000_0080 { return efer }
@@ -248,16 +274,16 @@ priv fn run_vcpu_loop(
                 }
                 let _ = WhpxSys.vcpu_advance_rip(part, 0, rip + step_len)
             }
-            .Cpuid { leaf, rip, inst_len, def_eax, def_ebx, def_ecx, def_edx, .. } => {
+            .Cpuid { leaf, subleaf, rip, inst_len, def_eax, def_ebx, def_ecx, def_edx } => {
                 stats.cpuid_exits += 1
                 let step_len = if inst_len > 0 { inst_len.to_u64() } else { 2 }
-                let (eax, ebx, ecx, edx) = handle_cpuid(leaf, def_eax, def_ebx, def_ecx, def_edx)
+                let (eax, ebx, ecx, edx) = handle_cpuid(0, 1, leaf, subleaf, def_eax, def_ebx, def_ecx, def_edx)
                 let _ = WhpxSys.vcpu_complete_cpuid(part, 0, rip + step_len, eax, ebx, ecx, edx)
             }
             .MsrRead { msr, rip, inst_len } => {
                 stats.msr_exits += 1
                 let step_len = if inst_len > 0 { inst_len.to_u64() } else { 2 }
-                let val = read_msr(msr, efer, fs_base, gs_base, kernel_gs_base, pat)
+                let val = read_msr(0, msr, efer, fs_base, gs_base, kernel_gs_base, pat)
                 let _ = WhpxSys.vcpu_complete_msr_read(part, 0, rip + step_len, val)
             }
             .MsrWrite { msr, value, rip, inst_len } => {
@@ -305,6 +331,11 @@ priv fn run_vcpu_loop(
         flush_live_serial(mut bus.uart)
     }
     stats.elapsed_ms = WhpxSys.monotonic_ms() - start_ms
+    fill_stats_from_bus(mut stats, bus)
+    stats
+}
+
+priv fn fill_stats_from_bus(mut stats: BootRunStats, bus: hw.IoBus) {
     stats.serial_bytes = bus.uart.tx_count
     stats.serial_text = bus.uart.tx_text_lossy()
     stats.blk_read_sectors = bus.pci_blk0.disk.read_sectors + bus.pci_blk1.disk.read_sectors +
@@ -342,7 +373,379 @@ priv fn run_vcpu_loop(
     stats.gles_unknown_list = unk_txt
     stats.gl_hw_mode = bus.gles.gl_hw_mode
     stats.irqs_injected = bus.irqs_injected
+}
+
+/// Worker loop for Application Processors (vCPU `1..vcpu_count-1`).
+/// Runs lock-free for guest RAM, CPUID, and MSRs; acquires `bus_mx` only for PIO/MMIO exits.
+priv fn run_ap_vcpu(
+    part: u64,
+    vp: u32,
+    vcpu_count: u32,
+    ram_ptr: u64,
+    ram_size: u64,
+    bus_mx: std.sync.Mutex<hw.IoBus>,
+    stop_flag: std.sync.Atomic<bool>
+) -> u64 needs { WhpxSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio } {
+    let mem = GuestMemory.from_host(ram_ptr, ram_size)
+    let efer: u64 = 0x0D01
+    let pat: u64 = 0x0007_0406_0007_0406
+    let fs_base: u64 = 0
+    let gs_base: u64 = 0
+    let kernel_gs_base: u64 = 0
+    let exits: u64 = 0
+
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        let raw = arch.WhpxExitRaw {}
+        let rc = WhpxSys.vcpu_run(part, vp, mut raw)
+        exits += 1
+        if rc != 0 { break }
+        let ex = arch.decode_whpx_exit(raw)
+
+        match ex {
+            .IoOut { port, size, value, rip, inst_len, is_string, gpa, count } => {
+                let step_len = if inst_len > 0 { inst_len.to_u64() } else { 1 }
+                if is_string {
+                    let n: u64 = if count > 0 { count.to_u64() } else { 1 }
+                    let s64 = if size > 0 { size.to_u64() } else { 1 }
+                    let total = n * s64
+                    let buf = mem.read_vec(gpa, total) catch { arch.VmmError { .. } => [] }
+                    let reset = bus_mx.with { mut bus =>
+                        for i in 0..buf.len() {
+                            bus.pio_out(port, 1, buf[i].to_u64())
+                        }
+                        if port >= 0xC000 && port < 0xC800 {
+                            bus.service_virtio_pci(mut mem, part)
+                        }
+                        flush_live_serial(mut bus.uart)
+                        bus.platform.reset_requested
+                    }
+                    let _ = WhpxSys.vcpu_complete_io_string(part, vp, rip + step_len, gpa + total, 0)
+                    if reset { stop_flag.store(true, std.sync.Ordering.Release); break }
+                } else {
+                    let reset = bus_mx.with { mut bus =>
+                        bus.pio_out(port, size, value)
+                        if port >= 0xC000 && port < 0xC800 {
+                            bus.service_virtio_pci(mut mem, part)
+                        }
+                        flush_live_serial(mut bus.uart)
+                        bus.platform.reset_requested
+                    }
+                    let _ = WhpxSys.vcpu_advance_rip(part, vp, rip + step_len)
+                    if reset { stop_flag.store(true, std.sync.Ordering.Release); break }
+                }
+            }
+            .IoIn { port, size, rip, inst_len, .. } => {
+                let step_len = if inst_len > 0 { inst_len.to_u64() } else { 1 }
+                let val = bus_mx.with { mut bus =>
+                    bus.pio_in(port, size)
+                }
+                let _ = WhpxSys.vcpu_complete_io_in(part, vp, rip + step_len, size, val.to_u64())
+            }
+            .MmioRead { gpa, size, reg_idx, rip, inst_len } => {
+                let step_len = if inst_len > 0 { inst_len.to_u64() } else { 4 }
+                let val = bus_mx.with { mut bus =>
+                    bus.mmio_read(gpa, size)
+                }
+                let _ = WhpxSys.vcpu_complete_mmio_read(part, vp, rip + step_len, reg_idx, size, val)
+            }
+            .MmioWrite { gpa, size, value, rip, inst_len } => {
+                let step_len = if inst_len > 0 { inst_len.to_u64() } else { 4 }
+                bus_mx.with { mut bus =>
+                    bus.mmio_write(gpa, size, value)
+                    if gpa >= 0xD000_5000 && gpa < 0xD000_7000 {
+                        bus.service_goldfish_pipe(mut mem, part)
+                        gfx.GlSys.release_thread()
+                    } else if gpa >= 0xD000_8000 && gpa < 0xD001_4000 {
+                        bus.service_virtio_modern(mut mem, part)
+                    } else if gpa >= hw.AS_BAR0_BASE && gpa < hw.AS_BAR0_BASE + hw.AS_BAR0_SIZE {
+                        bus.service_address_space(mut mem)
+                    }
+                }
+                let _ = WhpxSys.vcpu_advance_rip(part, vp, rip + step_len)
+            }
+            .Cpuid { leaf, subleaf, rip, inst_len, def_eax, def_ebx, def_ecx, def_edx } => {
+                let step_len = if inst_len > 0 { inst_len.to_u64() } else { 2 }
+                let (eax, ebx, ecx, edx) = handle_cpuid(vp, vcpu_count, leaf, subleaf, def_eax, def_ebx, def_ecx, def_edx)
+                let _ = WhpxSys.vcpu_complete_cpuid(part, vp, rip + step_len, eax, ebx, ecx, edx)
+            }
+            .MsrRead { msr, rip, inst_len } => {
+                let step_len = if inst_len > 0 { inst_len.to_u64() } else { 2 }
+                let val = read_msr(vp, msr, efer, fs_base, gs_base, kernel_gs_base, pat)
+                let _ = WhpxSys.vcpu_complete_msr_read(part, vp, rip + step_len, val)
+            }
+            .MsrWrite { msr, value, rip, inst_len } => {
+                let step_len = if inst_len > 0 { inst_len.to_u64() } else { 2 }
+                if msr == 0xC000_0080 { efer = value }
+                else if msr == 0x0000_0277 { pat = value }
+                else if msr == 0xC000_0100 { fs_base = value }
+                else if msr == 0xC000_0101 { gs_base = value }
+                else if msr == 0xC000_0102 { kernel_gs_base = value }
+                let _ = WhpxSys.vcpu_advance_rip(part, vp, rip + step_len)
+            }
+            .Halt { .. } => { break }
+            .Exception { .. } => { break }
+            .Canceled => { break }
+            .Unrecoverable { .. } => { break }
+            .Unknown { .. } => { break }
+        }
+    }
+    gfx.GlSys.release_thread()
+    exits
+}
+
+/// Bootstrap Processor (vCPU 0) loop running on the main thread so Win32 HWND events
+/// remain on their creator thread.
+priv fn run_bsp_vcpu(
+    part: u64,
+    vcpu_count: u32,
+    ram_ptr: u64,
+    ram_size: u64,
+    bus_mx: std.sync.Mutex<hw.IoBus>,
+    stop_flag: std.sync.Atomic<bool>,
+    max_exits: u64,
+    timeout_ms: u64,
+    stream_serial: bool,
+    win_handle: u64
+) -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio } {
+    let mem = GuestMemory.from_host(ram_ptr, ram_size)
+    let stats = BootRunStats { serial_text: "", vcpu_count }
+    let start_ms = WhpxSys.monotonic_ms()
+    let last_poll_ms: u64 = start_ms
+    let last_presented_flush: u64 = 0
+    if win_handle != 0 {
+        bus_mx.with { bus =>
+            display.WinDispSys.present(win_handle, bus.fb.pixels.view_of(), bus.fb.width, bus.fb.height)
+        }
+    }
+    let efer: u64 = 0x0D01
+    let pat: u64 = 0x0007_0406_0007_0406
+    let fs_base: u64 = 0
+    let gs_base: u64 = 0
+    let kernel_gs_base: u64 = 0
+
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        if max_exits > 0 && stats.total_exits >= max_exits {
+            stats.stop_reason = "max_exits"
+            break
+        }
+        let now_ms = WhpxSys.monotonic_ms()
+        if stats.total_exits == 0 || (now_ms - last_poll_ms) >= 10 {
+            last_poll_ms = now_ms
+            if timeout_ms > 0 && (now_ms - start_ms) >= timeout_ms {
+                stats.stop_reason = "timeout"
+                break
+            }
+            let keep_open = bus_mx.with { mut bus =>
+                let ok = if win_handle != 0 {
+                    pump_window_events(win_handle, part, mut mem, mut bus)
+                } else {
+                    true
+                }
+                if ok && bus.pci_vsock.adb_tcp_listen != 0 {
+                    bus.poll_adb_bridge(mut mem, part)
+                }
+                ok
+            }
+            if !keep_open {
+                stats.stop_reason = "window_closed"
+                break
+            }
+        } else if (stats.total_exits % 16) == 0 {
+            bus_mx.with { mut bus =>
+                if bus.pci_vsock.adb_tcp_client != 0 {
+                    bus.poll_adb_bridge(mut mem, part)
+                }
+            }
+        }
+
+        let raw = arch.WhpxExitRaw {}
+        let rc = WhpxSys.vcpu_run(part, 0, mut raw)
+        stats.total_exits += 1
+        let ex = arch.decode_whpx_exit(raw)
+
+        if rc != 0 {
+            stats.stop_reason = "whpx_error_${rc}"
+            stats.last_rip = raw.rip
+            stats.last_gpa = raw.gpa
+            break
+        }
+
+        match ex {
+            .IoOut { port, size, value, rip, inst_len, is_string, gpa, count } => {
+                stats.io_exits += 1
+                let step_len = if inst_len > 0 { inst_len.to_u64() } else { 1 }
+                if is_string {
+                    let n: u64 = if count > 0 { count.to_u64() } else { 1 }
+                    let s64 = if size > 0 { size.to_u64() } else { 1 }
+                    let total = n * s64
+                    let buf = mem.read_vec(gpa, total) catch { arch.VmmError { .. } => [] }
+                    let reset = bus_mx.with { mut bus =>
+                        for i in 0..buf.len() {
+                            bus.pio_out(port, 1, buf[i].to_u64())
+                        }
+                        if port >= 0xC000 && port < 0xC800 {
+                            bus.service_virtio_pci(mut mem, part)
+                        }
+                        if stream_serial { flush_live_serial(mut bus.uart) }
+                        bus.platform.reset_requested
+                    }
+                    let _ = WhpxSys.vcpu_complete_io_string(part, 0, rip + step_len, gpa + total, 0)
+                    if reset { stats.stop_reason = "guest_reset"; break }
+                } else {
+                    let reset = bus_mx.with { mut bus =>
+                        bus.pio_out(port, size, value)
+                        if port >= 0xC000 && port < 0xC800 {
+                            bus.service_virtio_pci(mut mem, part)
+                        }
+                        if stream_serial { flush_live_serial(mut bus.uart) }
+                        bus.platform.reset_requested
+                    }
+                    let _ = WhpxSys.vcpu_advance_rip(part, 0, rip + step_len)
+                    if reset { stats.stop_reason = "guest_reset"; break }
+                }
+            }
+            .IoIn { port, size, rip, inst_len, .. } => {
+                stats.io_exits += 1
+                let step_len = if inst_len > 0 { inst_len.to_u64() } else { 1 }
+                let val = bus_mx.with { mut bus =>
+                    bus.pio_in(port, size)
+                }
+                let _ = WhpxSys.vcpu_complete_io_in(part, 0, rip + step_len, size, val.to_u64())
+            }
+            .MmioRead { gpa, size, reg_idx, rip, inst_len } => {
+                stats.mmio_exits += 1
+                stats.last_gpa = gpa
+                let step_len = if inst_len > 0 { inst_len.to_u64() } else { 4 }
+                let val = bus_mx.with { mut bus =>
+                    bus.mmio_read(gpa, size)
+                }
+                let _ = WhpxSys.vcpu_complete_mmio_read(part, 0, rip + step_len, reg_idx, size, val)
+            }
+            .MmioWrite { gpa, size, value, rip, inst_len } => {
+                stats.mmio_exits += 1
+                stats.last_gpa = gpa
+                let step_len = if inst_len > 0 { inst_len.to_u64() } else { 4 }
+                bus_mx.with { mut bus =>
+                    bus.mmio_write(gpa, size, value)
+                    if gpa >= 0xD000_5000 && gpa < 0xD000_7000 {
+                        bus.service_goldfish_pipe(mut mem, part)
+                        let cur_fb_frames = bus.pci_gpu.flush_count + (bus.gles.fb_posts - bus.gles.direct_presents)
+                        if win_handle != 0 && bus.gles.direct_presents == 0 && cur_fb_frames != last_presented_flush {
+                            last_presented_flush = cur_fb_frames
+                            display.WinDispSys.present(win_handle, bus.fb.pixels.view_of(), bus.fb.width, bus.fb.height)
+                        }
+                        gfx.GlSys.release_thread()
+                    } else if gpa >= 0xD000_8000 && gpa < 0xD001_4000 {
+                        bus.service_virtio_modern(mut mem, part)
+                        let cur_fb_frames = bus.pci_gpu.flush_count + (bus.gles.fb_posts - bus.gles.direct_presents)
+                        if win_handle != 0 && bus.gles.direct_presents == 0 && cur_fb_frames != last_presented_flush {
+                            last_presented_flush = cur_fb_frames
+                            display.WinDispSys.present(win_handle, bus.fb.pixels.view_of(), bus.fb.width, bus.fb.height)
+                        }
+                    } else if gpa >= hw.AS_BAR0_BASE && gpa < hw.AS_BAR0_BASE + hw.AS_BAR0_SIZE {
+                        bus.service_address_space(mut mem)
+                    }
+                }
+                let _ = WhpxSys.vcpu_advance_rip(part, 0, rip + step_len)
+            }
+            .Cpuid { leaf, subleaf, rip, inst_len, def_eax, def_ebx, def_ecx, def_edx } => {
+                stats.cpuid_exits += 1
+                let step_len = if inst_len > 0 { inst_len.to_u64() } else { 2 }
+                let (eax, ebx, ecx, edx) = handle_cpuid(0, vcpu_count, leaf, subleaf, def_eax, def_ebx, def_ecx, def_edx)
+                let _ = WhpxSys.vcpu_complete_cpuid(part, 0, rip + step_len, eax, ebx, ecx, edx)
+            }
+            .MsrRead { msr, rip, inst_len } => {
+                stats.msr_exits += 1
+                let step_len = if inst_len > 0 { inst_len.to_u64() } else { 2 }
+                let val = read_msr(0, msr, efer, fs_base, gs_base, kernel_gs_base, pat)
+                let _ = WhpxSys.vcpu_complete_msr_read(part, 0, rip + step_len, val)
+            }
+            .MsrWrite { msr, value, rip, inst_len } => {
+                stats.msr_exits += 1
+                let step_len = if inst_len > 0 { inst_len.to_u64() } else { 2 }
+                if msr == 0xC000_0080 { efer = value }
+                else if msr == 0x0000_0277 { pat = value }
+                else if msr == 0xC000_0100 { fs_base = value }
+                else if msr == 0xC000_0101 { gs_base = value }
+                else if msr == 0xC000_0102 { kernel_gs_base = value }
+                let _ = WhpxSys.vcpu_advance_rip(part, 0, rip + step_len)
+            }
+            .Halt { rip } => {
+                stats.last_rip = rip
+                stats.stop_reason = "halt_idle"
+                break
+            }
+            .Exception { vector, code, rip, .. } => {
+                stats.last_rip = rip
+                stats.stop_reason = "exception_${vector}_code_${code}"
+                break
+            }
+            .Canceled => {
+                stats.stop_reason = "timeout"
+                break
+            }
+            .Unrecoverable { code, rip } => {
+                stats.last_rip = rip
+                stats.stop_reason = "unrecoverable_${code}"
+                break
+            }
+            .Unknown { reason, code, rip } => {
+                stats.last_rip = rip
+                stats.stop_reason = "unknown_${reason}_${code}"
+                break
+            }
+        }
+    }
+
+    if stream_serial {
+        bus_mx.with { mut bus => flush_live_serial(mut bus.uart) }
+    }
+    stats.elapsed_ms = WhpxSys.monotonic_ms() - start_ms
     stats
+}
+
+/// Fork all AP vCPU threads inside one `scope { ... }`, run BSP on the main thread,
+/// signal stop + cancel APs, and join every linear `Task` handle via `drain_with`.
+priv fn run_smp(
+    vcpu_count: u32,
+    part: u64,
+    ram_ptr: u64,
+    ram_size: u64,
+    move bus: hw.IoBus,
+    max_exits: u64,
+    timeout_ms: u64,
+    stream_serial: bool,
+    win_handle: u64
+) -> (BootRunStats, u64, hw.IoBus) needs { std.tasks.Tasks, WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio } {
+    let bus_mx = std.sync.Mutex.new(move bus)
+    let stop_flag = std.sync.Atomic.new(false)
+    let ap_exits = std.sync.Atomic.new<u64>(0)
+    let bsp_stats = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for vp in 1..vcpu_count {
+            let vp_id = vp
+            let t = fork {
+                run_ap_vcpu(part, vp_id, vcpu_count, ram_ptr, ram_size, bus_mx, stop_flag)
+            }
+            tasks.push_linear(move t)
+        }
+        let s = run_bsp_vcpu(
+            part, vcpu_count, ram_ptr, ram_size, bus_mx, stop_flag,
+            max_exits, timeout_ms, stream_serial, win_handle
+        )
+        stop_flag.store(true, std.sync.Ordering.Release)
+        for ap in 1..vcpu_count {
+            let _ = WhpxSys.vcpu_cancel(part, ap)
+        }
+        tasks.drain_with { move t =>
+            let n = std.tasks.Task.join_ok(move t)
+            let _ = ap_exits.fetch_add(n, std.sync.Ordering.Relaxed)
+        }
+        s
+    }
+    let unwrapped = std.sync.Mutex.into_inner(move bus_mx)
+    let total_ap = std.sync.Atomic.into_inner(move ap_exits)
+    (bsp_stats, total_ap, unwrapped)
 }
 
 pub fn run_whpx_selftest() -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio } fails { arch.VmmError } {
@@ -485,14 +888,19 @@ pub fn boot_android_kernel(
     show_window: bool,
     adb_port: u16,
     state_dir: str,
-    verbose: bool
-) -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
+    verbose: bool,
+    vcpu_count: u32
+) -> BootRunStats needs { std.tasks.Tasks, WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
     if WhpxSys.is_present() == 0 {
         fail arch.VmmError.new("WHPX hypervisor is not present on this host")
     }
     if ram_mb > 3072 {
         fail arch.VmmError.new("ram_mb=${ram_mb} exceeds 3072 MiB PCI MMIO hole at 0xD0000000; use --ram-mb 2048")
     }
+    let max_pool_cpus = (std.tasks.Tasks.width() + 1).to_u32()
+    let cpus_raw = if vcpu_count < 1 { 1 } else if vcpu_count > 8 { 8 } else { vcpu_count }
+    let cpus = if cpus_raw > max_pool_cpus { max_pool_cpus } else { cpus_raw }
+
     let kpath = std.path.join(image_dir, "kernel-ranchu")
     let kernel = std.sys.Fs.read(kpath) catch {
         std.sys.IoError { .. } => fail arch.VmmError.new("failed to read kernel-ranchu at ${kpath}")
@@ -508,7 +916,7 @@ pub fn boot_android_kernel(
     let ram = HostRam.alloc(ram_size)?
     defer ram.free()
 
-    let part = WhpxPartition.open(1, true)?
+    let part = WhpxPartition.open(cpus, true)?
     defer part.close()
 
     let map_rc = WhpxSys.map_gpa(part.raw(), ram.raw_ptr(), 0, ram_size, MAP_RWX)
@@ -521,9 +929,11 @@ pub fn boot_android_kernel(
     if as_map_rc != 0 {
         fail arch.VmmError.new("WHvMapGpaRange (address_space BAR1) failed (HRESULT=${as_map_rc})")
     }
-    let vc_rc = WhpxSys.vcpu_create(part.raw(), 0)
-    if vc_rc != 0 {
-        fail arch.VmmError.new("WHvCreateVirtualProcessor failed (HRESULT=${vc_rc})")
+    for vp in 0..cpus {
+        let vc_rc = WhpxSys.vcpu_create(part.raw(), vp)
+        if vc_rc != 0 {
+            fail arch.VmmError.new("WHvCreateVirtualProcessor(vp=${vp}) failed (HRESULT=${vc_rc})")
+        }
     }
 
     // Open Android disk images read-only with 4 KiB CoW overlays (zero full-file RAM load)
@@ -554,15 +964,21 @@ pub fn boot_android_kernel(
     let cmdline = if extra_cmdline.is_empty() { base_cmd } else { "${base_cmd} ${extra_cmdline}" }
 
     let mem = GuestMemory.from_host(ram.raw_ptr(), ram_size)
-    let (_hdr, regs) = load_linux_kernel(mut mem, kernel.view_of(), ramdisk.view_of(), cmdline)?
+    let (_hdr, regs) = load_linux_kernel_smp(mut mem, kernel.view_of(), ramdisk.view_of(), cmdline, cpus)?
 
     let sr_rc = WhpxSys.vcpu_set_regs(part.raw(), 0, regs)
     if sr_rc != 0 {
         fail arch.VmmError.new("WHvSetVirtualProcessorRegisters failed (HRESULT=${sr_rc})")
     }
+    for vp in 1..cpus {
+        let sipi_rc = WhpxSys.vcpu_set_wait_for_sipi(part.raw(), vp)
+        if sipi_rc != 0 {
+            fail arch.VmmError.new("whpx_vcpu_set_wait_for_sipi(vp=${vp}) failed (HRESULT=${sipi_rc})")
+        }
+    }
 
-    // Watchdog cancels on timeout_ms (and keeps periodic LAPIC timer safe)
-    let wd = WhpxSys.watchdog_start(part.raw(), 0, timeout_ms, 0, 0)
+    // Watchdog cancels all vCPUs on timeout_ms
+    let wd = WhpxSys.watchdog_start(part.raw(), cpus, timeout_ms, 0, 0)
     defer WhpxSys.watchdog_stop(wd)
 
     let win_handle: u64 = if show_window {
@@ -577,15 +993,17 @@ pub fn boot_android_kernel(
     defer if win_handle != 0 { display.WinDispSys.close(win_handle) }
 
     let bus = hw.IoBus.new_with_disks(480, 856, move vda, move vdb, move vdc, move vdd)
-    defer bus.close_disks()
-    defer gfx.GlSys.shutdown()
+    bus.platform.ioapic_id = if cpus > 1 { 8 << 24 } else { 0 }
     let adb_listen: u64 = if adb_port > 0 { hw.NetSys.listen_local(adb_port) } else { 0 }
     bus.pci_vsock.adb_tcp_listen = adb_listen
     defer if adb_listen != 0 { hw.NetSys.close(adb_listen) }
     bus.fb.draw_text(28, 36, "BLOOD-EMU ANDROID 14", 0xFF3D_DC84, 2)
     bus.fb.draw_text(28, 64, "WAITING FOR VIRTIO-GPU", 0xFFE6_EDF3, 2)
     if win_handle != 0 {
-        // Guest colour buffers go straight to the window (GPU blit + SwapBuffers)
+        if cpus > 1 {
+            // Initialize WGL + window pixel format on the creator thread before APs start
+            bus.gles.gl_hw_mode = gfx.GlSys.init()
+        }
         gfx.GlSys.attach_window(display.WinDispSys.hwnd(win_handle))
         bus.gles.present_mode = gfx.PRESENT_DIRECT_WINDOW
     } else if dump_fb_path.is_empty() {
@@ -593,17 +1011,33 @@ pub fn boot_android_kernel(
         bus.gles.present_mode = gfx.PRESENT_NONE
     }
     let max_exits: u64 = if timeout_ms == 0 { 0 } else { 50_000_000 }
-    let stats = run_vcpu_loop(part.raw(), mut mem, mut bus, max_exits, timeout_ms, true, false, win_handle)
-    if bus.pci_vsock.adb_tcp_client != 0 {
-        hw.NetSys.close(bus.pci_vsock.adb_tcp_client)
-        bus.pci_vsock.adb_tcp_client = 0
+    let (stats, final_bus) = if cpus > 1 {
+        gfx.GlSys.release_thread()
+        let (s, ap_exits, unwrapped) = run_smp(
+            cpus, part.raw(), ram.raw_ptr(), ram_size,
+            move bus, max_exits, timeout_ms, true, win_handle
+        )
+        s.vcpu_count = cpus
+        s.ap_exits = ap_exits
+        fill_stats_from_bus(mut s, unwrapped)
+        (s, unwrapped)
+    } else {
+        let s = run_vcpu_loop(part.raw(), mut mem, mut bus, max_exits, timeout_ms, true, false, win_handle)
+        s.vcpu_count = 1
+        (s, bus)
+    }
+    if final_bus.pci_vsock.adb_tcp_client != 0 {
+        hw.NetSys.close(final_bus.pci_vsock.adb_tcp_client)
+        final_bus.pci_vsock.adb_tcp_client = 0
     }
     if !dump_fb_path.is_empty() {
-        if bus.gles.present_mode != gfx.PRESENT_READBACK {
-            bus.gles.readback_display(mut bus.fb)
+        if final_bus.gles.present_mode != gfx.PRESENT_READBACK {
+            final_bus.gles.readback_display(mut final_bus.fb)
         }
-        bus.fb.write_ppm(dump_fb_path) catch { std.sys.IoError { .. } => () }
+        final_bus.fb.write_ppm(dump_fb_path) catch { std.sys.IoError { .. } => () }
     }
+    final_bus.close_disks()
+    gfx.GlSys.shutdown()
     stats
 }
 

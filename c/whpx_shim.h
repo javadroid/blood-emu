@@ -110,6 +110,8 @@ uint64_t whpx_partition_create(uint32_t vcpu_count, uint32_t enable_apic);
 void whpx_partition_destroy(uint64_t part);
 int32_t whpx_map_gpa(uint64_t part, uint64_t host_ptr, uint64_t gpa, uint64_t size, uint32_t flags);
 int32_t whpx_vcpu_create(uint64_t part, uint32_t vp);
+int32_t whpx_vcpu_set_wait_for_sipi(uint64_t part, uint32_t vp);
+int32_t whpx_vcpu_cancel(uint64_t part, uint32_t vp);
 int32_t whpx_vcpu_set_regs(uint64_t part, uint32_t vp, const WhpxRegs* regs);
 int32_t whpx_vcpu_get_regs(uint64_t part, uint32_t vp, WhpxRegs* regs);
 int32_t whpx_vcpu_run(uint64_t part, uint32_t vp, WhpxExit* out_exit);
