@@ -8,6 +8,57 @@ A from-scratch **WHPX Hypervisor VMM**, **Android 14 Emulator**, **Hardware WGL 
 
 ---
 
+## Quick Start — How to Use
+
+### 1. Prerequisites (One-Time Setup)
+1. **Enable Windows Hypervisor Platform (WHPX):** Open *Turn Windows features on or off* → check **Windows Hypervisor Platform** → reboot.
+2. **Install an Android 14 `x86_64` system image** via Android Studio's SDK Manager (*Google APIs Intel x86_64 Atom System Image, API 34*) or:
+   ```powershell
+   sdkmanager "system-images;android-34;google_apis;x86_64"
+   ```
+   `blood-emu` auto-discovers `%ANDROID_HOME%` and `%LOCALAPPDATA%\Android\Sdk` (or pass `--image-dir <path>`).
+3. **Build tools (when building from source):** Install **[Blood `0.0.23`](https://github.com/anomalyco/blood)**, **LLVM Clang 16+**, and **Visual Studio 2022 C++ Build Tools**. *(Prebuilt single-file binaries on GitHub Releases need none of these.)*
+
+### 2. Build from Source
+From a **Visual Studio x64 Native Tools Command Prompt**:
+```powershell
+git clone https://github.com/javadroid/blood-emu.git
+cd blood-emu
+blood build -o target\blood-android-emu.exe
+```
+
+### 3. Configure Hardware & Display Settings
+Adjust CPUs, RAM, disk size, display resolution, frame style, and GPU mode either **visually** or **from the CLI** (saved to `target\blood-emu.json`):
+- **Inside the emulator UI:** Click the green **SET** button on the right-hand phone rail (or press **`F2`**) to open **Blood Emulator Settings**, pick your options (`1–8` vCPUs, `512–3072 MB` RAM, `2–16 GB` `/data`, `Compact`/`HD`/`FHD`, `Mobile Phone Frame`/`Frameless Box`, `Auto`/`Hardware`/`Software` GPU, ADB port), and click **Save Settings**.
+- **From the CLI:**
+  ```powershell
+  .\target\blood-android-emu.exe config --show
+  .\target\blood-android-emu.exe config --cpus 4 --ram-mb 2048 --disk-gb 4 --resolution compact --skin phone --gpu auto
+  ```
+
+### 4. Launch Android 14
+```powershell
+# Boot Android 14 in the mobile phone frame (auto-discovers your Android 14 image)
+.\target\blood-android-emu.exe boot-kernel --window --timeout-ms 0
+
+# Optional: save a snapshot when you close the window for ~0.7–1 s instant resume next time
+.\target\blood-android-emu.exe boot-kernel --window --timeout-ms 0 --snapshot-save target\snapshots\fast
+
+# Resume almost instantly from the saved snapshot
+.\target\blood-android-emu.exe boot-kernel --window --timeout-ms 0 --snapshot-load target\snapshots\fast
+```
+*(Add `--image-dir "path\to\system-images\android-34\google_apis\x86_64"` if your SDK image lives in a custom path.)*
+
+### 5. Interact & Install APKs
+- **Touch & Navigation:** Left-click and drag directly on the screen (swipe up on Home to open the App Drawer), click the side control rail (**PWR**, **VOL+**, **VOL-**, **BACK**, **HOME**, **APP**, **SHOT**, **SET**), or use shortcuts (**`Esc`/Right-click** = Back, **`Home`** = Home, **`End`** = Power, **`F2`** = Settings, plus full keyboard typing).
+- **Install & Run APKs via ADB:**
+  ```powershell
+  adb connect 127.0.0.1:5555
+  adb -s 127.0.0.1:5555 install -r path\to\app.apk
+  ```
+
+---
+
 ## Head-to-Head Benchmark: `blood-emu` vs Google `Pixel8` AVD (`emulator.exe`)
 
 Both emulators were measured on the **same Windows 11 x86-64 host**, running the **same `android-34/google_apis/x86_64` system image**, **`4` vCPUs**, and **`2 GiB` guest RAM**:
