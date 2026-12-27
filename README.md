@@ -3,8 +3,8 @@
 A from-scratch **WHPX Hypervisor VMM**, **Android 14 Emulator**, **Hardware WGL OpenGL ES 3.0 GPU Bridge**, **Blood Guest/Image Builder**, and **VirtIO/PCI stack** written in **[Blood](https://github.com/anomalyco/blood)** (`0.0.23`) for Windows 11 x86-64.
 
 - **Single native executable:** **`~1.28 MB`** (`target\blood-android-emu.exe`, `1,339,904` bytes)
-- **Test suite:** **`54 / 54` passing** (`blood check`, `blood test`, including `@budget(max_heap_allocs: 0)` GLES hot-path test, 4-vCPU SMP ACPI/MP table tests, `virtio-vsock` credit flow-control test, `virtio-input` `INPUT_PROP_DIRECT` + MT axis bounds test, and device snapshot round-trip tests) + `gl-selftest` (`hw_wgl_es3`)
-- **Live Android 14 boot:** Boots `Linux 6.1.23-android14-4` (`kernel-ranchu`) all the way to **`sys.boot_completed=1`** and **Pixel Launcher** in **`22.88–25.94 s`** with **4-vCPU SMP** (`nproc=4`, CPUs `0-3`), **DPI-aware right-side-up `480×856` direct WGL OpenGL ES 3.0** on a **dedicated GL worker thread**, **Multi-Touch Protocol B (`INPUT_PROP_DIRECT`) touchscreen + keyboard forwarding**, **async zero-copy per-disk VirtIO-blk**, **zero-copy `goldfish_pipe` DMA**, **persistent 2 GiB NTFS-sparse ext4 `/data`**, **live flow-controlled `virtio-vsock` ADB**, and **`~0.7–1 s` `mmap` CoW WHPX VM snapshots** — capable of installing, clicking, and running real x86_64 APKs including Flutter/Impeller OpenGLES apps.
+- **Test suite:** **`56 / 56` passing** (`blood check`, `blood test`, including `@budget(max_heap_allocs: 0)` GLES hot-path test, 4-vCPU SMP ACPI/MP table tests, `virtio-vsock` credit flow-control test, `virtio-input` `INPUT_PROP_DIRECT` + MT axis bounds + `EV_KEY` tests, `EmuConfig` JSON round-trip & preset tests, multi-GB ext4 sparse superblock backup tests, and device snapshot round-trip tests) + `gl-selftest` (`hw_wgl_es3`, including `OP 2307` and `OP 2284`)
+- **Live Android 14 boot:** Boots `Linux 6.1.23-android14-4` (`kernel-ranchu`) all the way to **`sys.boot_completed=1`** and **Pixel Launcher** in **`22.88–25.94 s`** with **4-vCPU SMP** (`nproc=4`, CPUs `0-3`), **realistic mobile phone frame** (metallic chassis, speaker slot, camera punch-hole, physical side nubs, gesture pill, and clickable side rail with Power/Vol+/Vol-/Back/Home/Recents/Screenshot/**Settings**), **interactive Win32 Settings dialog & persistent JSON config (`target\blood-emu.json`)**, **crisp DPI-aware right-side-up direct WGL OpenGL ES 3.0** (`unknown=0` opcodes across 85,900+ GLES calls, including full Skia GLES 3.0 integer vertex attribute text rendering), **Multi-Touch Protocol B (`INPUT_PROP_DIRECT`) touchscreen + keyboard forwarding**, **async zero-copy per-disk VirtIO-blk**, **zero-copy `goldfish_pipe` DMA**, **configurable `2–16 GiB` persistent NTFS-sparse ext4 `/data`**, **live flow-controlled `virtio-vsock` ADB**, and **`~0.7–1 s` `mmap` CoW WHPX VM snapshots** — capable of installing, clicking, and running real x86_64 APKs including Flutter/Impeller OpenGLES apps.
 
 ---
 
@@ -56,6 +56,10 @@ Both emulators were measured on the **same Windows 11 x86-64 host**, running the
   - Fixed upside-down window presentation (`glBlitFramebuffer` `dstY` `0..dh` and aligned `gl_shim_compose_impl` NDC/UV coordinates) and added `SetProcessDPIAware()` so high-DPI Windows displays render crisp `480×856` 1:1 pixels with exact click alignment.
   - Upgraded `VirtioPciInput` to advertise `VINPUT_CFG_PROP_BITS` (`INPUT_PROP_DIRECT`), Multi-Touch Protocol B (`ABS_MT_SLOT`, `TOUCH_MAJOR`, `POSITION_X/Y`, `TRACKING_ID`), and full keyboard keys (`EV_KEY`), coalescing each frame into a single GSI 10 IRQ on `SYN_REPORT`. Verified live: `dumpsys input` reports `Sources: KEYBOARD | TOUCHSCREEN`; a real Win32 swipe up opened the Pixel Launcher App Drawer, and a real Win32 click at `(238, 574)` launched `com.foam.foam_mobile` (`PID 3879`).
   - Fixed a `glReadPixels` (`case 2140`) bounds/PBO crash inside `igxelpicd64.dll` (and unbind/reset `GL_PIXEL_PACK_BUFFER` / pack row state in `gl_shim_read_color_buffer_impl`).
+- **Phase 8** fixed Android 14 text rendering, added a realistic smartphone frame, and made hardware/display settings configurable:
+  - **Skia Text Rendering Fix (`c/gl_shim.c`):** Analysis of live `gl_journal.bin` identified `OP 2307` (`glVertexAttribIPointerOffsetAEMU`, `198` occurrences) and `OP 2284` (`glGetActiveUniformBlockiv`) as the only two unhandled GLES 3.0 opcodes emitted by Android 14 Skia HWUI. Implemented `glVertexAttribIPointerOffsetAEMU` (`2307`), `glVertexAttribIPointerDataAEMU` (`2308`), `glGetActiveUniformBlockiv` (`2284`), and PBO texture offset uploads (`2267`/`2268`), plus unpack state isolation in `gl_shim_update_color_buffer_impl` and shared-context texture retention in `gl_shim_save_journal`. Verified live on Android 14 **Settings** (`85,907` GLES calls, **`unknown=0 first_unk=0`**): all labels render razor-sharp with zero gray boxes or cracked glyphs.
+  - **Mobile Phone Frame & Side Control Rail (`c/win_display.c`):** Replaced the plain box window with a double-buffered Pixel-style rounded titanium chassis (earpiece speaker slot, camera punch-hole, physical side nubs, bottom gesture pill, dark Win11 titlebar, auto-fit to desktop work area) hosting an inset `CS_OWNDC` child HWND for native hardware WGL `SwapBuffers`, plus an 8-button side control rail (**PWR**, **VOL+**, **VOL-**, **BACK**, **HOME**, **APP**, **SHOT**, **SET**). Pass `--skin frameless` for the plain borderless/box window.
+  - **Interactive Settings UI & Persistent Config (`src/vmm/config.blood`, `c/win_display.c`):** Added a modeless native Win32 **Blood Emulator Settings** dialog (opened via the green **SET** rail button or **`F2`**) and `config` CLI subcommand backed by `target\blood-emu.json` (`--cpus 1..8`, `--ram-mb 512..3072`, `--disk-gb 2..16`, `--resolution compact|hd|fhd|WxH`, `--dpi`, `--skin phone|frameless`, `--gpu auto|hw|sw`, `--adb-port`, snapshot `mmap`, persist `/data`, verbose serial). Fixed `ext4.blood` `has_sparse_super` for powers of 3/5/7 so multi-GB `/data` disks format cleanly — verified live with `--disk-gb 4` mounting `3.9G` inside Android (`df -h /data`).
 - Snapshot immutability was verified with back-to-back resumes from `target\snapshots\fast` launching `com.foam.foam_mobile/.MainActivity` (`PIDs 2007/1896`, `screencap` `7,933/7,829 B`, `nproc=4`, `0-3`, `window_closed`) with zero changes to snapshot file sizes or timestamps.
 
 ---
@@ -132,25 +136,39 @@ blood build -o target\blood-android-emu.exe
   --snapshot-load target\snapshots\fast
 ```
 
-Useful flags for `boot-kernel`:
-- `--ram-mb <N>` — Guest RAM in MiB (up to `3072` MiB before the `0xD0000000` PCI MMIO hole; `2048` recommended for Android 14).
+Useful flags for `boot-kernel` (persisted via `config` or `target\blood-emu.json`):
+- `--config <path>` — Load settings from a JSON config file (default `target\blood-emu.json`).
+- `--ram-mb <N>` — Guest RAM in MiB (`512`–`3072` MiB before the `0xD0000000` PCI MMIO hole; `2048` recommended for Android 14).
 - `--cpus <N>` — Number of vCPUs (`1`–`8`, default `4`, clamped to host `Tasks.width() + 1`).
+- `--disk-gb <N>` — Persistent `/data` sparse ext4 size in GiB (`2`–`16`, default `2`; stored as `userdata-<N>g.img`).
+- `--resolution <preset|WxH>` / `--dpi <N>` — Display preset (`compact` `480x856@240`, `hd` `720x1280@320`, `fhd` `1080x1920@420`) or custom `WxH` + `lcd_density`.
+- `--skin <phone|frameless>` — Realistic rounded mobile phone bezel with side rail (default `phone`) or plain box (`frameless`).
+- `--gpu <auto|hw|sw>` — Renderer mode: `auto` (WGL ES 3.0 with CPU fallback), `hw`, or `sw` (force CPU software fallback).
 - `--timeout-ms <N>` — Run duration in ms (`0` = unlimited interactive mode).
 - `--window` / `--dump-fb <out.ppm>` — Show interactive Win32 window (direct WGL presentation) or dump final framebuffer.
-- `--state-dir <dir>` / `--no-persist` — Persist sparse `userdata-2g.img` & `metadata.img` across boots (default `target\state`), or run volatile.
+- `--state-dir <dir>` / `--no-persist` — Persist sparse `userdata-<N>g.img` & `metadata.img` across boots (default `target\state`), or run volatile.
 - `--snapshot-save <dir>` / `--snapshot-load <dir>` — Save on clean exit (`window_closed` / `timeout` / `max_exits`) or restore a full VM snapshot (default: `mmap` CoW RAM + read-only CoW disks).
 - `--no-snapshot-mmap` — Use 4-thread parallel sparse `VirtualAlloc` RAM loading instead of `FILE_MAP_COPY` `mmap` CoW on `--snapshot-load`.
 - `--snapshot-clone-disk` — Clone snapshot `userdata-2g.img`/`metadata.img` into `--state-dir` on `--snapshot-load` instead of opening them read-only CoW.
 - `--verbose` — Restore verbose guest serial (`loglevel=7`, `earlyprintk`) and `logcat *:W` (quiet by default for ~12× fewer IO VM exits).
 - `--adb-port <port>` — Host loopback TCP port bridged to guest `virtio-vsock` ADB (default `5555`).
 
+```powershell
+# View or update saved default settings (also editable visually via the SET rail button or F2)
+.\target\blood-android-emu.exe config --show
+.\target\blood-android-emu.exe config --cpus 4 --ram-mb 2048 --disk-gb 4 --resolution compact --skin phone --gpu auto
+.\target\blood-android-emu.exe config --reset
+```
+
 ### Interactive Controls & Navigation
 
 - **Left-click & drag** — Direct Multi-Touch Protocol B touchscreen (`INPUT_PROP_DIRECT`, 1:1 physical pixels on high-DPI displays).
 - **Swipe up on the home screen** — Opens the **App Drawer** (where installed APKs such as `Foam` appear).
+- **Side Control Rail** — Clickable **PWR** (`Power`), **VOL+**, **VOL-**, **BACK**, **HOME** (`KEY_HOMEPAGE`), **APP** (`KEY_APPSELECT` Recents), **SHOT** (saves `target\screenshot.ppm`), and **SET** (opens live Settings dialog).
 - **`Esc` or Right-click** — Android **Back** (`KEY_BACK`).
-- **`Home`** — Android **Home** (`KEY_HOME`).
+- **`Home`** — Android **Home** (`KEY_HOMEPAGE`).
 - **`End`** — Android **Power** (`KEY_POWER`).
+- **`F2`** — Open **Blood Emulator Settings** dialog (changes persist to `target\blood-emu.json` and apply on next launch).
 - **Keyboard (`A–Z`, `0–9`, arrows, `Enter`, `Backspace`, `Space`, `Tab`, `Shift`/`Ctrl`/`Alt`, punctuation)** — Forwarded directly as Linux `EV_KEY` events.
 
 ### Connecting ADB & Installing APKs
@@ -170,10 +188,9 @@ adb -s 127.0.0.1:5555 exec-out screencap -p > screen.png
 **Works today:** From-scratch 4-vCPU SMP WHPX hypervisor with split `bus`/`blk`/`gfx` locks, full Android 14 userspace boot to Pixel Launcher in `22.88–25.94 s`, DPI-aware right-side-up `480×856` hardware WGL ES 3.0 with shadow GL state validation + direct `SwapBuffers` presentation (automatic CPU fallback), Multi-Touch Protocol B touchscreen & keyboard forwarding, async zero-copy per-disk VirtIO-blk, zero-copy `goldfish_pipe` DMA, persistent 2 GiB NTFS-sparse ext4 `/data`, live flow-controlled `virtio-vsock` ADB (capable of installing, clicking, and running large `x86_64` Flutter/Impeller APKs), and sub-second `mmap` CoW WHPX VM snapshots (`640–875 ms` restore). *(Proprietary Google Play Store / GMS binaries are not included in this repository.)*
 
 **Known polish items & planned improvements:**
-1. **Shared-context texture retention in GL journal compaction** — avoid pruning `glTexImage2D`/`glTexSubImage2D` from destroyed worker contexts when textures are shared with live launcher/compositor contexts (can blank App Drawer icons after snapshot resume).
-2. **Android `StatusBar` / Settings glyph edge cases** and remaining GLESv3 opcodes (e.g. `2307`).
-3. **Full `virtio-net` TCP/UDP/DNS host forwarding**, **Vulkan `gfxstream`**, and audio/camera devices.
-4. **Incremental dirty-page snapshot saves** (`WHvQueryGpaRangeDirtyBitmap` / write-tracking) for sub-second snapshot saves.
+1. **Android `StatusBar` vertical placement** — `12:30` and the battery icon render cleanly and upright, matching `adb screencap` pixel-for-pixel, though Android currently positions the StatusBar at the bottom edge on the `480×856` EDID layout.
+2. **Full `virtio-net` TCP/UDP/DNS host forwarding**, **Vulkan `gfxstream`**, and audio/camera devices.
+3. **Incremental dirty-page snapshot saves** (`WHvQueryGpaRangeDirtyBitmap` / write-tracking) for sub-second snapshot saves.
 
 ---
 

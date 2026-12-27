@@ -118,4 +118,78 @@ test "virtio-input advertises INPUT_PROP_DIRECT and MT ABS axis bounds" {
     inp.sync_config()
     assert inp.transport.config[2] == 20
     assert inp.transport.config[12] == 0x57 && inp.transport.config[13] == 0x03
+
+    // EV_KEY must advertise KEY_MENU (139), KEY_HOMEPAGE (172), KEY_BACK (158), BTN_TOUCH (330), KEY_APPSELECT (580)
+    inp.transport.config[0] = virtio.VINPUT_CFG_EV_BITS
+    inp.transport.config[1] = 1
+    inp.transport.config_dirty = true
+    inp.sync_config()
+    assert inp.transport.config[2] == 76
+    assert (inp.transport.config[8 + 17] & 0x08) != 0
+    assert (inp.transport.config[8 + 19] & 0x40) != 0
+    assert (inp.transport.config[8 + 21] & 0x10) != 0
+    assert (inp.transport.config[8 + 41] & 0x04) != 0
+    assert (inp.transport.config[8 + 72] & 0x10) != 0
+}
+
+test "EmuConfig JSON round-trip, normalization, and resolution presets" {
+    let raw = EmuConfig {
+        cpus: 99
+        ram_mb: 128
+        disk_gb: 32
+        width: 720
+        height: 1280
+        dpi: 320
+        skin: "frameless"
+        gpu_mode: "sw"
+        adb_port: 5560
+        snapshot_mmap: false
+        persist_data: true
+        verbose: true
+    }
+    let norm = EmuConfig.normalized(raw)
+    assert norm.cpus == 8
+    assert norm.ram_mb == 512
+    assert norm.disk_gb == 16
+    assert norm.skin == "frameless"
+    assert norm.gpu_mode == "sw"
+
+    let js = std.json.encode<EmuConfig>(norm)
+    let dec = std.json.decode<EmuConfig>(js)?
+    assert dec.cpus == 8
+    assert dec.ram_mb == 512
+    assert dec.disk_gb == 16
+    assert dec.width == 720 && dec.height == 1280 && dec.dpi == 320
+    assert dec.skin == "frameless"
+    assert dec.gpu_mode == "sw"
+    assert dec.adb_port == 5560
+    assert !dec.snapshot_mmap && dec.persist_data && dec.verbose
+
+    let .Some((w1, h1, d1)) = parse_resolution("hd") else { assert false }
+    assert w1 == 720 && h1 == 1280 && d1 == 320
+    let .Some((w2, h2, d2)) = parse_resolution("1080x1920") else { assert false }
+    assert w2 == 1080 && h2 == 1920 && d2 == 420
+    assert parse_resolution("bad").is_none()
+}
+
+test "ext4 formatter supports multi-GB disks with sparse superblock backups" {
+    let d4 = img.format_ext4_cow_disk(4096, "test-4g")
+    assert d4.size_bytes == 4096 * 1024 * 1024
+    // 4 GiB = 32 groups of 128 MiB -> backup superblocks at 0, 1, 3, 5, 7, 9, 25, 27
+    let blk_per_grp: u64 = 32768
+    let b0 = d4.dirty_blocks.get(0)?
+    assert b0[1080] == 0x53 && b0[1081] == 0xEF
+    for g in [1u64, 3, 5, 7, 9, 25, 27] {
+        let sb = d4.dirty_blocks.get(g * blk_per_grp)?
+        assert sb[0x38] == 0x53 && sb[0x39] == 0xEF
+    }
+    // Group 2 has no backup superblock: its first block is the block bitmap, not an ext4 superblock.
+    let g2 = d4.dirty_blocks.get(2 * blk_per_grp)?
+    assert !(g2[0x38] == 0x53 && g2[0x39] == 0xEF)
+
+    let d8 = img.format_ext4_cow_disk(8192, "test-8g")
+    assert d8.size_bytes == 8192 * 1024 * 1024
+    // 8 GiB = 64 groups -> backup superblock at group 49 (7^2)
+    let sb49 = d8.dirty_blocks.get(49 * blk_per_grp)?
+    assert sb49[0x38] == 0x53 && sb49[0x39] == 0xEF
 }

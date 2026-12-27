@@ -20,8 +20,18 @@ priv fn put_u32(mut buf: Vec<u8>, off: u64, v: u32) {
     buf[off + 3] = ((v >> 24) & 0xFF).to_u8()
 }
 
+priv fn is_power_of(n: u64, base: u64) -> bool {
+    if n < base { return false }
+    let cur = base
+    while cur < n {
+        if cur > 1_000_000 { return false }
+        cur = cur * base
+    }
+    cur == n
+}
+
 priv fn has_sparse_super(g: u64) -> bool {
-    g == 0 || g == 1 || g == 3 || g == 5 || g == 7 || g == 9
+    g == 0 || g == 1 || is_power_of(g, 3) || is_power_of(g, 5) || is_power_of(g, 7)
 }
 
 priv fn set_bit_range(mut bmap: Vec<u8>, count: u64) {
@@ -140,8 +150,8 @@ priv fn write_dir_entry(mut blk: Vec<u8>, off: u64, ino: u32, rec_len: u16, file
 /// Format an in-memory sparse `FileCowDisk` with a clean, mountable 4 KiB-block ext4
 /// filesystem (zero external tools, ~100 KiB RAM footprint for a 512 MiB disk).
 pub fn format_ext4_cow_disk(size_mb: u64, label: str) -> FileCowDisk {
-    let clamped_mb = if size_mb < 256 { 256 } else { size_mb }
-    // Each block group is 32768 * 4096 = 128 MiB
+    let clamped_mb = if size_mb < 256 { 256 } else if size_mb > 16384 { 16384 } else { size_mb }
+    // Each block group is 32768 * 4096 = 128 MiB; 128 groups fit in one 4 KiB GDT block (16 GiB).
     let groups = (clamped_mb + 127) / 128
     let total_bytes = groups * EXT4_BLOCKS_PER_GROUP * EXT4_BLOCK_SIZE
     let disk = FileCowDisk.empty(total_bytes, label)

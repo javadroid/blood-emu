@@ -61,7 +61,7 @@ priv fn cmd_probe() -> u8 needs { vmm.WhpxSys, std.sys.Stdio, std.sys.Env, std.s
     0
 }
 
-priv fn cmd_selftest() -> u8 needs { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio } {
+priv fn cmd_selftest() -> u8 needs { vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Fs, std.sys.Stdio } {
     println("Running live WHPX 64-bit guest self-test...")
     let stats = vmm.run_whpx_selftest() catch {
         arch.VmmError { msg } => {
@@ -323,6 +323,81 @@ priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.s
     0
 }
 
+priv fn apply_config_flags(base: vmm.EmuConfig, args: [str]) -> vmm.EmuConfig {
+    let cfg = base
+    if flag_value(args, "--ram-mb") is .Some(s) {
+        cfg.ram_mb = std.num.parse_u64(s) ?? cfg.ram_mb
+    }
+    if flag_value(args, "--cpus") is .Some(s) {
+        cfg.cpus = (std.num.parse_u64(s) ?? cfg.cpus.to_u64()).to_u32()
+    }
+    if flag_value(args, "--disk-gb") is .Some(s) {
+        cfg.disk_gb = std.num.parse_u64(s) ?? cfg.disk_gb
+    }
+    if flag_value(args, "--resolution") is .Some(s) {
+        if vmm.parse_resolution(s) is .Some((w, h, dpi)) {
+            cfg.width = w
+            cfg.height = h
+            cfg.dpi = dpi
+        }
+    }
+    if flag_value(args, "--dpi") is .Some(s) {
+        cfg.dpi = (std.num.parse_u64(s) ?? cfg.dpi.to_u64()).to_u32()
+    }
+    if flag_value(args, "--skin") is .Some(s) {
+        cfg.skin = s
+    }
+    if flag_value(args, "--gpu") is .Some(s) {
+        cfg.gpu_mode = s
+    }
+    if flag_value(args, "--adb-port") is .Some(s) {
+        cfg.adb_port = (std.num.parse_u64(s) ?? cfg.adb_port.to_u64()).to_u16()
+    }
+    if has_flag(args, "--no-snapshot-mmap") {
+        cfg.snapshot_mmap = false
+    }
+    if has_flag(args, "--no-persist") {
+        cfg.persist_data = false
+    }
+    if has_flag(args, "--verbose") {
+        cfg.verbose = true
+    }
+    vmm.EmuConfig.normalized(cfg)
+}
+
+priv fn cmd_config(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let config_path = flag_value(args, "--config") ?? vmm.DEFAULT_CONFIG_PATH
+    let reset = has_flag(args, "--reset")
+    let base = if reset { vmm.EmuConfig.default() } else { vmm.EmuConfig.load(config_path) }
+    let updated = apply_config_flags(base, args)
+    let modified = reset ||
+        has_flag(args, "--ram-mb") || has_flag(args, "--cpus") || has_flag(args, "--disk-gb") ||
+        has_flag(args, "--resolution") || has_flag(args, "--dpi") || has_flag(args, "--skin") ||
+        has_flag(args, "--gpu") || has_flag(args, "--adb-port") ||
+        has_flag(args, "--no-snapshot-mmap") || has_flag(args, "--no-persist") || has_flag(args, "--verbose")
+
+    if modified {
+        if vmm.EmuConfig.save(updated, config_path) {
+            println("Saved config to ${config_path}")
+        } else {
+            println("ERROR: failed writing config to ${config_path}")
+            return 1
+        }
+    }
+    println("Blood Emulator Configuration (${config_path}):")
+    println("  cpus          : ${updated.cpus}")
+    println("  ram_mb        : ${updated.ram_mb}")
+    println("  disk_gb       : ${updated.disk_gb}")
+    println("  display       : ${updated.width}x${updated.height} @ ${updated.dpi} dpi")
+    println("  skin          : ${updated.skin}")
+    println("  gpu_mode      : ${updated.gpu_mode}")
+    println("  adb_port      : ${updated.adb_port}")
+    println("  snapshot_mmap : ${updated.snapshot_mmap}")
+    println("  persist_data  : ${updated.persist_data}")
+    println("  verbose       : ${updated.verbose}")
+    0
+}
+
 priv fn cmd_boot_kernel(args: [str]) -> u8 needs { std.tasks.Tasks, vmm.WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let dir_opt = flag_value(args, "--image-dir")
     let dir = if dir_opt is .Some(d) {
@@ -334,11 +409,8 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { std.tasks.Tasks, vmm.WhpxSys,
         return 1
     }
 
-    let ram_mb: u64 = if flag_value(args, "--ram-mb") is .Some(s) {
-        std.num.parse_u64(s) ?? 512
-    } else {
-        512
-    }
+    let config_path = flag_value(args, "--config") ?? vmm.DEFAULT_CONFIG_PATH
+    let cfg = apply_config_flags(vmm.EmuConfig.load(config_path), args)
     let timeout_ms: u64 = if flag_value(args, "--timeout-ms") is .Some(s) {
         std.num.parse_u64(s) ?? 8000
     } else {
@@ -347,36 +419,27 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { std.tasks.Tasks, vmm.WhpxSys,
     let extra_cmd = flag_value(args, "--cmdline") ?? ""
     let dump_fb = flag_value(args, "--dump-fb") ?? ""
     let show_window = has_flag(args, "--window")
-    let verbose = has_flag(args, "--verbose")
-    let cpus: u32 = if flag_value(args, "--cpus") is .Some(s) {
-        (std.num.parse_u64(s) ?? 4).to_u32()
-    } else {
-        4
-    }
-    let state_dir = if has_flag(args, "--no-persist") { "" } else { flag_value(args, "--state-dir") ?? "target\\state" }
+    let state_dir = if !cfg.persist_data || has_flag(args, "--no-persist") { "" } else { flag_value(args, "--state-dir") ?? "target\\state" }
     let snapshot_save = flag_value(args, "--snapshot-save") ?? ""
     let snapshot_load = flag_value(args, "--snapshot-load") ?? ""
     let snapshot_clone_disk = has_flag(args, "--snapshot-clone-disk")
-    let snapshot_mmap = !has_flag(args, "--no-snapshot-mmap")
-    let adb_port: u16 = if flag_value(args, "--adb-port") is .Some(s) {
-        (std.num.parse_u64(s) ?? 5555).to_u16()
-    } else {
-        5555
-    }
 
     println("Booting Android kernel-ranchu via Blood WHPX VMM...")
+    println("  config       : ${config_path}")
     println("  image_dir    : ${dir}")
-    println("  ram_mb       : ${ram_mb}")
-    println("  vcpus        : ${cpus}")
+    println("  ram_mb       : ${cfg.ram_mb}")
+    println("  vcpus        : ${cfg.cpus}")
+    println("  disk_gb      : ${cfg.disk_gb}")
+    println("  display      : ${cfg.width}x${cfg.height} @ ${cfg.dpi} dpi (skin=${cfg.skin}, gpu=${cfg.gpu_mode})")
     println("  timeout_ms   : ${timeout_ms}")
-    println("  adb_listen   : 127.0.0.1:${adb_port}")
+    println("  adb_listen   : 127.0.0.1:${cfg.adb_port}")
     let sd_show = if state_dir.is_empty() { "(volatile, --no-persist)" } else { state_dir.clone() }
     println("  state_dir    : ${sd_show}")
     if !snapshot_load.is_empty() { println("  snap_load    : ${snapshot_load}") }
     if !snapshot_save.is_empty() { println("  snap_save    : ${snapshot_save}") }
     println("--- SERIAL CONSOLE (COM1 0x3F8) BEGIN ---")
 
-    let stats = vmm.boot_android_kernel(dir, ram_mb, timeout_ms, extra_cmd, dump_fb, show_window, adb_port, state_dir, verbose, cpus, snapshot_save, snapshot_load, snapshot_clone_disk, snapshot_mmap) catch {
+    let stats = vmm.boot_android_kernel(dir, cfg, config_path, timeout_ms, extra_cmd, dump_fb, show_window, state_dir, snapshot_save, snapshot_load, snapshot_clone_disk) catch {
         arch.VmmError { msg } => {
             println("ERROR: ${msg}")
             return 1
@@ -759,6 +822,15 @@ priv fn cmd_gl_selftest() -> u8 needs { gfx.GlSys, std.sys.Stdio } {
     // glFinishRoundTrip (2255)
     let rt_len = gfx.GlSys.exec_packet(1, 2255, empty[0..0], 0, mut reply.slice_mut(0, 64), 64)
 
+    // Verify GLES 3.0 opcodes required for Android 14 Skia text rendering:
+    // OP 2307 = glVertexAttribIPointerOffsetAEMU, OP 2284 = glGetActiveUniformBlockiv
+    let ip: Vec<u8> = []
+    push_u32_le(mut ip, 2); push_u32_le(mut ip, 2); push_u32_le(mut ip, 0x1403); push_u32_le(mut ip, 16); push_u32_le(mut ip, 12)
+    let ip_rc = gfx.GlSys.exec_packet(1, 2307, ip.view_of(), ip.len().to_u32(), mut reply.slice_mut(0, 64), 64)
+    let ubo: Vec<u8> = []
+    push_u32_le(mut ubo, 0); push_u32_le(mut ubo, 0); push_u32_le(mut ubo, 0x8A41); push_u32_le(mut ubo, 4)
+    let ubo_rc = gfx.GlSys.exec_packet(1, 2284, ubo.view_of(), ubo.len().to_u32(), mut reply.slice_mut(0, 64), 64)
+
     let rgba = Vec.filled<u8>(64 * 64 * 4, 0)
     let read_n = gfx.GlSys.read_color_buffer(1, mut rgba.slice_mut(0, 64 * 64 * 4), 64 * 64 * 4)
     let r = rgba[0].to_u32()
@@ -769,9 +841,10 @@ priv fn cmd_gl_selftest() -> u8 needs { gfx.GlSys, std.sys.Stdio } {
 
     println("  gl_backend   : ${mode_lbl} (is_hw=${is_hw})")
     println("  cb_mc_err    : cb=${cb_rc} mc=${mc_rc} gl_err=${gl_err} rt_len=${rt_len}")
+    println("  gles3_text   : ip_ptr_2307=${ip_rc} ubo_iv_2284=${ubo_rc}")
     println("  readback     : bytes=${read_n} rgba=(${r}, ${g}, ${b}, ${a})")
 
-    if cb_rc == 0 && mc_rc == 1 && gl_err == 0 && rt_len == 4 && read_n == 16384 && color_ok {
+    if cb_rc == 0 && mc_rc == 1 && gl_err == 0 && rt_len == 4 && ip_rc == 0 && ubo_rc == 4 && read_n == 16384 && color_ok {
         println("GL-SELFTEST: PASS")
         return 0
     }
@@ -791,7 +864,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     println("  blood-android-emu build-image [--out-dir <dir>]")
     println("  blood-android-emu boot-guest [--guest <path>] [--timeout-ms 5000]")
     println("  blood-android-emu inspect-image [--image-dir <path>]")
-    println("  blood-android-emu boot-kernel [--image-dir <path>] [--ram-mb 512] [--cpus 4] [--timeout-ms 8000] [--adb-port 5555] [--window] [--dump-fb <out.ppm>] [--state-dir target\\state | --no-persist] [--snapshot-save <dir>] [--snapshot-load <dir>] [--snapshot-clone-disk] [--no-snapshot-mmap] [--verbose]")
+    println("  blood-android-emu config [--show | --reset | --cpus N --ram-mb N --disk-gb N --resolution compact|hd|fhd|WxH --dpi N --skin phone|frameless --gpu auto|hw|sw --adb-port N] [--config <path>]")
+    println("  blood-android-emu boot-kernel [--config <path>] [--image-dir <path>] [--ram-mb 2048] [--cpus 4] [--disk-gb 2] [--resolution compact|hd|fhd|WxH] [--dpi 240] [--skin phone|frameless] [--gpu auto|hw|sw] [--timeout-ms 8000] [--adb-port 5555] [--window] [--dump-fb <out.ppm>] [--state-dir target\\state | --no-persist] [--snapshot-save <dir>] [--snapshot-load <dir>] [--snapshot-clone-disk] [--no-snapshot-mmap] [--verbose]")
     println("  blood-android-emu run-emu [--demo | --dex <file> | --apk <file>] [--window | --headless <out.ppm>]")
 }
 
@@ -808,6 +882,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         if sub == "sw-selftest" { return cmd_sw_selftest() }
         if sub == "phase3-selftest" { return cmd_phase3_selftest() }
         if sub == "gl-selftest" { return cmd_gl_selftest() }
+        if sub == "config" { return cmd_config(rest) }
         if sub == "build-image" { return cmd_build_image(rest) }
         if sub == "boot-guest" { return cmd_boot_guest(rest) }
         if sub == "inspect-image" { return cmd_inspect(rest) }

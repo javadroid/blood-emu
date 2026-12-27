@@ -122,6 +122,7 @@ typedef void (APIENTRY *PFN_glGetAttachedShaders)(GLuint, GLsizei, GLsizei*, GLu
 typedef GLint (APIENTRY *PFN_glGetAttribLocation)(GLuint, const GLchar*);
 typedef void (APIENTRY *PFN_glGetBufferParameteriv)(GLenum, GLenum, GLint*);
 typedef GLint (APIENTRY *PFN_glGetFragDataLocation)(GLuint, const GLchar*);
+typedef void (APIENTRY *PFN_glGetActiveUniformBlockiv)(GLuint, GLuint, GLenum, GLint*);
 typedef void (APIENTRY *PFN_glGetFramebufferAttachmentParameteriv)(GLenum, GLenum, GLenum, GLint*);
 typedef void (APIENTRY *PFN_glGetInteger64v)(GLenum, GLint64*);
 typedef void (APIENTRY *PFN_glGetIntegeri_v)(GLenum, GLuint, GLint*);
@@ -203,6 +204,7 @@ typedef void (APIENTRY *PFN_glVertexAttrib3fv)(GLuint, const GLfloat*);
 typedef void (APIENTRY *PFN_glVertexAttrib4f)(GLuint, GLfloat, GLfloat, GLfloat, GLfloat);
 typedef void (APIENTRY *PFN_glVertexAttrib4fv)(GLuint, const GLfloat*);
 typedef void (APIENTRY *PFN_glVertexAttribDivisor)(GLuint, GLuint);
+typedef void (APIENTRY *PFN_glVertexAttribIPointer)(GLuint, GLint, GLenum, GLsizei, const void*);
 typedef void (APIENTRY *PFN_glVertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*);
 typedef void (APIENTRY *PFN_glBeginQuery)(GLenum, GLuint);
 typedef void (APIENTRY *PFN_glEndQuery)(GLenum);
@@ -230,7 +232,7 @@ typedef void (APIENTRY *PFN_glClearBufferfi)(GLenum, GLint, GLfloat, GLint);
     X(glGenBuffers) X(glGenerateMipmap) X(glGenFramebuffers) X(glGenQueries) \
     X(glGenRenderbuffers) X(glGenSamplers) X(glGenVertexArrays) \
     X(glGetActiveAttrib) X(glGetActiveUniform) X(glGetAttachedShaders) X(glGetAttribLocation) \
-    X(glGetBufferParameteriv) X(glGetFragDataLocation) X(glGetFramebufferAttachmentParameteriv) \
+    X(glGetBufferParameteriv) X(glGetFragDataLocation) X(glGetActiveUniformBlockiv) X(glGetFramebufferAttachmentParameteriv) \
     X(glGetInteger64v) X(glGetIntegeri_v) X(glGetInternalformativ) \
     X(glGetProgramInfoLog) X(glGetProgramiv) X(glGetRenderbufferParameteriv) \
     X(glGetShaderInfoLog) X(glGetShaderiv) X(glGetShaderPrecisionFormat) \
@@ -254,7 +256,7 @@ typedef void (APIENTRY *PFN_glClearBufferfi)(GLenum, GLint, GLfloat, GLint);
     X(glUseProgram) X(glValidateProgram) \
     X(glVertexAttrib1f) X(glVertexAttrib1fv) X(glVertexAttrib2f) X(glVertexAttrib2fv) \
     X(glVertexAttrib3f) X(glVertexAttrib3fv) X(glVertexAttrib4f) X(glVertexAttrib4fv) \
-    X(glVertexAttribDivisor) X(glVertexAttribPointer) \
+    X(glVertexAttribDivisor) X(glVertexAttribIPointer) X(glVertexAttribPointer) \
     X(glBeginQuery) X(glEndQuery) X(glGetQueryiv) X(glGetQueryObjectuiv) X(glIsQuery) \
     X(glClearBufferiv) X(glClearBufferuiv) X(glClearBufferfv) X(glClearBufferfi)
 
@@ -265,6 +267,7 @@ GL_PROC_LIST(DECL_PROC)
 /* Global WGL & state */
 static int g_initialized = 0;
 static int g_use_hw = 0;
+static int g_gl_mode_pref = 0; /* 0=auto, 1=hw, 2=sw_cpu */
 static int g_is_es = 0;
 static int g_has_oes_ext = 0;
 static HWND g_hwnd = NULL;
@@ -768,7 +771,7 @@ static int gl_op_is_query(uint32_t op) {
     case 2120: case 2121: case 2124:
     case 2129: case 2130: case 2131: case 2132: case 2133: case 2134: case 2135:
     case 2140: case 2141:
-    case 2205: case 2253: case 2255: case 2259: case 2266: case 2281:
+    case 2205: case 2253: case 2255: case 2259: case 2266: case 2281: case 2284:
     case 2326: case 2327: case 2329: case 2330:
     case 2339:
     case 2365: case 2366: case 2367:
@@ -927,9 +930,15 @@ int32_t gl_shim_save_journal(const char* path) {
                     cur_tex[ctx] = r_u32(args, alen, 4);
                 }
                 if (dead_ctx_off && ctx < 4096 && entry_off < dead_ctx_off[ctx] && !gl_op_is_id_lifecycle(op)) {
-                    keep = 0;
-                } else if (del_tex_off && (op == 2153 || op == 2158 || op == 2069 || op == 2070) &&
-                           ctx < 4096 && cur_tex[ctx] < 65536 && entry_off < del_tex_off[cur_tex[ctx]]) {
+                    int is_shared_tex_op = (op == 2054 || op == 2138 || op == 2153 || op == 2154 ||
+                                            op == 2155 || op == 2156 || op == 2157 || op == 2158 ||
+                                            op == 2338 || op == 2069 || op == 2070 || op == 2098);
+                    if (!is_shared_tex_op) {
+                        keep = 0;
+                    }
+                }
+                if (keep && del_tex_off && (op == 2153 || op == 2158 || op == 2069 || op == 2070) &&
+                    ctx < 4096 && cur_tex[ctx] < 65536 && entry_off < del_tex_off[cur_tex[ctx]]) {
                     keep = 0;
                 }
             }
@@ -1097,10 +1106,26 @@ static int32_t gl_shim_load_journal_impl(const char* path) {
 
 static int g_gl_cls_registered = 0;
 
+void gl_shim_set_mode(int32_t mode) {
+    g_gl_mode_pref = (mode == 2) ? 2 : (mode == 1 ? 1 : 0);
+}
+
 static int32_t gl_shim_init_impl(void) {
     if (g_initialized) return g_use_hw;
     g_initialized = 1;
     g_use_hw = 0;
+
+    if (g_gl_mode_pref == 2) {
+        memset(g_ctxs, 0, sizeof(g_ctxs));
+        memset(g_tex_aliases, 0, sizeof(g_tex_aliases));
+        memset(g_rb_aliases, 0, sizeof(g_rb_aliases));
+        memset(g_shader_is_oes, 0, sizeof(g_shader_is_oes));
+        memset(g_prog_is_oes, 0, sizeof(g_prog_is_oes));
+        memset(g_buf_size, 0, sizeof(g_buf_size));
+        memset(g_buf_alive, 0, sizeof(g_buf_alive));
+        get_or_create_ctx(0);
+        return 0;
+    }
 
     g_gl_dll = GetModuleHandleA("opengl32.dll");
     if (!g_gl_dll) g_gl_dll = LoadLibraryA("opengl32.dll");
@@ -1456,13 +1481,26 @@ static int32_t gl_shim_update_color_buffer_impl(
     if (g_use_hw && cb->tex) {
         HGLRC prev = enter_master_ctx();
         GLint prev_tex = 0, prev_align = 4;
+        GLint prev_row_len = 0, prev_skip_rows = 0, prev_skip_px = 0, prev_pbo = 0;
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
         glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_align);
+        glGetIntegerv(0x0CF2 /* GL_UNPACK_ROW_LENGTH */, &prev_row_len);
+        glGetIntegerv(0x0CF3 /* GL_UNPACK_SKIP_ROWS */, &prev_skip_rows);
+        glGetIntegerv(0x0CF4 /* GL_UNPACK_SKIP_PIXELS */, &prev_skip_px);
+        glGetIntegerv(0x88EF /* GL_PIXEL_UNPACK_BUFFER_BINDING */, &prev_pbo);
+        if (p_glBindBuffer && prev_pbo) p_glBindBuffer(0x88EC /* GL_PIXEL_UNPACK_BUFFER */, 0);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glPixelStorei(0x0CF2 /* GL_UNPACK_ROW_LENGTH */, 0);
+        glPixelStorei(0x0CF3 /* GL_UNPACK_SKIP_ROWS */, 0);
+        glPixelStorei(0x0CF4 /* GL_UNPACK_SKIP_PIXELS */, 0);
         glBindTexture(GL_TEXTURE_2D, cb->tex);
         glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h,
                         fmt ? fmt : GL_RGBA, typ ? map_tex_type(typ) : GL_UNSIGNED_BYTE, pixels);
         glPixelStorei(GL_UNPACK_ALIGNMENT, prev_align);
+        glPixelStorei(0x0CF2 /* GL_UNPACK_ROW_LENGTH */, prev_row_len);
+        glPixelStorei(0x0CF3 /* GL_UNPACK_SKIP_ROWS */, prev_skip_rows);
+        glPixelStorei(0x0CF4 /* GL_UNPACK_SKIP_PIXELS */, prev_skip_px);
+        if (p_glBindBuffer && prev_pbo) p_glBindBuffer(0x88EC /* GL_PIXEL_UNPACK_BUFFER */, (GLuint)prev_pbo);
         glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
         leave_master_ctx(prev);
     }
@@ -2605,6 +2643,18 @@ static int32_t gl_shim_exec_packet_impl(
         w_u32(out_buf, out_cap, 0, idx);
         return 4;
     }
+    case 2284: { /* glGetActiveUniformBlockiv */
+        uint32_t prog = r_u32(args, args_len, 0);
+        uint32_t idx = r_u32(args, args_len, 4);
+        uint32_t pname = r_u32(args, args_len, 8);
+        uint32_t sz = r_u32(args, args_len, 12);
+        if (sz > out_cap) sz = out_cap;
+        if (sz > 0) memset(out_buf, 0, sz);
+        if (g_use_hw && p_glGetActiveUniformBlockiv && sz >= 4) {
+            p_glGetActiveUniformBlockiv(prog, idx, pname, (GLint*)out_buf);
+        }
+        return (int32_t)sz;
+    }
     case 2286: if (g_use_hw && p_glUniform1ui) p_glUniform1ui(r_i32(args, args_len, 0), r_u32(args, args_len, 4)); return 0;
     case 2287: if (g_use_hw && p_glUniform2ui) p_glUniform2ui(r_i32(args, args_len, 0), r_u32(args, args_len, 4), r_u32(args, args_len, 8)); return 0;
     case 2288: if (g_use_hw && p_glUniform3ui) p_glUniform3ui(r_i32(args, args_len, 0), r_u32(args, args_len, 4), r_u32(args, args_len, 8), r_u32(args, args_len, 12)); return 0;
@@ -2824,6 +2874,38 @@ static int32_t gl_shim_exec_packet_impl(
     case 2185: if (g_use_hw && p_glVertexAttrib3fv) p_glVertexAttrib3fv(r_u32(args, args_len, 0), (const GLfloat*)(args + 8)); return 0;
     case 2186: if (g_use_hw && p_glVertexAttrib4f) p_glVertexAttrib4f(r_u32(args, args_len, 0), r_f32(args, args_len, 4), r_f32(args, args_len, 8), r_f32(args, args_len, 12), r_f32(args, args_len, 16)); return 0;
     case 2187: if (g_use_hw && p_glVertexAttrib4fv) p_glVertexAttrib4fv(r_u32(args, args_len, 0), (const GLfloat*)(args + 8)); return 0;
+    case 2307: { /* glVertexAttribIPointerOffsetAEMU */
+        uint32_t indx = r_u32(args, args_len, 0);
+        int32_t size = r_i32(args, args_len, 4);
+        uint32_t type = r_u32(args, args_len, 8);
+        int32_t stride = r_i32(args, args_len, 12);
+        uint32_t off = r_u32(args, args_len, 16);
+        if (g_use_hw && p_glVertexAttribIPointer && ctx->bound_ab != 0) {
+            p_glVertexAttribIPointer(indx, size, type, stride, (const void*)(uintptr_t)off);
+            if (indx < 16) get_vao_shadow(ctx, ctx->bound_vao)->attrib_vbo[indx] = ctx->bound_ab;
+        }
+        return 0;
+    }
+    case 2308: { /* glVertexAttribIPointerDataAEMU */
+        uint32_t indx = r_u32(args, args_len, 0);
+        int32_t size = r_i32(args, args_len, 4);
+        uint32_t type = r_u32(args, args_len, 8);
+        int32_t stride = r_i32(args, args_len, 12);
+        uint32_t dsz = r_u32(args, args_len, 16);
+        if (g_use_hw && dsz > 0 && p_glBindBuffer && p_glBufferData && p_glVertexAttribIPointer && 20 + dsz <= args_len) {
+            uint32_t prev_ab = ctx->bound_ab;
+            uint32_t slot = indx & 15;
+            uint32_t cvbo = ctx->client_vbo[slot];
+            p_glBindBuffer(GL_ARRAY_BUFFER, cvbo);
+            p_glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)dsz, args + 20, GL_DYNAMIC_DRAW);
+            ctx->client_vbo_size[slot] = dsz;
+            if (cvbo < MAX_BUF_SHADOW) { g_buf_alive[cvbo] = 1; g_buf_size[cvbo] = dsz; }
+            p_glVertexAttribIPointer(indx, size, type, stride, (const void*)0);
+            if (indx < 16) get_vao_shadow(ctx, ctx->bound_vao)->attrib_vbo[indx] = cvbo;
+            p_glBindBuffer(GL_ARRAY_BUFFER, prev_ab);
+        }
+        return 0;
+    }
     case 2311: if (g_use_hw && p_glVertexAttribDivisor) p_glVertexAttribDivisor(r_u32(args, args_len, 0), r_u32(args, args_len, 4)); return 0;
 
     /* --- Textures / FBOs / RBOs / Samplers / Queries --- */
@@ -2881,6 +2963,33 @@ static int32_t gl_shim_exec_packet_impl(
         uint32_t dsz = r_u32(args, args_len, 32);
         const void* ptr = (dsz > 0 && 36 + dsz <= args_len) ? (const void*)(args + 36) : NULL;
         if (g_use_hw && ptr) glTexSubImage2D(tgt, lvl, x, y, w, h, fmt, typ, ptr);
+        return 0;
+    }
+    case 2267: { /* glTexImage2DOffsetAEMU */
+        if (g_use_hw) {
+            GLint upbo = 0;
+            glGetIntegerv(0x88EF /* GL_PIXEL_UNPACK_BUFFER_BINDING */, &upbo);
+            if (upbo != 0) {
+                glTexImage2D(map_tex_target(r_u32(args, args_len, 0)), r_i32(args, args_len, 4),
+                             r_i32(args, args_len, 8), r_i32(args, args_len, 12), r_i32(args, args_len, 16),
+                             r_i32(args, args_len, 20), r_u32(args, args_len, 24),
+                             map_tex_type(r_u32(args, args_len, 28)), (const void*)(uintptr_t)r_u32(args, args_len, 32));
+            }
+        }
+        return 0;
+    }
+    case 2268: { /* glTexSubImage2DOffsetAEMU */
+        if (g_use_hw) {
+            GLint upbo = 0;
+            glGetIntegerv(0x88EF /* GL_PIXEL_UNPACK_BUFFER_BINDING */, &upbo);
+            if (upbo != 0) {
+                glTexSubImage2D(map_tex_target(r_u32(args, args_len, 0)), r_i32(args, args_len, 4),
+                                r_i32(args, args_len, 8), r_i32(args, args_len, 12),
+                                r_i32(args, args_len, 16), r_i32(args, args_len, 20),
+                                r_u32(args, args_len, 24), map_tex_type(r_u32(args, args_len, 28)),
+                                (const void*)(uintptr_t)r_u32(args, args_len, 32));
+            }
+        }
         return 0;
     }
     case 2338: /* glTexStorage2D */
@@ -3403,6 +3512,7 @@ int32_t gl_shim_load_journal(const char* path) {
 #else
 /* Non-Windows stub */
 int32_t gl_shim_init(void) { return 0; }
+void    gl_shim_set_mode(int32_t mode) { (void)mode; }
 void    gl_shim_shutdown(void) {}
 int32_t gl_shim_is_hw(void) { return 0; }
 int32_t gl_shim_create_context(uint32_t ctx_id) { (void)ctx_id; return -1; }

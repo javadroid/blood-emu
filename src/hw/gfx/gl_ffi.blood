@@ -4,6 +4,7 @@ namespace gfx
 /// with automatic CPU software fallback when no hardware GPU is available).
 pub shareable extern service GlSys {
     fn init() -> i32 = "gl_shim_init";
+    fn set_mode(mode: i32) = "gl_shim_set_mode";
     fn shutdown() = "gl_shim_shutdown";
     fn is_hw() -> i32 = "gl_shim_is_hw";
     fn create_context(ctx_id: u32) -> i32 = "gl_shim_create_context";

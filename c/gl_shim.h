@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 int32_t gl_shim_init(void);
+void    gl_shim_set_mode(int32_t mode);
 void    gl_shim_shutdown(void);
 int32_t gl_shim_is_hw(void);
 

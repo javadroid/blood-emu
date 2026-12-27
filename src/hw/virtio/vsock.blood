@@ -64,6 +64,7 @@ pub struct VirtioPciVsock {
     pub rx_packets: u64 = 0
     pub props_served: u64 = 0
     pub adb_bytes: u64 = 0
+    pub lcd_density: u32 = 240
 }
 
 priv fn put_le16(mut b: Vec<u8>, off: u64, v: u16) {
@@ -316,8 +317,9 @@ pub fn VirtioPciVsock.handle_tx_packet(
         if svc == "pipe:qemud:boot-properties" {
             let req = trim_nul_str(payload)
             if req.contains("list") {
-                enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "ro.sf.lcd_density", "240")
-                enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "qemu.sf.lcd_density", "240")
+                let density_s = "${vs.lcd_density}"
+                enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "ro.sf.lcd_density", density_s)
+                enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "qemu.sf.lcd_density", density_s)
                 enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "ro.kernel.qemu.gles", "1")
                 enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "vendor.qemu.sf.fake_camera", "none")
                 enqueue_boot_prop_frame(mut vs, dst_port, src_port, fwd, "service.adb.listen_addrs", "vsock:5555")

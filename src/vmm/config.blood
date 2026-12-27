@@ -1,0 +1,143 @@
+namespace vmm
+
+pub const DEFAULT_CONFIG_PATH: str = "target\\blood-emu.json"
+
+/// Persistent emulator configuration saved to `target\blood-emu.json` (or `--config <path>`).
+@derive(std.Json)
+pub struct EmuConfig {
+    pub cpus: u32 = 4
+    pub ram_mb: u64 = 2048
+    pub disk_gb: u64 = 2
+    pub width: u32 = 480
+    pub height: u32 = 856
+    pub dpi: u32 = 240
+    pub skin: str = "phone"
+    pub gpu_mode: str = "auto"
+    pub adb_port: u16 = 5555
+    pub snapshot_mmap: bool = true
+    pub persist_data: bool = true
+    pub verbose: bool = false
+}
+
+pub fn EmuConfig.default() -> EmuConfig {
+    EmuConfig {}
+}
+
+pub fn EmuConfig.normalized(c: EmuConfig) -> EmuConfig {
+    let cpus = if c.cpus < 1 { 1 } else if c.cpus > 8 { 8 } else { c.cpus }
+    let ram_mb = if c.ram_mb < 512 { 512 } else if c.ram_mb > 3072 { 3072 } else { c.ram_mb }
+    let disk_gb = if c.disk_gb < 2 { 2 } else if c.disk_gb > 16 { 16 } else { c.disk_gb }
+    let width = if c.width < 320 { 320 } else if c.width > 1440 { 1440 } else { c.width }
+    let height = if c.height < 480 { 480 } else if c.height > 3200 { 3200 } else { c.height }
+    let dpi = if c.dpi < 120 { 120 } else if c.dpi > 640 { 640 } else { c.dpi }
+    let skin = if c.skin == "frameless" || c.skin == "box" { "frameless" } else { "phone" }
+    let gpu_mode = if c.gpu_mode == "hw" {
+        "hw"
+    } else if c.gpu_mode == "sw" || c.gpu_mode == "cpu" {
+        "sw"
+    } else {
+        "auto"
+    }
+    EmuConfig {
+        cpus
+        ram_mb
+        disk_gb
+        width
+        height
+        dpi
+        skin
+        gpu_mode
+        adb_port: c.adb_port
+        snapshot_mmap: c.snapshot_mmap
+        persist_data: c.persist_data
+        verbose: c.verbose
+    }
+}
+
+pub fn EmuConfig.skin_mode_code(c: EmuConfig) -> u32 {
+    if c.skin == "frameless" { display.SKIN_FRAMELESS } else { display.SKIN_PHONE }
+}
+
+pub fn EmuConfig.gpu_mode_code(c: EmuConfig) -> i32 {
+    if c.gpu_mode == "hw" { 1 } else if c.gpu_mode == "sw" { 2 } else { 0 }
+}
+
+pub fn EmuConfig.to_win_settings(c: EmuConfig) -> display.WinDispSettingsRaw {
+    display.WinDispSettingsRaw {
+        cpus: c.cpus
+        ram_mb: c.ram_mb.to_u32()
+        disk_gb: c.disk_gb.to_u32()
+        width: c.width
+        height: c.height
+        dpi: c.dpi
+        skin_mode: c.skin_mode_code()
+        gpu_mode: c.gpu_mode_code().to_u32()
+        adb_port: c.adb_port.to_u32()
+        snapshot_mmap: if c.snapshot_mmap { 1 } else { 0 }
+        persist_data: if c.persist_data { 1 } else { 0 }
+        verbose: if c.verbose { 1 } else { 0 }
+    }
+}
+
+pub fn EmuConfig.apply_win_settings(c: EmuConfig, s: display.WinDispSettingsRaw) -> EmuConfig {
+    let skin = if s.skin_mode == display.SKIN_FRAMELESS { "frameless" } else { "phone" }
+    let gpu_mode = if s.gpu_mode == 1 { "hw" } else if s.gpu_mode == 2 { "sw" } else { "auto" }
+    let merged = EmuConfig {
+        cpus: s.cpus
+        ram_mb: s.ram_mb.to_u64()
+        disk_gb: s.disk_gb.to_u64()
+        width: s.width
+        height: s.height
+        dpi: s.dpi
+        skin
+        gpu_mode
+        adb_port: if s.adb_port > 65535 { c.adb_port } else { s.adb_port.to_u16() }
+        snapshot_mmap: s.snapshot_mmap != 0
+        persist_data: s.persist_data != 0
+        verbose: s.verbose != 0
+    }
+    EmuConfig.normalized(merged)
+}
+
+pub fn EmuConfig.load(path: str) -> EmuConfig needs { std.sys.Fs } {
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) {
+        return EmuConfig.default()
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return EmuConfig.default()
+        std.Malformed { .. } => return EmuConfig.default()
+    }
+    let decoded = std.json.decode<EmuConfig>(raw) catch {
+        std.json.Bad { .. } => return EmuConfig.default()
+    }
+    EmuConfig.normalized(decoded)
+}
+
+pub fn EmuConfig.save(c: EmuConfig, path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    if (try std.path.parent(path)) is .Ok(dir) {
+        if !dir.is_empty() {
+            let _ = try std.sys.Fs.make_dir_all(dir)
+        }
+    }
+    let norm = EmuConfig.normalized(c)
+    let compact = std.json.encode<EmuConfig>(norm)
+    let pretty = std.json.format_pretty(compact) catch {
+        std.json.Bad { .. } => compact
+    }
+    (try std.sys.write_text(path, "${pretty}\n")).is_ok()
+}
+
+/// Parse display preset (`compact`, `hd`, `fhd`) or explicit `WxH` string into `(w, h, default_dpi)`.
+pub fn parse_resolution(spec: str) -> Option<(u32, u32, u32)> {
+    if spec == "compact" { return .Some((480, 856, 240)) }
+    if spec == "hd" { return .Some((720, 1280, 320)) }
+    if spec == "fhd" { return .Some((1080, 1920, 420)) }
+    let parts = spec.split("x")
+    if parts.len() != 2 { return .None }
+    let w = (std.num.parse_u64(parts[0].trim()) catch { _ => return .None }).to_u32()
+    let h = (std.num.parse_u64(parts[1].trim()) catch { _ => return .None }).to_u32()
+    if w < 320 || w > 1440 || h < 480 || h > 3200 { return .None }
+    let dpi: u32 = if w >= 1000 { 420 } else if w >= 700 { 320 } else { 240 }
+    .Some((w, h, dpi))
+}

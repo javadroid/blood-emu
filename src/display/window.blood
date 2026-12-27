@@ -16,11 +16,37 @@ pub const EVT_TOUCH_MOVE: u32 = 3
 pub const EVT_TOUCH_UP: u32 = 4
 pub const EVT_KEY_DOWN: u32 = 5
 pub const EVT_KEY_UP: u32 = 6
+pub const EVT_SETTINGS_SAVED: u32 = 7
+pub const EVT_SCREENSHOT: u32 = 8
+
+pub const SKIN_FRAMELESS: u32 = 0
+pub const SKIN_PHONE: u32 = 1
+
+/// Flat C-ABI settings struct matching `WinDispSettings` in `c/win_display.h`.
+@repr(C) @derive(Copy)
+pub struct WinDispSettingsRaw {
+    pub cpus: u32 = 4
+    pub ram_mb: u32 = 2048
+    pub disk_gb: u32 = 2
+    pub width: u32 = 480
+    pub height: u32 = 856
+    pub dpi: u32 = 240
+    pub skin_mode: u32 = 1
+    pub gpu_mode: u32 = 0
+    pub adb_port: u32 = 5555
+    pub snapshot_mmap: u32 = 1
+    pub persist_data: u32 = 1
+    pub verbose: u32 = 0
+}
 
 /// Foreign interface to `c/win_display.c`.
 pub extern service WinDispSys {
     fn open(@ptr title: [u8], width: u32, height: u32) -> u64 = "win_disp_open";
+    fn open_ex(@ptr title: [u8], width: u32, height: u32, skin_mode: u32) -> u64 = "win_disp_open_ex";
     fn hwnd(handle: u64) -> u64 = "win_disp_hwnd";
+    fn set_settings(handle: u64, s: WinDispSettingsRaw) = "win_disp_set_settings";
+    fn get_settings(handle: u64, mut out_s: WinDispSettingsRaw) -> i32 = "win_disp_get_settings";
+    fn open_settings(handle: u64) = "win_disp_open_settings";
     fn present(handle: u64, @ptr pixels: [u32], width: u32, height: u32) = "win_disp_present";
     fn poll_event(handle: u64, mut out_evt: WinDispEventRaw) -> i32 = "win_disp_poll_event";
     fn is_open(handle: u64) -> i32 = "win_disp_is_open";

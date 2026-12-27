@@ -115,8 +115,11 @@ priv fn flush_live_serial(mut uart: hw.Uart16550) needs { std.sys.Stdio } {
 
 priv fn vk_to_linux_key(vk: u32) -> u16 {
     if vk == 0x1B { return 158 } // VK_ESCAPE -> KEY_BACK
-    if vk == 0x24 { return 102 } // VK_HOME -> KEY_HOME
+    if vk == 0x24 { return 172 } // VK_HOME -> KEY_HOMEPAGE (Android KEYCODE_HOME)
     if vk == 0x23 { return 116 } // VK_END -> KEY_POWER
+    if vk == 0xAF { return 115 } // VK_VOLUME_UP -> KEY_VOLUMEUP
+    if vk == 0xAE { return 114 } // VK_VOLUME_DOWN -> KEY_VOLUMEDOWN
+    if vk == 0xF001 { return 580 } // Rail Recents -> KEY_APPSELECT
     if vk == 0x0D { return 28 }  // VK_RETURN -> KEY_ENTER
     if vk == 0x08 { return 14 }  // VK_BACK -> KEY_BACKSPACE
     if vk == 0x20 { return 57 }  // VK_SPACE -> KEY_SPACE
@@ -172,20 +175,30 @@ priv fn vk_to_linux_key(vk: u32) -> u16 {
     0
 }
 
+/// Return value: `0`=quit, `1`=ok, `2`=settings saved, `3`=screenshot requested.
 priv fn pump_window_events(
     win_handle: u64,
     part: u64,
     mut mem: GuestMemory,
     mut bus: hw.IoBus
-) -> bool needs { WhpxSys, display.WinDispSys } {
+) -> u32 needs { WhpxSys, display.WinDispSys } {
     if display.WinDispSys.is_open(win_handle) == 0 {
-        return false
+        return 0
     }
+    let action: u32 = 1
     loop {
         let raw = display.WinDispEventRaw {}
         if display.WinDispSys.poll_event(win_handle, mut raw) == 0 { break }
         if raw.kind == display.EVT_QUIT {
-            return false
+            return 0
+        }
+        if raw.kind == display.EVT_SETTINGS_SAVED {
+            action = 2
+            continue
+        }
+        if raw.kind == display.EVT_SCREENSHOT {
+            action = 3
+            continue
         }
         if raw.kind == display.EVT_TOUCH_DOWN {
             let ux = if raw.x < 0 { 0u32 } else { raw.x.to_u32() }
@@ -230,7 +243,32 @@ priv fn pump_window_events(
             }
         }
     }
-    true
+    action
+}
+
+priv fn handle_saved_settings(win_handle: u64, config_path: str) needs { display.WinDispSys, std.sys.Fs, std.sys.Stdio } {
+    let ws = display.WinDispSettingsRaw {}
+    if display.WinDispSys.get_settings(win_handle, mut ws) != 0 {
+        let base = EmuConfig.load(config_path)
+        let updated = EmuConfig.apply_win_settings(base, ws)
+        if EmuConfig.save(updated, config_path) {
+            std.sys.Stdio.eprintln("[blood-emu] settings saved to ${config_path} (relaunch to apply hardware/display changes)")
+        } else {
+            std.sys.Stdio.eprintln("[blood-emu] warning: failed saving settings to ${config_path}")
+        }
+    }
+}
+
+priv fn save_live_screenshot(mut gles: gfx.GoldfishGlesHost, mut fb: display.Framebuffer) needs { gfx.GlSys, std.sys.Fs, std.sys.Stdio } {
+    gles.readback_display(mut fb)
+    let out_p = "target\\screenshot.ppm"
+    fb.write_ppm(out_p) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("[blood-emu] warning: failed saving screenshot to ${out_p}")
+            return
+        }
+    }
+    std.sys.Stdio.eprintln("[blood-emu] screenshot saved to ${out_p}")
 }
 
 priv fn run_vcpu_loop(
@@ -241,8 +279,9 @@ priv fn run_vcpu_loop(
     timeout_ms: u64,
     stream_serial: bool,
     stop_on_halt: bool,
-    win_handle: u64
-) -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio } {
+    win_handle: u64,
+    config_path: str
+) -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Fs, std.sys.Stdio } {
     let stats = BootRunStats { serial_text: "" }
     let start_ms = WhpxSys.monotonic_ms()
     let last_poll_ms: u64 = start_ms
@@ -269,9 +308,14 @@ priv fn run_vcpu_loop(
                 break
             }
             if win_handle != 0 {
-                if !pump_window_events(win_handle, part, mut mem, mut bus) {
+                let wact = pump_window_events(win_handle, part, mut mem, mut bus)
+                if wact == 0 {
                     stats.stop_reason = "window_closed"
                     break
+                } else if wact == 2 {
+                    handle_saved_settings(win_handle, config_path)
+                } else if wact == 3 {
+                    save_live_screenshot(mut bus.gles, mut bus.fb)
                 }
             }
             if bus.pci_vsock.adb_tcp_listen != 0 {
@@ -671,8 +715,9 @@ priv fn run_bsp_vcpu(
     max_exits: u64,
     timeout_ms: u64,
     stream_serial: bool,
-    win_handle: u64
-) -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio } {
+    win_handle: u64,
+    config_path: str
+) -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Fs, std.sys.Stdio } {
     let mem = GuestMemory.from_host(ram_ptr, ram_size)
     let stats = BootRunStats { serial_text: "", vcpu_count }
     let start_ms = WhpxSys.monotonic_ms()
@@ -703,20 +748,24 @@ priv fn run_bsp_vcpu(
                 stats.stop_reason = "timeout"
                 break
             }
-            let keep_open = bus_mx.with { mut bus =>
-                let ok = if win_handle != 0 {
+            let wact = bus_mx.with { mut bus =>
+                let act: u32 = if win_handle != 0 {
                     pump_window_events(win_handle, part, mut mem, mut bus)
                 } else {
-                    true
+                    1
                 }
-                if ok && bus.pci_vsock.adb_tcp_listen != 0 {
+                if act != 0 && bus.pci_vsock.adb_tcp_listen != 0 {
                     bus.poll_adb_bridge(mut mem, part)
                 }
-                ok
+                act
             }
-            if !keep_open {
+            if wact == 0 {
                 stats.stop_reason = "window_closed"
                 break
+            } else if wact == 2 {
+                handle_saved_settings(win_handle, config_path)
+            } else if wact == 3 {
+                gfx_mx.with { mut g => save_live_screenshot(mut g.gles, mut g.fb) }
             }
         } else if (stats.total_exits % 16) == 0 {
             bus_mx.with { mut bus =>
@@ -947,8 +996,9 @@ priv fn run_smp(
     max_exits: u64,
     timeout_ms: u64,
     stream_serial: bool,
-    win_handle: u64
-) -> (BootRunStats, u64, hw.IoBus) needs { std.tasks.Tasks, WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio } {
+    win_handle: u64,
+    config_path: str
+) -> (BootRunStats, u64, hw.IoBus) needs { std.tasks.Tasks, WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Fs, std.sys.Stdio } {
     let blk_bus = bus.take_blk_bus()
     let gfx_bus = bus.take_gfx_bus()
     let bus_mx = std.sync.Mutex.new(move bus)
@@ -967,7 +1017,7 @@ priv fn run_smp(
         }
         let s = run_bsp_vcpu(
             part, vcpu_count, ram_ptr, ram_size, bus_mx, blk_mx, gfx_mx, stop_flag,
-            max_exits, timeout_ms, stream_serial, win_handle
+            max_exits, timeout_ms, stream_serial, win_handle, config_path
         )
         stop_flag.store(true, std.sync.Ordering.Release)
         for ap in 1..vcpu_count {
@@ -988,7 +1038,7 @@ priv fn run_smp(
     (bsp_stats, total_ap, unwrapped)
 }
 
-pub fn run_whpx_selftest() -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio } fails { arch.VmmError } {
+pub fn run_whpx_selftest() -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
     if WhpxSys.is_present() == 0 {
         fail arch.VmmError.new("WHPX hypervisor is not present on this host")
     }
@@ -1037,7 +1087,7 @@ pub fn run_whpx_selftest() -> BootRunStats needs { WhpxSys, display.WinDispSys, 
     let empty_store = img.CowBlockStore.empty(16, 4096)
     let bus = hw.IoBus.new(412, 915, move empty_store)
     defer bus.close_disks()
-    run_vcpu_loop(part.raw(), mut mem, mut bus, 1000, 5000, false, true, 0)
+    run_vcpu_loop(part.raw(), mut mem, mut bus, 1000, 5000, false, true, 0, "")
 }
 
 priv fn open_or_empty(image_dir: str, fname: str, label: str) -> img.FileCowDisk needs { img.DiskSys } {
@@ -1065,11 +1115,20 @@ priv fn has_ext4_magic(mut d: img.FileCowDisk) -> bool needs { img.DiskSys } {
     m.len() == 2 && m[0] == 0x53 && m[1] == 0xEF
 }
 
-/// Persistent `/data`: a 2 GiB NTFS-sparse ext4 file in `state_dir`, formatted once by
-/// the pure-Blood ext4 writer and written through on every guest write. Warm boots skip
-/// first-boot dexopt and keep installed apps.
-priv fn open_persistent_userdata(state_dir: str) -> img.FileCowDisk needs { img.DiskSys, std.sys.Fs, std.sys.Stdio } {
-    let p = std.path.join(state_dir, "userdata-2g.img")
+priv fn userdata_filename(disk_gb: u64) -> str {
+    "userdata-${disk_gb}g.img"
+}
+
+priv fn metadata_filename(disk_gb: u64) -> str {
+    if disk_gb == 2 { "metadata.img" } else { "metadata-${disk_gb}g.img" }
+}
+
+/// Persistent `/data`: an NTFS-sparse ext4 file in `state_dir`, formatted once by
+/// the pure-Blood ext4 writer and written through on every guest write.
+priv fn open_persistent_userdata(state_dir: str, disk_gb: u64) -> img.FileCowDisk needs { img.DiskSys, std.sys.Fs, std.sys.Stdio } {
+    let clamped_gb = if disk_gb < 2 { 2 } else if disk_gb > 16 { 16 } else { disk_gb }
+    let target_mb = clamped_gb * 1024
+    let p = std.path.join(state_dir, userdata_filename(clamped_gb))
     if (std.sys.Fs.exists(p) ?? false) {
         let d = img.FileCowDisk.open_rw(p, "android-userdata") catch {
             arch.VmmError { .. } => img.FileCowDisk.empty(0, "android-userdata")
@@ -1077,12 +1136,12 @@ priv fn open_persistent_userdata(state_dir: str) -> img.FileCowDisk needs { img.
         // After first boot Android re-formats /data under dm-default-key metadata
         // encryption, so the raw superblock is ciphertext: trust any sized image.
         if d.handle != 0 && d.size_bytes >= 256 * 1024 * 1024 {
-            std.sys.Stdio.eprintln("[blood-emu] /data: warm boot from ${p}")
+            std.sys.Stdio.eprintln("[blood-emu] /data: warm boot from ${p} (${d.size_bytes / (1024 * 1024)} MiB)")
             return d
         }
         d.close()
     }
-    let fresh = img.format_ext4_cow_disk(2048, "android-userdata")
+    let fresh = img.format_ext4_cow_disk(target_mb, "android-userdata")
     let d = img.FileCowDisk.create_sparse(p, fresh.size_bytes, "android-userdata") catch {
         arch.VmmError { .. } => {
             std.sys.Stdio.eprintln("[blood-emu] /data: cannot create ${p}; using volatile RAM disk")
@@ -1091,14 +1150,15 @@ priv fn open_persistent_userdata(state_dir: str) -> img.FileCowDisk needs { img.
     }
     d.dirty_blocks = move fresh.dirty_blocks
     let n = d.commit_overlay()
-    std.sys.Stdio.eprintln("[blood-emu] /data: formatted fresh sparse ext4 (${n} blocks) at ${p}")
+    std.sys.Stdio.eprintln("[blood-emu] /data: formatted fresh ${clamped_gb} GiB sparse ext4 (${n} blocks) at ${p}")
     d
 }
 
 /// Persistent `/metadata` (holds the metadata-encryption key for `/data`): a writable
 /// copy of `encryptionkey.img` kept next to the persistent userdata.
-priv fn open_persistent_metadata(image_dir: str, state_dir: str) -> img.FileCowDisk needs { img.DiskSys, std.sys.Fs } {
-    let p = std.path.join(state_dir, "metadata.img")
+priv fn open_persistent_metadata(image_dir: str, state_dir: str, disk_gb: u64) -> img.FileCowDisk needs { img.DiskSys, std.sys.Fs } {
+    let clamped_gb = if disk_gb < 2 { 2 } else if disk_gb > 16 { 16 } else { disk_gb }
+    let p = std.path.join(state_dir, metadata_filename(clamped_gb))
     if !(std.sys.Fs.exists(p) ?? false) {
         let src = std.path.join(image_dir, "encryptionkey.img")
         let bytes = std.sys.Fs.read(src) catch { std.sys.IoError { .. } => [] }
@@ -1151,23 +1211,28 @@ priv fn alloc_and_map_ram_pair(part: u64, ram_size: u64, as_ram_size: u64) -> (H
 /// full WHPX VM snapshot when `snapshot_load_dir` is non-empty).
 pub fn boot_android_kernel(
     image_dir: str,
-    ram_mb: u64,
+    cfg: EmuConfig,
+    config_path: str,
     timeout_ms: u64,
     extra_cmdline: str,
     dump_fb_path: str,
     show_window: bool,
-    adb_port: u16,
     state_dir: str,
-    verbose: bool,
-    vcpu_count: u32,
     snapshot_save_dir: str,
     snapshot_load_dir: str,
-    snapshot_clone_disk: bool,
-    snapshot_mmap: bool
+    snapshot_clone_disk: bool
 ) -> BootRunStats needs { std.tasks.Tasks, WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
     if WhpxSys.is_present() == 0 {
         fail arch.VmmError.new("WHPX hypervisor is not present on this host")
     }
+    let norm_cfg = EmuConfig.normalized(cfg)
+    let ram_mb = norm_cfg.ram_mb
+    let vcpu_count = norm_cfg.cpus
+    let disk_gb = norm_cfg.disk_gb
+    let adb_port = norm_cfg.adb_port
+    let verbose = norm_cfg.verbose
+    let snapshot_mmap = norm_cfg.snapshot_mmap
+    gfx.GlSys.set_mode(norm_cfg.gpu_mode_code())
     let loading_snap = !snapshot_load_dir.is_empty()
     let saving_snap = !snapshot_save_dir.is_empty()
     let restore_start_ms = WhpxSys.monotonic_ms()
@@ -1248,6 +1313,8 @@ pub fn boot_android_kernel(
 
     let persistent = !state_dir.is_empty() && (try std.sys.Fs.make_dir_all(state_dir)).is_ok()
     let clone_snap_disks = loading_snap && snapshot_clone_disk && persistent
+    let ud_name = userdata_filename(disk_gb)
+    let md_name = metadata_filename(disk_gb)
     if loading_snap {
         if !used_mmap_cow {
             if has_raw_ram {
@@ -1286,14 +1353,14 @@ pub fn boot_android_kernel(
     let vdc = if loading_snap && !clone_snap_disks {
         open_or_empty(snapshot_load_dir, "userdata-2g.img", "android-userdata")
     } else if persistent {
-        open_persistent_userdata(state_dir)
+        open_persistent_userdata(state_dir, disk_gb)
     } else {
         open_or_format_userdata(image_dir)
     }
     let vdd = if loading_snap && !clone_snap_disks {
         open_or_empty(snapshot_load_dir, "metadata.img", "android-metadata")
     } else if persistent {
-        open_persistent_metadata(image_dir, state_dir)
+        open_persistent_metadata(image_dir, state_dir, disk_gb)
     } else {
         open_or_empty(image_dir, "encryptionkey.img", "android-metadata")
     }
@@ -1350,14 +1417,22 @@ pub fn boot_android_kernel(
     defer WhpxSys.watchdog_stop(wd)
 
     let win_handle: u64 = if show_window {
-        let ct = c_str_bytes("blood-emu - Android 14 (Esc/RightClick=Back, Home=Home)")
-        display.WinDispSys.open(ct.view_of(), 480, 856)
+        let ct = c_str_bytes("blood-emu — Android 14 (F2=Settings, RightClick=Back)")
+        let h = display.WinDispSys.open_ex(ct.view_of(), norm_cfg.width, norm_cfg.height, norm_cfg.skin_mode_code())
+        if h != 0 {
+            let ws = EmuConfig.to_win_settings(norm_cfg)
+            display.WinDispSys.set_settings(h, ws)
+        }
+        h
     } else {
         0
     }
     defer if win_handle != 0 { display.WinDispSys.close(win_handle) }
 
-    let bus = hw.IoBus.new_with_disks(480, 856, move vda, move vdb, move vdc, move vdd)
+    let bus = hw.IoBus.new_with_disks(norm_cfg.width, norm_cfg.height, move vda, move vdb, move vdc, move vdd)
+    bus.gles.fb_dpi = norm_cfg.dpi
+    bus.gpipe.lcd_density = norm_cfg.dpi
+    bus.pci_vsock.lcd_density = norm_cfg.dpi
     bus.platform.ioapic_id = if cpus > 1 { 8 << 24 } else { 0 }
     if loading_snap {
         let dev_path = std.path.join(snapshot_load_dir, "devices.bin")
@@ -1418,14 +1493,14 @@ pub fn boot_android_kernel(
         gfx.GlSys.release_thread()
         let (s, ap_exits, unwrapped) = run_smp(
             cpus, part.raw(), ram.raw_ptr(), ram_size,
-            move bus, max_exits, timeout_ms, true, win_handle
+            move bus, max_exits, timeout_ms, true, win_handle, config_path
         )
         s.vcpu_count = cpus
         s.ap_exits = ap_exits
         fill_stats_from_bus(mut s, unwrapped)
         (s, unwrapped)
     } else {
-        let s = run_vcpu_loop(part.raw(), mut mem, mut bus, max_exits, timeout_ms, true, false, win_handle)
+        let s = run_vcpu_loop(part.raw(), mut mem, mut bus, max_exits, timeout_ms, true, false, win_handle, config_path)
         s.vcpu_count = 1
         (s, bus)
     }
@@ -1487,11 +1562,11 @@ pub fn boot_android_kernel(
             )
         } else if persistent {
             let _ = img.copy_sparse_file(
-                std.path.join(state_dir, "userdata-2g.img"),
+                std.path.join(state_dir, ud_name),
                 std.path.join(snapshot_save_dir, "userdata-2g.img")
             )
             let _ = img.copy_sparse_file(
-                std.path.join(state_dir, "metadata.img"),
+                std.path.join(state_dir, md_name),
                 std.path.join(snapshot_save_dir, "metadata.img")
             )
         }
@@ -1555,5 +1630,5 @@ pub fn boot_guest_binary(
     let empty_store = img.CowBlockStore.empty(64, 4096)
     let bus = hw.IoBus.new(412, 915, move empty_store)
     defer bus.close_disks()
-    run_vcpu_loop(part.raw(), mut mem, mut bus, 10_000, timeout_ms, true, true, 0)
+    run_vcpu_loop(part.raw(), mut mem, mut bus, 10_000, timeout_ms, true, true, 0, "")
 }

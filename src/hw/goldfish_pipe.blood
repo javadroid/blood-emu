@@ -75,6 +75,7 @@ pub struct GoldfishPipe {
     pub adb_commands: u64 = 0
     pub v2_opens: u64 = 0
     pub v2_cmds: u64 = 0
+    pub lcd_density: u32 = 240
     /// Reusable DMA scratch buffers for `goldfish_pipe_v2` commands (zero per-op alloc).
     pub io_buf: Vec<u8> = []
     pub cmd_hdr_buf: Vec<u8> = []
@@ -160,8 +161,9 @@ priv fn dispatch_v2_service(
     } else if svc == "pipe:qemud:boot-properties" {
         let req = std.text.from_utf8_slice(payload) ?? ""
         if req.contains("list") {
-            push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "ro.sf.lcd_density", "240")
-            push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "qemu.sf.lcd_density", "240")
+            let density_s = "${gp.lcd_density}"
+            push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "ro.sf.lcd_density", density_s)
+            push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "qemu.sf.lcd_density", density_s)
             push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "ro.kernel.qemu.gles", "1")
             push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "vendor.qemu.sf.fake_camera", "none")
             push_prop_frame(mut gp.channels[ch_idx].rx_bytes, "service.adb.listen_addrs", "vsock:5555")

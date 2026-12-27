@@ -609,10 +609,16 @@ pub fn VirtioPciInput.sync_config(mut inp: VirtioPciInput) {
             for bi in 1..16u64 {
                 inp.transport.config[8 + bi] = 0xFFu8
             }
-            // KEY_BACK = 158 (byte 19, bit 6), BTN_TOUCH = 330 (byte 41, bit 2)
+            // KEY_MENU = 139 (byte 17, bit 3), KEY_BACK = 158 (byte 19, bit 6)
+            inp.transport.config[8 + 17] = inp.transport.config[8 + 17] | 0x08u8
             inp.transport.config[8 + 19] = inp.transport.config[8 + 19] | 0x40u8
+            // KEY_HOMEPAGE = 172 (byte 21, bit 4)
+            inp.transport.config[8 + 21] = inp.transport.config[8 + 21] | 0x10u8
+            // BTN_TOUCH = 330 (byte 41, bit 2)
             inp.transport.config[8 + 41] = inp.transport.config[8 + 41] | 0x04u8
-            inp.transport.config[2] = 48
+            // KEY_APPSELECT = 580 (byte 72, bit 4)
+            inp.transport.config[8 + 72] = inp.transport.config[8 + 72] | 0x10u8
+            inp.transport.config[2] = 76
         } else if sub == 3 { // EV_ABS
             // ABS_X (0), ABS_Y (1)
             inp.transport.config[8] = 0x03u8
