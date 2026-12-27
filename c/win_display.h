@@ -23,6 +23,7 @@ typedef struct WinDispEvent {
 } WinDispEvent;
 
 uint64_t win_disp_open(const char* title, uint32_t width, uint32_t height);
+uint64_t win_disp_hwnd(uint64_t handle);
 void win_disp_present(uint64_t handle, const uint32_t* pixels, uint32_t width, uint32_t height);
 int32_t win_disp_poll_event(uint64_t handle, WinDispEvent* out_evt);
 int32_t win_disp_is_open(uint64_t handle);

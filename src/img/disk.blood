@@ -3,8 +3,20 @@ namespace img
 /// Foreign interface to `c/disk_shim.c` (read-only Win32 random-access disk I/O).
 pub extern service DiskSys {
     fn open_ro(@ptr path: [u8], mut out_size: u64) -> u64 = "disk_open_ro";
+    fn open_rw(@ptr path: [u8], mut out_size: u64) -> u64 = "disk_open_rw";
+    fn create_sparse(@ptr path: [u8], size: u64) -> u64 = "disk_create_sparse";
     fn read(handle: u64, offset: u64, @ptr mut dst: [u8], len: u64) -> i32 = "disk_read";
+    fn write(handle: u64, offset: u64, @ptr src: [u8], len: u64) -> i32 = "disk_write";
+    fn flush(handle: u64) -> i32 = "disk_flush";
     fn close(handle: u64) = "disk_close";
+}
+
+priv fn c_path(path: str) -> Vec<u8> {
+    let pb = std.bytes.of_str(path)
+    let cpath = Vec.with_capacity<u8>(pb.len() + 1)
+    for i in 0..pb.len() { cpath.push(pb[i]) }
+    cpath.push(0)
+    cpath
 }
 
 /// Multi-GB read-only file-backed virtual disk with a 4 KiB Copy-on-Write (CoW)
@@ -17,6 +29,67 @@ pub struct FileCowDisk {
     pub read_sectors: u64 = 0
     pub write_sectors: u64 = 0
     pub label: str = ""
+    /// Write-through persistent disk: guest writes go straight to the host file
+    /// (no in-RAM CoW overlay), so state survives across boots.
+    pub writable: bool = false
+}
+
+/// Open an existing host file read-write as a persistent disk.
+pub fn FileCowDisk.open_rw(path: str, label: str) -> FileCowDisk needs { DiskSys } fails { arch.VmmError } {
+    let cpath = c_path(path)
+    let sz: u64 = 0
+    let h = DiskSys.open_rw(cpath.view_of(), mut sz)
+    if h == 0 {
+        fail arch.VmmError.new("failed to open persistent disk: ${path}")
+    }
+    FileCowDisk {
+        handle: h
+        size_bytes: sz
+        dirty_blocks: Map.new()
+        label: label.clone()
+        writable: true
+    }
+}
+
+/// Create (truncate) a sparse host file of `size_bytes` and open it write-through.
+pub fn FileCowDisk.create_sparse(path: str, size_bytes: u64, label: str) -> FileCowDisk needs { DiskSys } fails { arch.VmmError } {
+    let cpath = c_path(path)
+    let h = DiskSys.create_sparse(cpath.view_of(), size_bytes)
+    if h == 0 {
+        fail arch.VmmError.new("failed to create sparse disk: ${path}")
+    }
+    FileCowDisk {
+        handle: h
+        size_bytes
+        dirty_blocks: Map.new()
+        label: label.clone()
+        writable: true
+    }
+}
+
+/// Persist every in-RAM overlay block into the backing file and drop the overlay.
+/// Used after formatting a fresh ext4 image into a newly created sparse file.
+pub fn FileCowDisk.commit_overlay(mut d: FileCowDisk) -> u64 needs { DiskSys } {
+    if !d.writable || d.handle == 0 { return 0 }
+    let keys = d.dirty_blocks.keys_view()
+    let blks: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() { blks.push(keys[i]) }
+    let n: u64 = 0
+    for blk in blks {
+        if d.dirty_blocks.get_view(blk) is .Some(db) {
+            let _ = DiskSys.write(d.handle, blk * d.block_size, db.view_of(), db.len())
+            n += 1
+        }
+    }
+    d.dirty_blocks = Map.new()
+    let _ = DiskSys.flush(d.handle)
+    n
+}
+
+pub fn FileCowDisk.sync(d: FileCowDisk) needs { DiskSys } {
+    if d.writable && d.handle != 0 {
+        let _ = DiskSys.flush(d.handle)
+    }
 }
 
 pub fn FileCowDisk.empty(size_bytes: u64, label: str) -> FileCowDisk {
@@ -29,10 +102,7 @@ pub fn FileCowDisk.empty(size_bytes: u64, label: str) -> FileCowDisk {
 }
 
 pub fn FileCowDisk.open(path: str, label: str) -> FileCowDisk needs { DiskSys } fails { arch.VmmError } {
-    let pb = std.bytes.of_str(path)
-    let cpath = Vec.with_capacity<u8>(pb.len() + 1)
-    for i in 0..pb.len() { cpath.push(pb[i]) }
-    cpath.push(0)
+    let cpath = c_path(path)
     let sz: u64 = 0
     let h = DiskSys.open_ro(cpath.view_of(), mut sz)
     if h == 0 {
@@ -85,6 +155,12 @@ pub fn FileCowDisk.write_range(mut d: FileCowDisk, offset: u64, data: [u8]) need
     let len = data.len()
     if len == 0 || d.block_size == 0 { return }
     d.write_sectors += (len + 511) / 512
+
+    // Persistent write-through fast path: one positioned WriteFile, zero copies
+    if d.writable && d.handle != 0 && d.dirty_blocks.len() == 0 {
+        let _ = DiskSys.write(d.handle, offset, data, len)
+        return
+    }
 
     let bs = d.block_size
     let end = offset + len

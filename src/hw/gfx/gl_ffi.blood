@@ -21,6 +21,8 @@ pub extern service GlSys {
     ) -> i32 = "gl_shim_update_color_buffer";
     fn read_color_buffer(cb_id: u32, @ptr mut dst_rgba: [u8], dst_len: u32) -> i32 = "gl_shim_read_color_buffer";
     fn compose(@ptr buf: [u8], len: u32) -> i32 = "gl_shim_compose";
+    fn attach_window(hwnd: u64) = "gl_shim_attach_window";
+    fn present_cb(cb_id: u32) -> i32 = "gl_shim_present_cb";
     fn exec_packet(
         ctx_id: u32, op: u32,
         @ptr args: [u8], args_len: u32,

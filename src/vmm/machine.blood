@@ -25,6 +25,7 @@ pub struct BootRunStats {
     pub as_pings: u64 = 0
     pub gles_ops: u64 = 0
     pub gles_fb_posts: u64 = 0
+    pub gles_direct_presents: u64 = 0
     pub gles_unknown_ops: u64 = 0
     pub gles_first_unknown: u32 = 0
     pub gles_recent_ops: str = ""
@@ -132,6 +133,7 @@ priv fn run_vcpu_loop(
 ) -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio } {
     let stats = BootRunStats { serial_text: "" }
     let start_ms = WhpxSys.monotonic_ms()
+    let last_poll_ms: u64 = start_ms
     let last_presented_flush: u64 = 0
     if win_handle != 0 {
         display.WinDispSys.present(win_handle, bus.fb.pixels.view_of(), bus.fb.width, bus.fb.height)
@@ -147,13 +149,12 @@ priv fn run_vcpu_loop(
             stats.stop_reason = "max_exits"
             break
         }
-        if (stats.total_exits % 256) == 0 {
-            if timeout_ms > 0 {
-                let elapsed = WhpxSys.monotonic_ms() - start_ms
-                if elapsed >= timeout_ms {
-                    stats.stop_reason = "timeout"
-                    break
-                }
+        let now_ms = WhpxSys.monotonic_ms()
+        if stats.total_exits == 0 || (now_ms - last_poll_ms) >= 10 {
+            last_poll_ms = now_ms
+            if timeout_ms > 0 && (now_ms - start_ms) >= timeout_ms {
+                stats.stop_reason = "timeout"
+                break
             }
             if win_handle != 0 {
                 if !pump_window_events(win_handle, part, mut mem, mut bus) {
@@ -164,7 +165,7 @@ priv fn run_vcpu_loop(
             if bus.pci_vsock.adb_tcp_listen != 0 {
                 bus.poll_adb_bridge(mut mem, part)
             }
-        } else if (stats.total_exits % 64) == 0 && bus.pci_vsock.adb_tcp_client != 0 {
+        } else if bus.pci_vsock.adb_tcp_client != 0 && (stats.total_exits % 16) == 0 {
             bus.poll_adb_bridge(mut mem, part)
         }
 
@@ -230,16 +231,16 @@ priv fn run_vcpu_loop(
                 bus.mmio_write(gpa, size, value)
                 if gpa >= 0xD000_5000 && gpa < 0xD000_7000 {
                     bus.service_goldfish_pipe(mut mem, part)
-                    let cur_frames = bus.pci_gpu.flush_count + bus.gles.fb_posts
-                    if win_handle != 0 && cur_frames != last_presented_flush {
-                        last_presented_flush = cur_frames
+                    let cur_fb_frames = bus.pci_gpu.flush_count + (bus.gles.fb_posts - bus.gles.direct_presents)
+                    if win_handle != 0 && bus.gles.direct_presents == 0 && cur_fb_frames != last_presented_flush {
+                        last_presented_flush = cur_fb_frames
                         display.WinDispSys.present(win_handle, bus.fb.pixels.view_of(), bus.fb.width, bus.fb.height)
                     }
                 } else if gpa >= 0xD000_8000 && gpa < 0xD001_4000 {
                     bus.service_virtio_modern(mut mem, part)
-                    let cur_frames = bus.pci_gpu.flush_count + bus.gles.fb_posts
-                    if win_handle != 0 && cur_frames != last_presented_flush {
-                        last_presented_flush = cur_frames
+                    let cur_fb_frames = bus.pci_gpu.flush_count + (bus.gles.fb_posts - bus.gles.direct_presents)
+                    if win_handle != 0 && bus.gles.direct_presents == 0 && cur_fb_frames != last_presented_flush {
+                        last_presented_flush = cur_fb_frames
                         display.WinDispSys.present(win_handle, bus.fb.pixels.view_of(), bus.fb.width, bus.fb.height)
                     }
                 } else if gpa >= hw.AS_BAR0_BASE && gpa < hw.AS_BAR0_BASE + hw.AS_BAR0_SIZE {
@@ -324,6 +325,7 @@ priv fn run_vcpu_loop(
     stats.as_pings = bus.addr_space.ping_count
     stats.gles_ops = bus.gles.ops_handled
     stats.gles_fb_posts = bus.gles.fb_posts
+    stats.gles_direct_presents = bus.gles.direct_presents
     stats.gles_unknown_ops = bus.gles.unknown_ops
     stats.gles_first_unknown = bus.gles.first_unknown_op
     let ops_txt = ""
@@ -414,6 +416,62 @@ priv fn open_or_format_userdata(image_dir: str) -> img.FileCowDisk needs { img.D
     img.format_ext4_cow_disk(2048, "android-userdata")
 }
 
+priv fn has_ext4_magic(mut d: img.FileCowDisk) -> bool needs { img.DiskSys } {
+    if d.handle == 0 || d.size_bytes < 16 * 1024 * 1024 { return false }
+    let m = d.read_range(1080, 2)
+    m.len() == 2 && m[0] == 0x53 && m[1] == 0xEF
+}
+
+/// Persistent `/data`: a 2 GiB NTFS-sparse ext4 file in `state_dir`, formatted once by
+/// the pure-Blood ext4 writer and written through on every guest write. Warm boots skip
+/// first-boot dexopt and keep installed apps.
+priv fn open_persistent_userdata(state_dir: str) -> img.FileCowDisk needs { img.DiskSys, std.sys.Fs, std.sys.Stdio } {
+    let p = std.path.join(state_dir, "userdata-2g.img")
+    if (std.sys.Fs.exists(p) ?? false) {
+        let d = img.FileCowDisk.open_rw(p, "android-userdata") catch {
+            arch.VmmError { .. } => img.FileCowDisk.empty(0, "android-userdata")
+        }
+        // After first boot Android re-formats /data under dm-default-key metadata
+        // encryption, so the raw superblock is ciphertext: trust any sized image.
+        if d.handle != 0 && d.size_bytes >= 256 * 1024 * 1024 {
+            std.sys.Stdio.eprintln("[blood-emu] /data: warm boot from ${p}")
+            return d
+        }
+        d.close()
+    }
+    let fresh = img.format_ext4_cow_disk(2048, "android-userdata")
+    let d = img.FileCowDisk.create_sparse(p, fresh.size_bytes, "android-userdata") catch {
+        arch.VmmError { .. } => {
+            std.sys.Stdio.eprintln("[blood-emu] /data: cannot create ${p}; using volatile RAM disk")
+            return fresh
+        }
+    }
+    d.dirty_blocks = move fresh.dirty_blocks
+    let n = d.commit_overlay()
+    std.sys.Stdio.eprintln("[blood-emu] /data: formatted fresh sparse ext4 (${n} blocks) at ${p}")
+    d
+}
+
+/// Persistent `/metadata` (holds the metadata-encryption key for `/data`): a writable
+/// copy of `encryptionkey.img` kept next to the persistent userdata.
+priv fn open_persistent_metadata(image_dir: str, state_dir: str) -> img.FileCowDisk needs { img.DiskSys, std.sys.Fs } {
+    let p = std.path.join(state_dir, "metadata.img")
+    if !(std.sys.Fs.exists(p) ?? false) {
+        let src = std.path.join(image_dir, "encryptionkey.img")
+        let bytes = std.sys.Fs.read(src) catch { std.sys.IoError { .. } => [] }
+        if bytes.is_empty() {
+            return open_or_empty(image_dir, "encryptionkey.img", "android-metadata")
+        }
+        let ok = (try std.sys.Fs.write(p, bytes)).is_ok()
+        if !ok {
+            return open_or_empty(image_dir, "encryptionkey.img", "android-metadata")
+        }
+    }
+    img.FileCowDisk.open_rw(p, "android-metadata") catch {
+        arch.VmmError { .. } => open_or_empty(image_dir, "encryptionkey.img", "android-metadata")
+    }
+}
+
 /// Boot real Android 14 `kernel-ranchu` + `ramdisk.img` with file-backed `system.img`,
 /// `vendor.img`, `userdata.img` (or pure-Blood formatted 2 GiB ext4 CoW disk when stubbed),
 /// and `encryptionkey.img` attached via VirtIO-PCI Legacy I/O (`00:01.0`..`00:06.0`),
@@ -425,10 +483,15 @@ pub fn boot_android_kernel(
     extra_cmdline: str,
     dump_fb_path: str,
     show_window: bool,
-    adb_port: u16
+    adb_port: u16,
+    state_dir: str,
+    verbose: bool
 ) -> BootRunStats needs { WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
     if WhpxSys.is_present() == 0 {
         fail arch.VmmError.new("WHPX hypervisor is not present on this host")
+    }
+    if ram_mb > 3072 {
+        fail arch.VmmError.new("ram_mb=${ram_mb} exceeds 3072 MiB PCI MMIO hole at 0xD0000000; use --ram-mb 2048")
     }
     let kpath = std.path.join(image_dir, "kernel-ranchu")
     let kernel = std.sys.Fs.read(kpath) catch {
@@ -466,8 +529,9 @@ pub fn boot_android_kernel(
     // Open Android disk images read-only with 4 KiB CoW overlays (zero full-file RAM load)
     let vda = open_or_empty(image_dir, "system.img", "android-system")
     let vdb = open_or_empty(image_dir, "vendor.img", "android-vendor")
-    let vdc = open_or_format_userdata(image_dir)
-    let vdd = open_or_empty(image_dir, "encryptionkey.img", "android-metadata")
+    let persistent = !state_dir.is_empty() && (try std.sys.Fs.make_dir_all(state_dir)).is_ok()
+    let vdc = if persistent { open_persistent_userdata(state_dir) } else { open_or_format_userdata(image_dir) }
+    let vdd = if persistent { open_persistent_metadata(image_dir, state_dir) } else { open_or_empty(image_dir, "encryptionkey.img", "android-metadata") }
 
     let vb_suffix = ""
     let vb_path = std.path.join(image_dir, "VerifiedBootParams.textproto")
@@ -479,7 +543,14 @@ pub fn boot_android_kernel(
         }
     }
 
-    let base_cmd = "console=ttyS0,115200 earlyprintk=serial,0x3f8,115200 keep_bootcon printk.devkmsg=on loglevel=7 nokaslr no_timer_check acpi=noirq kfence.sample_interval=0 lpj=1000000 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.console=ttyS0 androidboot.hardwareegl=emulation androidboot.opengles.version=196610 androidboot.qemu=1 androidboot.qemu.cpuvulkan.version=4202496 androidboot.qemu.vsync=60 androidboot.logcat=*:W androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:06.0${vb_suffix}"
+    // Every byte on ttyS0 costs 2-3 PIO VM exits; quiet mode removes ~500k exits per boot.
+    let log_cmd = if verbose {
+        "console=ttyS0,115200 earlyprintk=serial,0x3f8,115200 keep_bootcon printk.devkmsg=on loglevel=7"
+    } else {
+        "console=ttyS0,115200 quiet loglevel=3 printk.devkmsg=off"
+    }
+    let logcat_lvl = if verbose { "*:W" } else { "*:S" }
+    let base_cmd = "${log_cmd} nokaslr no_timer_check acpi=noirq kfence.sample_interval=0 lpj=1000000 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.console=ttyS0 androidboot.hardwareegl=emulation androidboot.opengles.version=196610 androidboot.qemu=1 androidboot.qemu.cpuvulkan.version=4202496 androidboot.qemu.vsync=60 androidboot.logcat=${logcat_lvl} androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:06.0${vb_suffix}"
     let cmdline = if extra_cmdline.is_empty() { base_cmd } else { "${base_cmd} ${extra_cmdline}" }
 
     let mem = GuestMemory.from_host(ram.raw_ptr(), ram_size)
@@ -513,6 +584,14 @@ pub fn boot_android_kernel(
     defer if adb_listen != 0 { hw.NetSys.close(adb_listen) }
     bus.fb.draw_text(28, 36, "BLOOD-EMU ANDROID 14", 0xFF3D_DC84, 2)
     bus.fb.draw_text(28, 64, "WAITING FOR VIRTIO-GPU", 0xFFE6_EDF3, 2)
+    if win_handle != 0 {
+        // Guest colour buffers go straight to the window (GPU blit + SwapBuffers)
+        gfx.GlSys.attach_window(display.WinDispSys.hwnd(win_handle))
+        bus.gles.present_mode = gfx.PRESENT_DIRECT_WINDOW
+    } else if dump_fb_path.is_empty() {
+        // Headless (ADB-only): nobody looks at frames, skip readback entirely
+        bus.gles.present_mode = gfx.PRESENT_NONE
+    }
     let max_exits: u64 = if timeout_ms == 0 { 0 } else { 50_000_000 }
     let stats = run_vcpu_loop(part.raw(), mut mem, mut bus, max_exits, timeout_ms, true, false, win_handle)
     if bus.pci_vsock.adb_tcp_client != 0 {
@@ -520,6 +599,9 @@ pub fn boot_android_kernel(
         bus.pci_vsock.adb_tcp_client = 0
     }
     if !dump_fb_path.is_empty() {
+        if bus.gles.present_mode != gfx.PRESENT_READBACK {
+            bus.gles.readback_display(mut bus.fb)
+        }
         bus.fb.write_ppm(dump_fb_path) catch { std.sys.IoError { .. } => () }
     }
     stats

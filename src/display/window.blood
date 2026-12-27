@@ -20,6 +20,7 @@ pub const EVT_KEY_UP: u32 = 6
 /// Foreign interface to `c/win_display.c`.
 pub extern service WinDispSys {
     fn open(@ptr title: [u8], width: u32, height: u32) -> u64 = "win_disp_open";
+    fn hwnd(handle: u64) -> u64 = "win_disp_hwnd";
     fn present(handle: u64, @ptr pixels: [u32], width: u32, height: u32) = "win_disp_present";
     fn poll_event(handle: u64, mut out_evt: WinDispEventRaw) -> i32 = "win_disp_poll_event";
     fn is_open(handle: u64) -> i32 = "win_disp_is_open";

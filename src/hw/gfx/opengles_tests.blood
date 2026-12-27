@@ -157,3 +157,49 @@ test "GoldfishGlesHost handles renderControl display and compose opcodes" {
     assert read_u32(rep.view_of(), 20) == 0  // rcCompose
     assert host.display0_cb == 7
 }
+
+test "feed_gles_bytes parses packets split across feeds via rx_pos cursor" {
+    let host = GoldfishGlesHost.new(8, 8)
+    let fb = display.Framebuffer.new(8, 8, 0)
+    host.open_gles_stream(300)
+    let s: Vec<u8> = []
+    append_u32(mut s, 0) // clientFlags
+    append_u32(mut s, OP_RC_GET_RENDERER_VERSION); append_u32(mut s, 8)
+    append_u32(mut s, OP_RC_GET_FB_PARAM); append_u32(mut s, 12); append_u32(mut s, 1)
+    // Feed one byte short of the full stream, then the last byte
+    let a = host.feed_gles_bytes(300, s[0..s.len() - 1], mut fb)
+    assert a.len() == 4
+    assert read_u32(a.view_of(), 0) == 1
+    assert host.streams[0].rx_pos > 0 || host.streams[0].rx_buf.len() == 11
+    let b = host.feed_gles_bytes(300, s[s.len() - 1..s.len()], mut fb)
+    assert b.len() == 4
+    assert read_u32(b.view_of(), 0) == 8
+    // Fully drained: buffer compacted to empty, cursor reset
+    assert host.streams[0].rx_buf.len() == 0
+    assert host.streams[0].rx_pos == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn feed_void_packets_no_alloc(mut host: GoldfishGlesHost, pkt: [u8], mut fb: display.Framebuffer) -> u64 {
+    let r = host.feed_gles_bytes(400, pkt, mut fb)
+    r.len()
+}
+
+test "steady-state void renderControl packets dispatch with zero heap allocations" {
+    let host = GoldfishGlesHost.new(8, 8)
+    let fb = display.Framebuffer.new(8, 8, 0)
+    host.open_gles_stream(400)
+    let hello: Vec<u8> = []
+    append_u32(mut hello, 0) // clientFlags
+    let _ = host.feed_gles_bytes(400, hello.view_of(), mut fb)
+    // rcFBPost(cb=0): void, no reply, touches nothing
+    let pkt: Vec<u8> = []
+    append_u32(mut pkt, OP_RC_FB_POST); append_u32(mut pkt, 12); append_u32(mut pkt, 0)
+    // Warm up (rx_buf reaches steady capacity), then measure
+    for _i in 0..4u64 {
+        let _ = host.feed_gles_bytes(400, pkt.view_of(), mut fb)
+    }
+    for _i in 0..64u64 {
+        assert feed_void_packets_no_alloc(mut host, pkt.view_of(), mut fb) == 0
+    }
+}

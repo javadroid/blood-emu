@@ -103,6 +103,9 @@ pub fn IoBus.new_with_disks(
 }
 
 pub fn IoBus.close_disks(mut bus: IoBus) needs { img.DiskSys } {
+    // Persistent (write-through) disks: flush host file buffers before closing
+    bus.pci_blk2.disk.sync()
+    bus.pci_blk3.disk.sync()
     bus.pci_blk0.disk.close()
     bus.pci_blk1.disk.close()
     bus.pci_blk2.disk.close()
@@ -275,6 +278,17 @@ pub fn IoBus.poll_adb_bridge(
                 }
             }
         }
+    } else if bus.pci_vsock.adb_tcp_listen != 0 && bus.pci_vsock.adb_tcp_client != 0 && !bus.pci_vsock.adb_connected {
+        let next_client = NetSys.accept_nb(bus.pci_vsock.adb_tcp_listen)
+        if next_client != 0 {
+            NetSys.close(bus.pci_vsock.adb_tcp_client)
+            bus.pci_vsock.disconnect_guest_adb()
+            bus.pci_vsock.adb_tcp_client = next_client
+            bus.pci_vsock.connect_guest_adb()
+            if bus.pci_vsock.flush_rx_host(mut mem) {
+                inject_gsi(mut bus, part, bus.pci_vsock.irq_gsi)
+            }
+        }
     }
     if bus.pci_vsock.adb_tcp_client != 0 {
         // Guest -> Host TCP
@@ -282,7 +296,16 @@ pub fn IoBus.poll_adb_bridge(
             let chunk = bus.pci_vsock.adb_tx_queue[0].clone()
             let _ = bus.pci_vsock.adb_tx_queue.remove(0) catch { std.NotFound { .. } => break }
             if chunk.len() > 0 {
-                let _ = NetSys.send_nb(bus.pci_vsock.adb_tcp_client, chunk.view_of(), chunk.len().to_u32())
+                let sent = NetSys.send_nb(bus.pci_vsock.adb_tcp_client, chunk.view_of(), chunk.len().to_u32())
+                if sent < 0 {
+                    NetSys.close(bus.pci_vsock.adb_tcp_client)
+                    bus.pci_vsock.adb_tcp_client = 0
+                    bus.pci_vsock.disconnect_guest_adb()
+                    if bus.pci_vsock.flush_rx_host(mut mem) {
+                        inject_gsi(mut bus, part, bus.pci_vsock.irq_gsi)
+                    }
+                    return
+                }
             }
         }
         // Check if guest closed the adb-vsock connection via RST/SHUTDOWN

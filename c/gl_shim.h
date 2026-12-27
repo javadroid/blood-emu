@@ -27,6 +27,10 @@ int32_t gl_shim_update_color_buffer(
 int32_t gl_shim_read_color_buffer(uint32_t cb_id, uint8_t* dst_rgba, uint32_t dst_len);
 int32_t gl_shim_compose(const uint8_t* buf, uint32_t len);
 
+/* Direct presentation onto a Win32 window (HWND); see gl_shim.c. */
+void    gl_shim_attach_window(uint64_t hwnd);
+int32_t gl_shim_present_cb(uint32_t cb_id);
+
 /* Execute a single Goldfish GLESv2/v3 emugen packet.
  * Returns reply byte length (>= 0), or -1 if opcode is unhandled. */
 int32_t gl_shim_exec_packet(

@@ -114,8 +114,9 @@ uint64_t win_disp_open(const char* title, uint32_t width, uint32_t height) {
         wc.lpfnWndProc = disp_wndproc;
         wc.hInstance = hinst;
         wc.lpszClassName = cls_name;
+        wc.style = CS_OWNDC; /* stable DC for the direct WGL swapchain */
         wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.hbrBackground = NULL; /* no GDI erase flicker under GL */
         RegisterClassA(&wc);
         g_cls_registered = 1;
     }
@@ -152,6 +153,11 @@ uint64_t win_disp_open(const char* title, uint32_t width, uint32_t height) {
     ShowWindow(st->hwnd, SW_SHOW);
     UpdateWindow(st->hwnd);
     return (uint64_t)(uintptr_t)st;
+}
+
+uint64_t win_disp_hwnd(uint64_t handle) {
+    WinDispState* st = (WinDispState*)(uintptr_t)handle;
+    return (st && st->hwnd) ? (uint64_t)(uintptr_t)st->hwnd : 0;
 }
 
 void win_disp_present(uint64_t handle, const uint32_t* pixels, uint32_t width, uint32_t height) {

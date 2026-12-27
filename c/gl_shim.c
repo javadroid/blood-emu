@@ -1045,6 +1045,129 @@ int32_t gl_shim_read_color_buffer(uint32_t cb_id, uint8_t* dst_rgba, uint32_t ds
     return -1;
 }
 
+/* ---- Direct window presentation (zero glReadPixels, zero CPU pixel loop) ---- */
+typedef BOOL (WINAPI *PFN_wglSwapIntervalEXT)(int);
+static HWND g_present_hwnd = NULL;
+static HDC g_present_hdc = NULL;
+static int g_present_ready = 0;   /* 1 = GL swapchain on window, -1 = GL unusable -> GDI */
+static uint8_t* g_present_bgra = NULL;
+static size_t g_present_bgra_cap = 0;
+
+void gl_shim_attach_window(uint64_t hwnd) {
+    g_present_hwnd = (HWND)(uintptr_t)hwnd;
+    g_present_hdc = NULL;
+    g_present_ready = 0;
+}
+
+static int setup_present_gl(void) {
+    if (g_present_ready != 0) return g_present_ready;
+    g_present_ready = -1;
+    if (!g_use_hw || !g_hrc || !g_present_hwnd) return -1;
+    HDC hdc = GetDC(g_present_hwnd);
+    if (!hdc) return -1;
+    /* Window must carry the same pixel format as the shared context's DC. */
+    int pf_master = GetPixelFormat(g_hdc);
+    PIXELFORMATDESCRIPTOR pfd;
+    memset(&pfd, 0, sizeof(pfd));
+    DescribePixelFormat(g_hdc, pf_master, sizeof(pfd), &pfd);
+    int cur = GetPixelFormat(hdc);
+    if (cur == 0) {
+        if (!SetPixelFormat(hdc, pf_master, &pfd)) { ReleaseDC(g_present_hwnd, hdc); return -1; }
+    } else if (cur != pf_master) {
+        ReleaseDC(g_present_hwnd, hdc);
+        return -1;
+    }
+    HGLRC prev = wglGetCurrentContext();
+    HDC prev_dc = wglGetCurrentDC();
+    if (!wglMakeCurrent(hdc, g_hrc)) {
+        ReleaseDC(g_present_hwnd, hdc);
+        return -1;
+    }
+    /* Never block the vCPU thread on vblank. */
+    PFN_wglSwapIntervalEXT swap_iv = (PFN_wglSwapIntervalEXT)wglGetProcAddress("wglSwapIntervalEXT");
+    if (swap_iv) swap_iv(0);
+    if (prev) wglMakeCurrent(prev_dc ? prev_dc : g_hdc, prev);
+    g_present_hdc = hdc;   /* window class is CS_OWNDC: DC stays valid */
+    g_present_ready = 1;
+    return 1;
+}
+
+static int32_t present_cpu_gdi(CbEntry* cb) {
+    if (!cb->cpu_rgba || !g_present_hwnd) return -1;
+    size_t px = (size_t)cb->w * (size_t)cb->h;
+    if (g_present_bgra_cap < px * 4) {
+        free(g_present_bgra);
+        g_present_bgra = (uint8_t*)malloc(px * 4);
+        g_present_bgra_cap = g_present_bgra ? px * 4 : 0;
+        if (!g_present_bgra) return -1;
+    }
+    const uint32_t* s = (const uint32_t*)cb->cpu_rgba;
+    uint32_t* d = (uint32_t*)g_present_bgra;
+    for (size_t i = 0; i < px; ++i) {
+        uint32_t v = s[i]; /* memory RGBA -> little-endian 0xAABBGGRR */
+        d[i] = 0xFF000000u | ((v & 0xFFu) << 16) | (v & 0xFF00u) | ((v >> 16) & 0xFFu);
+    }
+    HDC hdc = GetDC(g_present_hwnd);
+    if (!hdc) return -1;
+    RECT rc;
+    GetClientRect(g_present_hwnd, &rc);
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = (LONG)cb->w;
+    bmi.bmiHeader.biHeight = -((LONG)cb->h);
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    SetStretchBltMode(hdc, COLORONCOLOR);
+    StretchDIBits(hdc, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+                  0, 0, (int)cb->w, (int)cb->h, g_present_bgra, &bmi, DIB_RGB_COLORS, SRCCOPY);
+    ReleaseDC(g_present_hwnd, hdc);
+    return 1;
+}
+
+/* Present colour buffer `cb_id` straight onto the attached window.
+ * HW: glBlitFramebuffer(cb->fbo -> window back buffer, vertical flip) + SwapBuffers.
+ * CPU: one tight RGBA->BGRA pass + StretchDIBits.
+ * Returns 1 when presented, <= 0 when the caller must fall back to readback. */
+int32_t gl_shim_present_cb(uint32_t cb_id) {
+    if (!g_present_hwnd || !IsWindow(g_present_hwnd)) return 0;
+    CbEntry* cb = find_cb(cb_id);
+    if (!cb) return -1;
+    if (!g_use_hw || !cb->fbo || !p_glBlitFramebuffer) return present_cpu_gdi(cb);
+    if (setup_present_gl() != 1) return present_cpu_gdi(cb);
+
+    RECT rc;
+    GetClientRect(g_present_hwnd, &rc);
+    GLint dw = (GLint)(rc.right - rc.left);
+    GLint dh = (GLint)(rc.bottom - rc.top);
+    if (dw <= 0 || dh <= 0) return 1; /* minimised */
+
+    HGLRC prev = wglGetCurrentContext();
+    HDC prev_dc = wglGetCurrentDC();
+    if (!wglMakeCurrent(g_present_hdc, g_hrc)) return present_cpu_gdi(cb);
+    GLint prev_read = 0, prev_draw = 0;
+    glGetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &prev_read);
+    glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &prev_draw);
+    GLboolean sc = glIsEnabled(GL_SCISSOR_TEST);
+    if (sc) glDisable(GL_SCISSOR_TEST);
+
+    p_glBindFramebuffer(GL_READ_FRAMEBUFFER, cb->fbo);
+    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    /* Colour buffers hold Android's top row at GL y=0, so flip on the way out. */
+    p_glBlitFramebuffer(0, 0, (GLint)cb->w, (GLint)cb->h,
+                        0, dh, dw, 0,
+                        GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    SwapBuffers(g_present_hdc);
+
+    if (sc) glEnable(GL_SCISSOR_TEST);
+    p_glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
+    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw);
+    if (prev) wglMakeCurrent(prev_dc ? prev_dc : g_hdc, prev);
+    else wglMakeCurrent(g_hdc, g_hrc);
+    return 1;
+}
+
 /* Internal GLES2/3 shader program for rcCompose layer blitting */
 static GLuint g_compose_prog = 0;
 static GLuint g_compose_vao = 0;
@@ -2549,5 +2672,7 @@ int32_t gl_shim_bind_cb_renderbuffer(uint32_t ctx_id, uint32_t cb_id) { (void)ct
 int32_t gl_shim_update_color_buffer(uint32_t cb_id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t fmt, uint32_t typ, const uint8_t* p, uint32_t l) { (void)cb_id;(void)x;(void)y;(void)w;(void)h;(void)fmt;(void)typ;(void)p;(void)l; return -1; }
 int32_t gl_shim_read_color_buffer(uint32_t cb_id, uint8_t* d, uint32_t l) { (void)cb_id;(void)d;(void)l; return -1; }
 int32_t gl_shim_compose(const uint8_t* b, uint32_t l) { (void)b;(void)l; return -1; }
+void    gl_shim_attach_window(uint64_t hwnd) { (void)hwnd; }
+int32_t gl_shim_present_cb(uint32_t cb_id) { (void)cb_id; return 0; }
 int32_t gl_shim_exec_packet(uint32_t c, uint32_t op, const uint8_t* a, uint32_t al, uint8_t* o, uint32_t oc) { (void)c;(void)op;(void)a;(void)al;(void)o;(void)oc; return -1; }
 #endif

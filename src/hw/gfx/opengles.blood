@@ -92,7 +92,17 @@ pub struct GlesStreamState {
     pub ctx_id: u32 = 0
     pub got_flags: bool = false
     pub rx_buf: Vec<u8> = []
+    /// Read cursor into `rx_buf`: packets are parsed in place (zero copies) and the
+    /// buffer is only compacted once fully drained or when the dead prefix grows large.
+    pub rx_pos: u64 = 0
 }
+
+/// How `rcFBPost` / `rcSetDisplayColorBuffer` reach the user.
+pub const PRESENT_READBACK: u32 = 0
+pub const PRESENT_DIRECT_WINDOW: u32 = 1
+pub const PRESENT_NONE: u32 = 2
+
+pub const GLES_REPLY_CAP: u64 = 65536
 
 /// Pure-Blood Goldfish `pipe:GLProcessPipe` + `pipe:opengles` `renderControl` host decoder.
 pub struct GoldfishGlesHost {
@@ -114,6 +124,10 @@ pub struct GoldfishGlesHost {
     pub gl_hw_mode: i32 = -1
     pub display0_cb: u32 = 0
     pub next_display_id: u32 = 1
+    /// Reused 64 KiB scratch for GL replies (allocated once, never per opcode).
+    pub reply_buf: Vec<u8> = []
+    pub present_mode: u32 = 0
+    pub direct_presents: u64 = 0
 }
 
 pub fn GoldfishGlesHost.new(fb_width: u32, fb_height: u32) -> GoldfishGlesHost {
@@ -599,35 +613,40 @@ pub fn GoldfishGlesHost.feed_gles_bytes(
     for i in 0..data.len() {
         host.streams[sidx].rx_buf.push(data[i])
     }
+    let rx = std.mem.take(mut host.streams[sidx].rx_buf)
+    let pos = host.streams[sidx].rx_pos
     // Strip initial 4-byte clientFlags (sent once per pipe:opengles stream, no reply)
     if !host.streams[sidx].got_flags {
-        if host.streams[sidx].rx_buf.len() < 4 { return [] }
-        for _k in 0..4u64 {
-            let _ = host.streams[sidx].rx_buf.remove(0) catch { std.NotFound { .. } => break }
+        if rx.len() - pos < 4 {
+            host.streams[sidx].rx_buf = move rx
+            return []
         }
+        pos += 4
         host.streams[sidx].got_flags = true
     }
 
     let out: Vec<u8> = []
     loop {
-        let blen = host.streams[sidx].rx_buf.len()
-        if blen < 8 { break }
-        let op = rd_u32(host.streams[sidx].rx_buf.view_of(), 0)
-        let pkt_len = rd_u32(host.streams[sidx].rx_buf.view_of(), 4).to_u64()
-        if pkt_len < 8 || blen < pkt_len { break }
+        let avail = rx.len() - pos
+        if avail < 8 { break }
+        let op = rd_u32(rx.view_of(), pos)
+        let pkt_len = rd_u32(rx.view_of(), pos + 4).to_u64()
+        if pkt_len < 8 || avail < pkt_len { break }
+        dispatch_rc_packet(mut host, op, rx[pos + 8..pos + pkt_len], mut fb, mut out)
+        pos += pkt_len
+    }
 
-        let args = Vec.with_capacity<u8>(pkt_len - 8)
-        for i in 8..pkt_len {
-            args.push(host.streams[sidx].rx_buf[i])
-        }
-        // Consume pkt_len bytes from front of rx_buf
-        let rem = Vec.with_capacity<u8>(blen - pkt_len)
-        for i in pkt_len..blen {
-            rem.push(host.streams[sidx].rx_buf[i])
-        }
-        host.streams[sidx].rx_buf = rem
-
-        dispatch_rc_packet(mut host, op, args.view_of(), mut fb, mut out)
+    if pos == rx.len() {
+        rx.clear()
+        pos = 0
+    } else if pos >= 65536 {
+        let tail = rx.slice(pos, rx.len())
+        rx = move tail
+        pos = 0
+    }
+    if host.streams.len() > sidx {
+        host.streams[sidx].rx_buf = move rx
+        host.streams[sidx].rx_pos = pos
     }
     out
 }
@@ -650,6 +669,28 @@ priv fn blit_rgba_to_fb(rgba: [u8], w: u32, h: u32, mut fb: display.Framebuffer)
 
 priv fn post_cb_to_fb_host(mut host: GoldfishGlesHost, cb_id: u32, mut fb: display.Framebuffer) needs { GlSys } {
     if cb_id == 0 { return }
+    host.display0_cb = cb_id
+    if host.present_mode == PRESENT_NONE {
+        host.fb_posts += 1
+        return
+    }
+    if host.present_mode == PRESENT_DIRECT_WINDOW && GlSys.present_cb(cb_id) > 0 {
+        host.fb_posts += 1
+        host.direct_presents += 1
+        return
+    }
+    readback_cb_to_fb(mut host, cb_id, mut fb)
+}
+
+/// Pull the last displayed colour buffer into `fb` (for `--dump-fb` after direct presentation).
+pub fn GoldfishGlesHost.readback_display(mut host: GoldfishGlesHost, mut fb: display.Framebuffer) needs { GlSys } {
+    let cb_id = host.display0_cb
+    if cb_id != 0 && host.gl_hw_mode >= 0 {
+        readback_cb_to_fb(mut host, cb_id, mut fb)
+    }
+}
+
+priv fn readback_cb_to_fb(mut host: GoldfishGlesHost, cb_id: u32, mut fb: display.Framebuffer) needs { GlSys } {
     if host.color_buffers.remove(cb_id) is .Some(cb) {
         let need = cb.width.to_u64() * cb.height.to_u64() * 4
         if cb.pixels.len() >= need && need > 0 {
@@ -695,12 +736,14 @@ priv fn dispatch_rc_packet_host(
     // Route GLESv2 / GLESv3 opcodes (2048..9999) straight to GlSys (WGL ES 3.0 or CPU fallback)
     if op >= 2048 && op < 10000 {
         record_op(mut host, op)
-        let reply_buf = Vec.filled<u8>(65536, 0)
+        if host.reply_buf.len() < GLES_REPLY_CAP {
+            host.reply_buf = Vec.filled(GLES_REPLY_CAP, 0)
+        }
         let s_ctx = host.streams[sidx].ctx_id
-        let rc = GlSys.exec_packet(s_ctx, op, args, args.len().to_u32(), mut reply_buf.slice_mut(0, 65536), 65536)
+        let rc = GlSys.exec_packet(s_ctx, op, args, args.len().to_u32(), mut host.reply_buf.slice_mut(0, GLES_REPLY_CAP), GLES_REPLY_CAP.to_u32())
         if rc >= 0 {
             let n = rc.to_u64()
-            for i in 0..n { out.push(reply_buf[i]) }
+            for i in 0..n { out.push(host.reply_buf[i]) }
             return
         }
         host.unknown_ops += 1
@@ -962,33 +1005,42 @@ pub fn GoldfishGlesHost.feed_gles_bytes_host(
     for i in 0..data.len() {
         host.streams[sidx].rx_buf.push(data[i])
     }
+    // Detach the stream buffer so packets can be dispatched as zero-copy views while
+    // `host` stays mutably borrowable.
+    let rx = std.mem.take(mut host.streams[sidx].rx_buf)
+    let pos = host.streams[sidx].rx_pos
     if !host.streams[sidx].got_flags {
-        if host.streams[sidx].rx_buf.len() < 4 { return [] }
-        for _k in 0..4u64 {
-            let _ = host.streams[sidx].rx_buf.remove(0) catch { std.NotFound { .. } => break }
+        if rx.len() - pos < 4 {
+            host.streams[sidx].rx_buf = move rx
+            return []
         }
+        pos += 4
         host.streams[sidx].got_flags = true
     }
 
     let out: Vec<u8> = []
     loop {
-        let blen = host.streams[sidx].rx_buf.len()
-        if blen < 8 { break }
-        let op = rd_u32(host.streams[sidx].rx_buf.view_of(), 0)
-        let pkt_len = rd_u32(host.streams[sidx].rx_buf.view_of(), 4).to_u64()
-        if pkt_len < 8 || blen < pkt_len { break }
+        let avail = rx.len() - pos
+        if avail < 8 { break }
+        let op = rd_u32(rx.view_of(), pos)
+        let pkt_len = rd_u32(rx.view_of(), pos + 4).to_u64()
+        if pkt_len < 8 || avail < pkt_len { break }
+        dispatch_rc_packet_host(mut host, sidx, op, rx[pos + 8..pos + pkt_len], mut fb, mut out)
+        pos += pkt_len
+    }
 
-        let args = Vec.with_capacity<u8>(pkt_len - 8)
-        for i in 8..pkt_len {
-            args.push(host.streams[sidx].rx_buf[i])
-        }
-        let rem = Vec.with_capacity<u8>(blen - pkt_len)
-        for i in pkt_len..blen {
-            rem.push(host.streams[sidx].rx_buf[i])
-        }
-        host.streams[sidx].rx_buf = rem
-
-        dispatch_rc_packet_host(mut host, sidx, op, args.view_of(), mut fb, mut out)
+    // Compact: drained -> reuse capacity; large dead prefix -> shift the tail down.
+    if pos == rx.len() {
+        rx.clear()
+        pos = 0
+    } else if pos >= 65536 {
+        let tail = rx.slice(pos, rx.len())
+        rx = move tail
+        pos = 0
+    }
+    if host.streams.len() > sidx {
+        host.streams[sidx].rx_buf = move rx
+        host.streams[sidx].rx_pos = pos
     }
     out
 }
