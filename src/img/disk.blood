@@ -9,6 +9,13 @@ pub shareable extern service DiskSys {
     fn write(handle: u64, offset: u64, @ptr src: [u8], len: u64) -> i32 = "disk_write";
     fn flush(handle: u64) -> i32 = "disk_flush";
     fn close(handle: u64) = "disk_close";
+    fn copy_sparse(@ptr src: [u8], @ptr dst: [u8]) -> i32 = "disk_copy_sparse";
+}
+
+pub fn copy_sparse_file(src: str, dst: str) -> bool needs { DiskSys } {
+    let cs = c_path(src)
+    let cd = c_path(dst)
+    DiskSys.copy_sparse(cs.view_of(), cd.view_of()) == 0
 }
 
 priv fn c_path(path: str) -> Vec<u8> {

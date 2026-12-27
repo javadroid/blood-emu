@@ -72,6 +72,9 @@ priv fn cmd_selftest() -> u8 needs { vmm.WhpxSys, display.WinDispSys, img.DiskSy
     println("  stop_reason  : ${stats.stop_reason}")
     println("  total_exits  : ${stats.total_exits} (io=${stats.io_exits}, mmio=${stats.mmio_exits})")
     println("  elapsed_ms   : ${stats.elapsed_ms}")
+    if stats.snapshot_restore_ms > 0 || stats.snapshot_save_ms > 0 {
+        println("  snapshot_ms  : restore=${stats.snapshot_restore_ms} save=${stats.snapshot_save_ms}")
+    }
     println("  serial_output: ${stats.serial_text.trim()}")
     if stats.serial_text.contains("HELLO FROM BLOOD WHPX") && stats.stop_reason == "halt" {
         println("SELFTEST: PASS")
@@ -260,6 +263,9 @@ priv fn cmd_boot_guest(args: [str]) -> u8 needs { vmm.WhpxSys, display.WinDispSy
     println("  stop_reason  : ${stats.stop_reason}")
     println("  total_exits  : ${stats.total_exits} (io=${stats.io_exits}, mmio=${stats.mmio_exits}, cpuid=${stats.cpuid_exits})")
     println("  elapsed_ms   : ${stats.elapsed_ms}")
+    if stats.snapshot_restore_ms > 0 || stats.snapshot_save_ms > 0 {
+        println("  snapshot_ms  : restore=${stats.snapshot_restore_ms} save=${stats.snapshot_save_ms}")
+    }
     if stats.serial_text.contains("BloodVMM") && stats.serial_text.contains("virt") && stats.serial_text.contains("BOOT OK") && stats.stop_reason == "halt" {
         println("BOOT-GUEST: PASS")
         return 0
@@ -348,6 +354,8 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { std.tasks.Tasks, vmm.WhpxSys,
         4
     }
     let state_dir = if has_flag(args, "--no-persist") { "" } else { flag_value(args, "--state-dir") ?? "target\\state" }
+    let snapshot_save = flag_value(args, "--snapshot-save") ?? ""
+    let snapshot_load = flag_value(args, "--snapshot-load") ?? ""
     let adb_port: u16 = if flag_value(args, "--adb-port") is .Some(s) {
         (std.num.parse_u64(s) ?? 5555).to_u16()
     } else {
@@ -362,9 +370,11 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { std.tasks.Tasks, vmm.WhpxSys,
     println("  adb_listen   : 127.0.0.1:${adb_port}")
     let sd_show = if state_dir.is_empty() { "(volatile, --no-persist)" } else { state_dir.clone() }
     println("  state_dir    : ${sd_show}")
+    if !snapshot_load.is_empty() { println("  snap_load    : ${snapshot_load}") }
+    if !snapshot_save.is_empty() { println("  snap_save    : ${snapshot_save}") }
     println("--- SERIAL CONSOLE (COM1 0x3F8) BEGIN ---")
 
-    let stats = vmm.boot_android_kernel(dir, ram_mb, timeout_ms, extra_cmd, dump_fb, show_window, adb_port, state_dir, verbose, cpus) catch {
+    let stats = vmm.boot_android_kernel(dir, ram_mb, timeout_ms, extra_cmd, dump_fb, show_window, adb_port, state_dir, verbose, cpus, snapshot_save, snapshot_load) catch {
         arch.VmmError { msg } => {
             println("ERROR: ${msg}")
             return 1
@@ -392,6 +402,9 @@ priv fn cmd_boot_kernel(args: [str]) -> u8 needs { std.tasks.Tasks, vmm.WhpxSys,
     }
     println("  rng_hvc_irq  : rng=${stats.rng_bytes}B hvc=${stats.hvc_bytes}B irqs=${stats.irqs_injected}")
     println("  elapsed_ms   : ${stats.elapsed_ms}")
+    if stats.snapshot_restore_ms > 0 || stats.snapshot_save_ms > 0 {
+        println("  snapshot_ms  : restore=${stats.snapshot_restore_ms} save=${stats.snapshot_save_ms}")
+    }
     println("  last_rip     : ${stats.last_rip}")
     println("  last_gpa     : ${stats.last_gpa}")
     0
@@ -776,7 +789,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     println("  blood-android-emu build-image [--out-dir <dir>]")
     println("  blood-android-emu boot-guest [--guest <path>] [--timeout-ms 5000]")
     println("  blood-android-emu inspect-image [--image-dir <path>]")
-    println("  blood-android-emu boot-kernel [--image-dir <path>] [--ram-mb 512] [--cpus 4] [--timeout-ms 8000] [--adb-port 5555] [--window] [--dump-fb <out.ppm>] [--state-dir target\\state | --no-persist] [--verbose]")
+    println("  blood-android-emu boot-kernel [--image-dir <path>] [--ram-mb 512] [--cpus 4] [--timeout-ms 8000] [--adb-port 5555] [--window] [--dump-fb <out.ppm>] [--state-dir target\\state | --no-persist] [--snapshot-save <dir>] [--snapshot-load <dir>] [--verbose]")
     println("  blood-android-emu run-emu [--demo | --dex <file> | --apk <file>] [--window | --headless <out.ppm>]")
 }
 

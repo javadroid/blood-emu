@@ -35,6 +35,8 @@ pub struct BootRunStats {
     pub elapsed_ms: u64 = 0
     pub vcpu_count: u32 = 1
     pub ap_exits: u64 = 0
+    pub snapshot_restore_ms: u64 = 0
+    pub snapshot_save_ms: u64 = 0
     pub stop_reason: str = "unknown"
     pub last_rip: u64 = 0
     pub last_gpa: u64 = 0
@@ -376,7 +378,8 @@ priv fn fill_stats_from_bus(mut stats: BootRunStats, bus: hw.IoBus) {
 }
 
 /// Worker loop for Application Processors (vCPU `1..vcpu_count-1`).
-/// Runs lock-free for guest RAM, CPUID, and MSRs; acquires `bus_mx` only for PIO/MMIO exits.
+/// Uses 3 fine-grained locks (`bus_mx`, leaf `blk_mx`, leaf `gfx_mx`) with canonical
+/// lock order `bus_mx -> gfx_mx` so disk I/O runs concurrently with GLES/WGL rendering.
 priv fn run_ap_vcpu(
     part: u64,
     vp: u32,
@@ -384,6 +387,8 @@ priv fn run_ap_vcpu(
     ram_ptr: u64,
     ram_size: u64,
     bus_mx: std.sync.Mutex<hw.IoBus>,
+    blk_mx: std.sync.Mutex<hw.BlkBus>,
+    gfx_mx: std.sync.Mutex<hw.GfxBus>,
     stop_flag: std.sync.Atomic<bool>
 ) -> u64 needs { WhpxSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio } {
     let mem = GuestMemory.from_host(ram_ptr, ram_size)
@@ -409,23 +414,53 @@ priv fn run_ap_vcpu(
                     let s64 = if size > 0 { size.to_u64() } else { 1 }
                     let total = n * s64
                     let buf = mem.read_vec(gpa, total) catch { arch.VmmError { .. } => [] }
-                    let reset = bus_mx.with { mut bus =>
-                        for i in 0..buf.len() {
-                            bus.pio_out(port, 1, buf[i].to_u64())
+                    if hw.BlkBus.owns_port(port) {
+                        let irq_mask = blk_mx.with { mut blk =>
+                            for i in 0..buf.len() { blk.pio_out(port, 1, buf[i].to_u64()) }
+                            blk.service_virtio_blk(mut mem)
                         }
-                        if port >= 0xC000 && port < 0xC800 {
-                            bus.service_virtio_pci(mut mem, part)
+                        if irq_mask != 0 {
+                            bus_mx.with { mut bus =>
+                                if (irq_mask & 1) != 0 { bus.inject_gsi(part, 16) }
+                                if (irq_mask & 2) != 0 { bus.inject_gsi(part, 17) }
+                                if (irq_mask & 4) != 0 { bus.inject_gsi(part, 18) }
+                                if (irq_mask & 8) != 0 { bus.inject_gsi(part, 21) }
+                            }
                         }
-                        flush_live_serial(mut bus.uart)
-                        bus.platform.reset_requested
+                        let _ = WhpxSys.vcpu_complete_io_string(part, vp, rip + step_len, gpa + total, 0)
+                    } else {
+                        let reset = bus_mx.with { mut bus =>
+                            for i in 0..buf.len() {
+                                bus.pio_out(port, 1, buf[i].to_u64())
+                            }
+                            if port >= 0xC000 && port < 0xC800 {
+                                bus.service_virtio_pci_non_blk(mut mem, part)
+                            }
+                            flush_live_serial(mut bus.uart)
+                            bus.platform.reset_requested
+                        }
+                        let _ = WhpxSys.vcpu_complete_io_string(part, vp, rip + step_len, gpa + total, 0)
+                        if reset { stop_flag.store(true, std.sync.Ordering.Release); break }
                     }
-                    let _ = WhpxSys.vcpu_complete_io_string(part, vp, rip + step_len, gpa + total, 0)
-                    if reset { stop_flag.store(true, std.sync.Ordering.Release); break }
+                } else if hw.BlkBus.owns_port(port) {
+                    let irq_mask = blk_mx.with { mut blk =>
+                        blk.pio_out(port, size, value)
+                        blk.service_virtio_blk(mut mem)
+                    }
+                    if irq_mask != 0 {
+                        bus_mx.with { mut bus =>
+                            if (irq_mask & 1) != 0 { bus.inject_gsi(part, 16) }
+                            if (irq_mask & 2) != 0 { bus.inject_gsi(part, 17) }
+                            if (irq_mask & 4) != 0 { bus.inject_gsi(part, 18) }
+                            if (irq_mask & 8) != 0 { bus.inject_gsi(part, 21) }
+                        }
+                    }
+                    let _ = WhpxSys.vcpu_advance_rip(part, vp, rip + step_len)
                 } else {
                     let reset = bus_mx.with { mut bus =>
                         bus.pio_out(port, size, value)
                         if port >= 0xC000 && port < 0xC800 {
-                            bus.service_virtio_pci(mut mem, part)
+                            bus.service_virtio_pci_non_blk(mut mem, part)
                         }
                         flush_live_serial(mut bus.uart)
                         bus.platform.reset_requested
@@ -436,29 +471,48 @@ priv fn run_ap_vcpu(
             }
             .IoIn { port, size, rip, inst_len, .. } => {
                 let step_len = if inst_len > 0 { inst_len.to_u64() } else { 1 }
-                let val = bus_mx.with { mut bus =>
-                    bus.pio_in(port, size)
+                let val: u32 = if hw.BlkBus.owns_port(port) {
+                    blk_mx.with { mut blk => blk.pio_in(port, size) }
+                } else {
+                    bus_mx.with { mut bus => bus.pio_in(port, size) }
                 }
                 let _ = WhpxSys.vcpu_complete_io_in(part, vp, rip + step_len, size, val.to_u64())
             }
             .MmioRead { gpa, size, reg_idx, rip, inst_len } => {
                 let step_len = if inst_len > 0 { inst_len.to_u64() } else { 4 }
-                let val = bus_mx.with { mut bus =>
-                    bus.mmio_read(gpa, size)
+                let val: u64 = if hw.GfxBus.owns_mmio(gpa) {
+                    gfx_mx.with { mut g => g.mmio_read(gpa) }
+                } else {
+                    bus_mx.with { mut bus => bus.mmio_read(gpa, size) }
                 }
                 let _ = WhpxSys.vcpu_complete_mmio_read(part, vp, rip + step_len, reg_idx, size, val)
             }
             .MmioWrite { gpa, size, value, rip, inst_len } => {
                 let step_len = if inst_len > 0 { inst_len.to_u64() } else { 4 }
-                bus_mx.with { mut bus =>
-                    bus.mmio_write(gpa, size, value)
-                    if gpa >= 0xD000_5000 && gpa < 0xD000_7000 {
-                        bus.service_goldfish_pipe(mut mem, part)
+                if hw.GfxBus.owns_mmio(gpa) {
+                    let fired = gfx_mx.with { mut g =>
+                        g.mmio_write(gpa, value)
+                        let irq = g.service_goldfish_pipe(mut mem)
                         gfx.GlSys.release_thread()
-                    } else if gpa >= 0xD000_8000 && gpa < 0xD001_4000 {
-                        bus.service_virtio_modern(mut mem, part)
-                    } else if gpa >= hw.AS_BAR0_BASE && gpa < hw.AS_BAR0_BASE + hw.AS_BAR0_SIZE {
-                        bus.service_address_space(mut mem)
+                        irq
+                    }
+                    if fired {
+                        bus_mx.with { mut bus => bus.inject_gsi(part, 11) }
+                    }
+                } else if gpa >= 0xD000_8000 && gpa < 0xD001_4000 {
+                    bus_mx.with { mut bus =>
+                        bus.mmio_write(gpa, size, value)
+                        gfx_mx.with { mut g =>
+                            bus.service_virtio_modern_smp(mut g, mut mem, part)
+                            gfx.GlSys.release_thread()
+                        }
+                    }
+                } else {
+                    bus_mx.with { mut bus =>
+                        bus.mmio_write(gpa, size, value)
+                        if gpa >= hw.AS_BAR0_BASE && gpa < hw.AS_BAR0_BASE + hw.AS_BAR0_SIZE {
+                            bus.service_address_space(mut mem)
+                        }
                     }
                 }
                 let _ = WhpxSys.vcpu_advance_rip(part, vp, rip + step_len)
@@ -501,6 +555,8 @@ priv fn run_bsp_vcpu(
     ram_ptr: u64,
     ram_size: u64,
     bus_mx: std.sync.Mutex<hw.IoBus>,
+    blk_mx: std.sync.Mutex<hw.BlkBus>,
+    gfx_mx: std.sync.Mutex<hw.GfxBus>,
     stop_flag: std.sync.Atomic<bool>,
     max_exits: u64,
     timeout_ms: u64,
@@ -513,8 +569,10 @@ priv fn run_bsp_vcpu(
     let last_poll_ms: u64 = start_ms
     let last_presented_flush: u64 = 0
     if win_handle != 0 {
-        bus_mx.with { bus =>
-            display.WinDispSys.present(win_handle, bus.fb.pixels.view_of(), bus.fb.width, bus.fb.height)
+        gfx_mx.with { g =>
+            if g.gles.direct_presents == 0 && g.gles.display0_cb == 0 {
+                display.WinDispSys.present(win_handle, g.fb.pixels.view_of(), g.fb.width, g.fb.height)
+            }
         }
     }
     let efer: u64 = 0x0D01
@@ -579,23 +637,53 @@ priv fn run_bsp_vcpu(
                     let s64 = if size > 0 { size.to_u64() } else { 1 }
                     let total = n * s64
                     let buf = mem.read_vec(gpa, total) catch { arch.VmmError { .. } => [] }
-                    let reset = bus_mx.with { mut bus =>
-                        for i in 0..buf.len() {
-                            bus.pio_out(port, 1, buf[i].to_u64())
+                    if hw.BlkBus.owns_port(port) {
+                        let irq_mask = blk_mx.with { mut blk =>
+                            for i in 0..buf.len() { blk.pio_out(port, 1, buf[i].to_u64()) }
+                            blk.service_virtio_blk(mut mem)
                         }
-                        if port >= 0xC000 && port < 0xC800 {
-                            bus.service_virtio_pci(mut mem, part)
+                        if irq_mask != 0 {
+                            bus_mx.with { mut bus =>
+                                if (irq_mask & 1) != 0 { bus.inject_gsi(part, 16) }
+                                if (irq_mask & 2) != 0 { bus.inject_gsi(part, 17) }
+                                if (irq_mask & 4) != 0 { bus.inject_gsi(part, 18) }
+                                if (irq_mask & 8) != 0 { bus.inject_gsi(part, 21) }
+                            }
                         }
-                        if stream_serial { flush_live_serial(mut bus.uart) }
-                        bus.platform.reset_requested
+                        let _ = WhpxSys.vcpu_complete_io_string(part, 0, rip + step_len, gpa + total, 0)
+                    } else {
+                        let reset = bus_mx.with { mut bus =>
+                            for i in 0..buf.len() {
+                                bus.pio_out(port, 1, buf[i].to_u64())
+                            }
+                            if port >= 0xC000 && port < 0xC800 {
+                                bus.service_virtio_pci_non_blk(mut mem, part)
+                            }
+                            if stream_serial { flush_live_serial(mut bus.uart) }
+                            bus.platform.reset_requested
+                        }
+                        let _ = WhpxSys.vcpu_complete_io_string(part, 0, rip + step_len, gpa + total, 0)
+                        if reset { stats.stop_reason = "guest_reset"; break }
                     }
-                    let _ = WhpxSys.vcpu_complete_io_string(part, 0, rip + step_len, gpa + total, 0)
-                    if reset { stats.stop_reason = "guest_reset"; break }
+                } else if hw.BlkBus.owns_port(port) {
+                    let irq_mask = blk_mx.with { mut blk =>
+                        blk.pio_out(port, size, value)
+                        blk.service_virtio_blk(mut mem)
+                    }
+                    if irq_mask != 0 {
+                        bus_mx.with { mut bus =>
+                            if (irq_mask & 1) != 0 { bus.inject_gsi(part, 16) }
+                            if (irq_mask & 2) != 0 { bus.inject_gsi(part, 17) }
+                            if (irq_mask & 4) != 0 { bus.inject_gsi(part, 18) }
+                            if (irq_mask & 8) != 0 { bus.inject_gsi(part, 21) }
+                        }
+                    }
+                    let _ = WhpxSys.vcpu_advance_rip(part, 0, rip + step_len)
                 } else {
                     let reset = bus_mx.with { mut bus =>
                         bus.pio_out(port, size, value)
                         if port >= 0xC000 && port < 0xC800 {
-                            bus.service_virtio_pci(mut mem, part)
+                            bus.service_virtio_pci_non_blk(mut mem, part)
                         }
                         if stream_serial { flush_live_serial(mut bus.uart) }
                         bus.platform.reset_requested
@@ -607,8 +695,10 @@ priv fn run_bsp_vcpu(
             .IoIn { port, size, rip, inst_len, .. } => {
                 stats.io_exits += 1
                 let step_len = if inst_len > 0 { inst_len.to_u64() } else { 1 }
-                let val = bus_mx.with { mut bus =>
-                    bus.pio_in(port, size)
+                let val: u32 = if hw.BlkBus.owns_port(port) {
+                    blk_mx.with { mut blk => blk.pio_in(port, size) }
+                } else {
+                    bus_mx.with { mut bus => bus.pio_in(port, size) }
                 }
                 let _ = WhpxSys.vcpu_complete_io_in(part, 0, rip + step_len, size, val.to_u64())
             }
@@ -616,8 +706,10 @@ priv fn run_bsp_vcpu(
                 stats.mmio_exits += 1
                 stats.last_gpa = gpa
                 let step_len = if inst_len > 0 { inst_len.to_u64() } else { 4 }
-                let val = bus_mx.with { mut bus =>
-                    bus.mmio_read(gpa, size)
+                let val: u64 = if hw.GfxBus.owns_mmio(gpa) {
+                    gfx_mx.with { mut g => g.mmio_read(gpa) }
+                } else {
+                    bus_mx.with { mut bus => bus.mmio_read(gpa, size) }
                 }
                 let _ = WhpxSys.vcpu_complete_mmio_read(part, 0, rip + step_len, reg_idx, size, val)
             }
@@ -625,25 +717,40 @@ priv fn run_bsp_vcpu(
                 stats.mmio_exits += 1
                 stats.last_gpa = gpa
                 let step_len = if inst_len > 0 { inst_len.to_u64() } else { 4 }
-                bus_mx.with { mut bus =>
-                    bus.mmio_write(gpa, size, value)
-                    if gpa >= 0xD000_5000 && gpa < 0xD000_7000 {
-                        bus.service_goldfish_pipe(mut mem, part)
-                        let cur_fb_frames = bus.pci_gpu.flush_count + (bus.gles.fb_posts - bus.gles.direct_presents)
-                        if win_handle != 0 && bus.gles.direct_presents == 0 && cur_fb_frames != last_presented_flush {
+                if hw.GfxBus.owns_mmio(gpa) {
+                    let fired = gfx_mx.with { mut g =>
+                        g.mmio_write(gpa, value)
+                        let irq = g.service_goldfish_pipe(mut mem)
+                        let cur_fb_frames = g.gles.fb_posts - g.gles.direct_presents
+                        if win_handle != 0 && g.gles.direct_presents == 0 && cur_fb_frames != last_presented_flush {
                             last_presented_flush = cur_fb_frames
-                            display.WinDispSys.present(win_handle, bus.fb.pixels.view_of(), bus.fb.width, bus.fb.height)
+                            display.WinDispSys.present(win_handle, g.fb.pixels.view_of(), g.fb.width, g.fb.height)
                         }
                         gfx.GlSys.release_thread()
-                    } else if gpa >= 0xD000_8000 && gpa < 0xD001_4000 {
-                        bus.service_virtio_modern(mut mem, part)
-                        let cur_fb_frames = bus.pci_gpu.flush_count + (bus.gles.fb_posts - bus.gles.direct_presents)
-                        if win_handle != 0 && bus.gles.direct_presents == 0 && cur_fb_frames != last_presented_flush {
-                            last_presented_flush = cur_fb_frames
-                            display.WinDispSys.present(win_handle, bus.fb.pixels.view_of(), bus.fb.width, bus.fb.height)
+                        irq
+                    }
+                    if fired {
+                        bus_mx.with { mut bus => bus.inject_gsi(part, 11) }
+                    }
+                } else if gpa >= 0xD000_8000 && gpa < 0xD001_4000 {
+                    bus_mx.with { mut bus =>
+                        bus.mmio_write(gpa, size, value)
+                        gfx_mx.with { mut g =>
+                            bus.service_virtio_modern_smp(mut g, mut mem, part)
+                            let cur_fb_frames = bus.pci_gpu.flush_count + (g.gles.fb_posts - g.gles.direct_presents)
+                            if win_handle != 0 && g.gles.direct_presents == 0 && cur_fb_frames != last_presented_flush {
+                                last_presented_flush = cur_fb_frames
+                                display.WinDispSys.present(win_handle, g.fb.pixels.view_of(), g.fb.width, g.fb.height)
+                            }
+                            gfx.GlSys.release_thread()
                         }
-                    } else if gpa >= hw.AS_BAR0_BASE && gpa < hw.AS_BAR0_BASE + hw.AS_BAR0_SIZE {
-                        bus.service_address_space(mut mem)
+                    }
+                } else {
+                    bus_mx.with { mut bus =>
+                        bus.mmio_write(gpa, size, value)
+                        if gpa >= hw.AS_BAR0_BASE && gpa < hw.AS_BAR0_BASE + hw.AS_BAR0_SIZE {
+                            bus.service_address_space(mut mem)
+                        }
                     }
                 }
                 let _ = WhpxSys.vcpu_advance_rip(part, 0, rip + step_len)
@@ -704,8 +811,8 @@ priv fn run_bsp_vcpu(
     stats
 }
 
-/// Fork all AP vCPU threads inside one `scope { ... }`, run BSP on the main thread,
-/// signal stop + cancel APs, and join every linear `Task` handle via `drain_with`.
+/// Fork all AP vCPU threads inside one `scope { ... }` with split `bus_mx`, `blk_mx`, `gfx_mx`
+/// locks, run BSP on the main thread, cancel APs, join via `drain_with`, and reassemble `IoBus`.
 priv fn run_smp(
     vcpu_count: u32,
     part: u64,
@@ -717,7 +824,11 @@ priv fn run_smp(
     stream_serial: bool,
     win_handle: u64
 ) -> (BootRunStats, u64, hw.IoBus) needs { std.tasks.Tasks, WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Stdio } {
+    let blk_bus = bus.take_blk_bus()
+    let gfx_bus = bus.take_gfx_bus()
     let bus_mx = std.sync.Mutex.new(move bus)
+    let blk_mx = std.sync.Mutex.new(move blk_bus)
+    let gfx_mx = std.sync.Mutex.new(move gfx_bus)
     let stop_flag = std.sync.Atomic.new(false)
     let ap_exits = std.sync.Atomic.new<u64>(0)
     let bsp_stats = scope {
@@ -725,12 +836,12 @@ priv fn run_smp(
         for vp in 1..vcpu_count {
             let vp_id = vp
             let t = fork {
-                run_ap_vcpu(part, vp_id, vcpu_count, ram_ptr, ram_size, bus_mx, stop_flag)
+                run_ap_vcpu(part, vp_id, vcpu_count, ram_ptr, ram_size, bus_mx, blk_mx, gfx_mx, stop_flag)
             }
             tasks.push_linear(move t)
         }
         let s = run_bsp_vcpu(
-            part, vcpu_count, ram_ptr, ram_size, bus_mx, stop_flag,
+            part, vcpu_count, ram_ptr, ram_size, bus_mx, blk_mx, gfx_mx, stop_flag,
             max_exits, timeout_ms, stream_serial, win_handle
         )
         stop_flag.store(true, std.sync.Ordering.Release)
@@ -744,6 +855,10 @@ priv fn run_smp(
         s
     }
     let unwrapped = std.sync.Mutex.into_inner(move bus_mx)
+    let unwrapped_blk = std.sync.Mutex.into_inner(move blk_mx)
+    let unwrapped_gfx = std.sync.Mutex.into_inner(move gfx_mx)
+    unwrapped.put_blk_bus(move unwrapped_blk)
+    unwrapped.put_gfx_bus(move unwrapped_gfx)
     let total_ap = std.sync.Atomic.into_inner(move ap_exits)
     (bsp_stats, total_ap, unwrapped)
 }
@@ -875,10 +990,16 @@ priv fn open_persistent_metadata(image_dir: str, state_dir: str) -> img.FileCowD
     }
 }
 
-/// Boot real Android 14 `kernel-ranchu` + `ramdisk.img` with file-backed `system.img`,
-/// `vendor.img`, `userdata.img` (or pure-Blood formatted 2 GiB ext4 CoW disk when stubbed),
-/// and `encryptionkey.img` attached via VirtIO-PCI Legacy I/O (`00:01.0`..`00:06.0`),
-/// ACPI MADT + 24-entry IOAPIC, and WHPX hardware Local APIC timer.
+priv fn c_str_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u8>(b.len() + 1)
+    for i in 0..b.len() { out.push(b[i]) }
+    out.push(0)
+    out
+}
+
+/// Boot real Android 14 `kernel-ranchu` + `ramdisk.img` (or resume instantly from a
+/// full WHPX VM snapshot when `snapshot_load_dir` is non-empty).
 pub fn boot_android_kernel(
     image_dir: str,
     ram_mb: u64,
@@ -889,30 +1010,45 @@ pub fn boot_android_kernel(
     adb_port: u16,
     state_dir: str,
     verbose: bool,
-    vcpu_count: u32
+    vcpu_count: u32,
+    snapshot_save_dir: str,
+    snapshot_load_dir: str
 ) -> BootRunStats needs { std.tasks.Tasks, WhpxSys, display.WinDispSys, img.DiskSys, hw.NetSys, gfx.GlSys, std.sys.Fs, std.sys.Stdio } fails { arch.VmmError } {
     if WhpxSys.is_present() == 0 {
         fail arch.VmmError.new("WHPX hypervisor is not present on this host")
     }
-    if ram_mb > 3072 {
-        fail arch.VmmError.new("ram_mb=${ram_mb} exceeds 3072 MiB PCI MMIO hole at 0xD0000000; use --ram-mb 2048")
-    }
+    let loading_snap = !snapshot_load_dir.is_empty()
+    let saving_snap = !snapshot_save_dir.is_empty()
+    let restore_start_ms = WhpxSys.monotonic_ms()
+    let restore_ms: u64 = 0
+
     let max_pool_cpus = (std.tasks.Tasks.width() + 1).to_u32()
-    let cpus_raw = if vcpu_count < 1 { 1 } else if vcpu_count > 8 { 8 } else { vcpu_count }
-    let cpus = if cpus_raw > max_pool_cpus { max_pool_cpus } else { cpus_raw }
+    let cpus: u32 = 1
+    let ram_size: u64 = ram_mb * 1024 * 1024
+    let as_ram_size: u64 = hw.AS_BAR1_SIZE
+    let vp_blobs: Vec<Vec<u8>> = []
 
-    let kpath = std.path.join(image_dir, "kernel-ranchu")
-    let kernel = std.sys.Fs.read(kpath) catch {
-        std.sys.IoError { .. } => fail arch.VmmError.new("failed to read kernel-ranchu at ${kpath}")
-    }
-    let rpath = std.path.join(image_dir, "ramdisk.img")
-    let ramdisk: Vec<u8> = if (std.sys.Fs.exists(rpath) ?? false) {
-        std.sys.Fs.read(rpath) catch { std.sys.IoError { .. } => [] }
+    if loading_snap {
+        let vcpu_path = std.path.join(snapshot_load_dir, "vcpus.bin")
+        let vcpu_bytes = std.sys.Fs.read(vcpu_path) catch {
+            std.sys.IoError { .. } => fail arch.VmmError.new("failed to read snapshot vcpus.bin at ${vcpu_path}")
+        }
+        let (scpus, sram, sas, sblobs) = decode_vcpus_header(vcpu_bytes.view_of())?
+        cpus = scpus
+        ram_size = sram
+        as_ram_size = sas
+        vp_blobs = sblobs
+        if cpus < 1 || cpus > max_pool_cpus {
+            fail arch.VmmError.new("snapshot requires ${cpus} vCPUs (host pool max=${max_pool_cpus})")
+        }
     } else {
-        []
+        if ram_mb > 3072 {
+            fail arch.VmmError.new("ram_mb=${ram_mb} exceeds 3072 MiB PCI MMIO hole at 0xD0000000; use --ram-mb 2048")
+        }
+        let cpus_raw = if vcpu_count < 1 { 1 } else if vcpu_count > 8 { 8 } else { vcpu_count }
+        cpus = if cpus_raw > max_pool_cpus { max_pool_cpus } else { cpus_raw }
     }
 
-    let ram_size = ram_mb * 1024 * 1024
     let ram = HostRam.alloc(ram_size)?
     defer ram.free()
 
@@ -923,9 +1059,9 @@ pub fn boot_android_kernel(
     if map_rc != 0 {
         fail arch.VmmError.new("WHvMapGpaRange failed (HRESULT=${map_rc})")
     }
-    let as_ram = HostRam.alloc(hw.AS_BAR1_SIZE)?
+    let as_ram = HostRam.alloc(as_ram_size)?
     defer as_ram.free()
-    let as_map_rc = WhpxSys.map_gpa(part.raw(), as_ram.raw_ptr(), hw.AS_BAR1_BASE, hw.AS_BAR1_SIZE, MAP_RWX)
+    let as_map_rc = WhpxSys.map_gpa(part.raw(), as_ram.raw_ptr(), hw.AS_BAR1_BASE, as_ram_size, MAP_RWX)
     if as_map_rc != 0 {
         fail arch.VmmError.new("WHvMapGpaRange (address_space BAR1) failed (HRESULT=${as_map_rc})")
     }
@@ -936,44 +1072,89 @@ pub fn boot_android_kernel(
         }
     }
 
-    // Open Android disk images read-only with 4 KiB CoW overlays (zero full-file RAM load)
-    let vda = open_or_empty(image_dir, "system.img", "android-system")
-    let vdb = open_or_empty(image_dir, "vendor.img", "android-vendor")
     let persistent = !state_dir.is_empty() && (try std.sys.Fs.make_dir_all(state_dir)).is_ok()
-    let vdc = if persistent { open_persistent_userdata(state_dir) } else { open_or_format_userdata(image_dir) }
-    let vdd = if persistent { open_persistent_metadata(image_dir, state_dir) } else { open_or_empty(image_dir, "encryptionkey.img", "android-metadata") }
-
-    let vb_suffix = ""
-    let vb_path = std.path.join(image_dir, "VerifiedBootParams.textproto")
-    if (std.sys.Fs.exists(vb_path) ?? false) {
-        let vb_txt = std.sys.Fs.read_text(vb_path) ?? ""
-        let params = img.parse_verified_boot_params(vb_txt)
-        for i in 0..params.len() {
-            vb_suffix = "${vb_suffix} ${params[i]}"
+    if loading_snap {
+        let ram_path = c_str_bytes(std.path.join(snapshot_load_dir, "ram.bin"))
+        let rl_rc = WhpxSys.ram_load_sparse(ram.raw_ptr(), ram_size, as_ram.raw_ptr(), as_ram_size, ram_path.view_of())
+        if rl_rc != 0 {
+            fail arch.VmmError.new("whpx_ram_load_sparse failed (rc=${rl_rc})")
+        }
+        if persistent {
+            let su = std.path.join(snapshot_load_dir, "userdata-2g.img")
+            let du = std.path.join(state_dir, "userdata-2g.img")
+            if (std.sys.Fs.exists(su) ?? false) {
+                let _ = img.copy_sparse_file(su, du)
+            }
+            let sm = std.path.join(snapshot_load_dir, "metadata.img")
+            let dm = std.path.join(state_dir, "metadata.img")
+            if (std.sys.Fs.exists(sm) ?? false) {
+                let _ = img.copy_sparse_file(sm, dm)
+            }
         }
     }
 
-    // Every byte on ttyS0 costs 2-3 PIO VM exits; quiet mode removes ~500k exits per boot.
-    let log_cmd = if verbose {
-        "console=ttyS0,115200 earlyprintk=serial,0x3f8,115200 keep_bootcon printk.devkmsg=on loglevel=7"
+    // Open Android disk images read-only with 4 KiB CoW overlays (or persistent writable state_dir)
+    let vda = open_or_empty(image_dir, "system.img", "android-system")
+    let vdb = open_or_empty(image_dir, "vendor.img", "android-vendor")
+    let vdc = if persistent {
+        open_persistent_userdata(state_dir)
+    } else if loading_snap {
+        open_or_empty(snapshot_load_dir, "userdata-2g.img", "android-userdata")
     } else {
-        "console=ttyS0,115200 quiet loglevel=3 printk.devkmsg=off"
+        open_or_format_userdata(image_dir)
     }
-    let logcat_lvl = if verbose { "*:W" } else { "*:S" }
-    let base_cmd = "${log_cmd} nokaslr no_timer_check acpi=noirq kfence.sample_interval=0 lpj=1000000 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.console=ttyS0 androidboot.hardwareegl=emulation androidboot.opengles.version=196610 androidboot.qemu=1 androidboot.qemu.cpuvulkan.version=4202496 androidboot.qemu.vsync=60 androidboot.logcat=${logcat_lvl} androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:06.0${vb_suffix}"
-    let cmdline = if extra_cmdline.is_empty() { base_cmd } else { "${base_cmd} ${extra_cmdline}" }
+    let vdd = if persistent {
+        open_persistent_metadata(image_dir, state_dir)
+    } else if loading_snap {
+        open_or_empty(snapshot_load_dir, "metadata.img", "android-metadata")
+    } else {
+        open_or_empty(image_dir, "encryptionkey.img", "android-metadata")
+    }
 
     let mem = GuestMemory.from_host(ram.raw_ptr(), ram_size)
-    let (_hdr, regs) = load_linux_kernel_smp(mut mem, kernel.view_of(), ramdisk.view_of(), cmdline, cpus)?
+    if !loading_snap {
+        let kpath = std.path.join(image_dir, "kernel-ranchu")
+        let kernel = std.sys.Fs.read(kpath) catch {
+            std.sys.IoError { .. } => fail arch.VmmError.new("failed to read kernel-ranchu at ${kpath}")
+        }
+        let rpath = std.path.join(image_dir, "ramdisk.img")
+        let ramdisk: Vec<u8> = if (std.sys.Fs.exists(rpath) ?? false) {
+            std.sys.Fs.read(rpath) catch { std.sys.IoError { .. } => [] }
+        } else {
+            []
+        }
 
-    let sr_rc = WhpxSys.vcpu_set_regs(part.raw(), 0, regs)
-    if sr_rc != 0 {
-        fail arch.VmmError.new("WHvSetVirtualProcessorRegisters failed (HRESULT=${sr_rc})")
-    }
-    for vp in 1..cpus {
-        let sipi_rc = WhpxSys.vcpu_set_wait_for_sipi(part.raw(), vp)
-        if sipi_rc != 0 {
-            fail arch.VmmError.new("whpx_vcpu_set_wait_for_sipi(vp=${vp}) failed (HRESULT=${sipi_rc})")
+        let vb_suffix = ""
+        let vb_path = std.path.join(image_dir, "VerifiedBootParams.textproto")
+        if (std.sys.Fs.exists(vb_path) ?? false) {
+            let vb_txt = std.sys.Fs.read_text(vb_path) ?? ""
+            let params = img.parse_verified_boot_params(vb_txt)
+            for i in 0..params.len() {
+                vb_suffix = "${vb_suffix} ${params[i]}"
+            }
+        }
+
+        // Every byte on ttyS0 costs 2-3 PIO VM exits; quiet mode removes ~500k exits per boot.
+        let log_cmd = if verbose {
+            "console=ttyS0,115200 earlyprintk=serial,0x3f8,115200 keep_bootcon printk.devkmsg=on loglevel=7"
+        } else {
+            "console=ttyS0,115200 quiet loglevel=3 printk.devkmsg=off"
+        }
+        let logcat_lvl = if verbose { "*:W" } else { "*:S" }
+        let base_cmd = "${log_cmd} nokaslr no_timer_check acpi=noirq kfence.sample_interval=0 lpj=1000000 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.console=ttyS0 androidboot.hardwareegl=emulation androidboot.opengles.version=196610 androidboot.qemu=1 androidboot.qemu.cpuvulkan.version=4202496 androidboot.qemu.vsync=60 androidboot.logcat=${logcat_lvl} androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:06.0${vb_suffix}"
+        let cmdline = if extra_cmdline.is_empty() { base_cmd } else { "${base_cmd} ${extra_cmdline}" }
+
+        let (_hdr, regs) = load_linux_kernel_smp(mut mem, kernel.view_of(), ramdisk.view_of(), cmdline, cpus)?
+
+        let sr_rc = WhpxSys.vcpu_set_regs(part.raw(), 0, regs)
+        if sr_rc != 0 {
+            fail arch.VmmError.new("WHvSetVirtualProcessorRegisters failed (HRESULT=${sr_rc})")
+        }
+        for vp in 1..cpus {
+            let sipi_rc = WhpxSys.vcpu_set_wait_for_sipi(part.raw(), vp)
+            if sipi_rc != 0 {
+                fail arch.VmmError.new("whpx_vcpu_set_wait_for_sipi(vp=${vp}) failed (HRESULT=${sipi_rc})")
+            }
         }
     }
 
@@ -982,10 +1163,7 @@ pub fn boot_android_kernel(
     defer WhpxSys.watchdog_stop(wd)
 
     let win_handle: u64 = if show_window {
-        let tb = std.bytes.of_str("blood-emu - Android 14 (480x856)")
-        let ct = Vec.with_capacity<u8>(tb.len() + 1)
-        for i in 0..tb.len() { ct.push(tb[i]) }
-        ct.push(0)
+        let ct = c_str_bytes("blood-emu - Android 14 (480x856)")
         display.WinDispSys.open(ct.view_of(), 480, 856)
     } else {
         0
@@ -994,13 +1172,22 @@ pub fn boot_android_kernel(
 
     let bus = hw.IoBus.new_with_disks(480, 856, move vda, move vdb, move vdc, move vdd)
     bus.platform.ioapic_id = if cpus > 1 { 8 << 24 } else { 0 }
+    if loading_snap {
+        let dev_path = std.path.join(snapshot_load_dir, "devices.bin")
+        let dev_bytes = std.sys.Fs.read(dev_path) catch {
+            std.sys.IoError { .. } => fail arch.VmmError.new("failed to read snapshot devices.bin at ${dev_path}")
+        }
+        decode_bus_snapshot(dev_bytes.view_of(), mut bus)?
+    }
     let adb_listen: u64 = if adb_port > 0 { hw.NetSys.listen_local(adb_port) } else { 0 }
     bus.pci_vsock.adb_tcp_listen = adb_listen
     defer if adb_listen != 0 { hw.NetSys.close(adb_listen) }
-    bus.fb.draw_text(28, 36, "BLOOD-EMU ANDROID 14", 0xFF3D_DC84, 2)
-    bus.fb.draw_text(28, 64, "WAITING FOR VIRTIO-GPU", 0xFFE6_EDF3, 2)
+    if !loading_snap {
+        bus.fb.draw_text(28, 36, "BLOOD-EMU ANDROID 14", 0xFF3D_DC84, 2)
+        bus.fb.draw_text(28, 64, "WAITING FOR VIRTIO-GPU", 0xFFE6_EDF3, 2)
+    }
     if win_handle != 0 {
-        if cpus > 1 {
+        if cpus > 1 || loading_snap {
             // Initialize WGL + window pixel format on the creator thread before APs start
             bus.gles.gl_hw_mode = gfx.GlSys.init()
         }
@@ -1010,6 +1197,30 @@ pub fn boot_android_kernel(
         // Headless (ADB-only): nobody looks at frames, skip readback entirely
         bus.gles.present_mode = gfx.PRESENT_NONE
     }
+    if saving_snap {
+        gfx.GlSys.journal_enable(1)
+    }
+    if loading_snap {
+        if bus.gles.gl_hw_mode < 0 {
+            bus.gles.gl_hw_mode = gfx.GlSys.init()
+        }
+        let glj_path = c_str_bytes(std.path.join(snapshot_load_dir, "gl_journal.bin"))
+        let gl_n = gfx.GlSys.load_journal(glj_path.view_of())
+        std.sys.Stdio.eprintln("[blood-emu] GL journal replayed (${gl_n} ops)")
+        if win_handle != 0 && bus.gles.display0_cb != 0 {
+            let _ = gfx.GlSys.present_cb(bus.gles.display0_cb)
+        }
+        for vp in 0..cpus {
+            let b = vp_blobs[vp.to_u64()]
+            let lr_rc = WhpxSys.vcpu_load_state(part.raw(), vp, b.view_of(), b.len().to_u32())
+            if lr_rc != 0 {
+                fail arch.VmmError.new("whpx_vcpu_load_state(vp=${vp}) failed (HRESULT=${lr_rc})")
+            }
+        }
+        restore_ms = WhpxSys.monotonic_ms() - restore_start_ms
+        std.sys.Stdio.eprintln("[blood-emu] snapshot restored from ${snapshot_load_dir} (${cpus} vCPUs) in ${restore_ms}ms")
+    }
+
     let max_exits: u64 = if timeout_ms == 0 { 0 } else { 50_000_000 }
     let (stats, final_bus) = if cpus > 1 {
         gfx.GlSys.release_thread()
@@ -1026,9 +1237,55 @@ pub fn boot_android_kernel(
         s.vcpu_count = 1
         (s, bus)
     }
+    stats.snapshot_restore_ms = restore_ms
+
     if final_bus.pci_vsock.adb_tcp_client != 0 {
         hw.NetSys.close(final_bus.pci_vsock.adb_tcp_client)
         final_bus.pci_vsock.adb_tcp_client = 0
+    }
+    let can_save = saving_snap && (stats.stop_reason == "window_closed" || stats.stop_reason == "timeout" || stats.stop_reason == "max_exits")
+    if can_save {
+        let save_start = WhpxSys.monotonic_ms()
+        final_bus.pci_blk2.disk.sync()
+        final_bus.pci_blk3.disk.sync()
+        let _ = try std.sys.Fs.make_dir_all(snapshot_save_dir)
+        let saved_blobs: Vec<Vec<u8>> = Vec.with_capacity(cpus.to_u64())
+        let vp_scratch = Vec.filled<u8>(65536, 0)
+        for vp in 0..cpus {
+            let n = WhpxSys.vcpu_save_state(part.raw(), vp, mut vp_scratch.slice_mut(0, 65536), 65536)
+            if n <= 0 {
+                fail arch.VmmError.new("whpx_vcpu_save_state(vp=${vp}) failed (rc=${n})")
+            }
+            saved_blobs.push(vp_scratch.slice(0, n.to_u64()))
+        }
+        let vcpu_hdr = encode_vcpus_header(cpus, ram_size, as_ram_size, saved_blobs.view_of())
+        let _ = try std.sys.Fs.write(std.path.join(snapshot_save_dir, "vcpus.bin"), vcpu_hdr)
+
+        let ram_path = c_str_bytes(std.path.join(snapshot_save_dir, "ram.bin"))
+        let rs_rc = WhpxSys.ram_save_sparse(ram.raw_ptr(), ram_size, as_ram.raw_ptr(), as_ram_size, ram_path.view_of())
+        if rs_rc != 0 {
+            fail arch.VmmError.new("whpx_ram_save_sparse failed (rc=${rs_rc})")
+        }
+        let dev_blob = encode_bus_snapshot(final_bus)
+        let _ = try std.sys.Fs.write(std.path.join(snapshot_save_dir, "devices.bin"), dev_blob)
+
+        let glj_path = c_str_bytes(std.path.join(snapshot_save_dir, "gl_journal.bin"))
+        let gls_rc = gfx.GlSys.save_journal(glj_path.view_of())
+        if gls_rc != 0 {
+            std.sys.Stdio.eprintln("[blood-emu] warning: gl_shim_save_journal failed (rc=${gls_rc})")
+        }
+        if persistent {
+            let _ = img.copy_sparse_file(
+                std.path.join(state_dir, "userdata-2g.img"),
+                std.path.join(snapshot_save_dir, "userdata-2g.img")
+            )
+            let _ = img.copy_sparse_file(
+                std.path.join(state_dir, "metadata.img"),
+                std.path.join(snapshot_save_dir, "metadata.img")
+            )
+        }
+        stats.snapshot_save_ms = WhpxSys.monotonic_ms() - save_start
+        std.sys.Stdio.eprintln("[blood-emu] snapshot saved to ${snapshot_save_dir} in ${stats.snapshot_save_ms}ms")
     }
     if !dump_fb_path.is_empty() {
         if final_bus.gles.present_mode != gfx.PRESENT_READBACK {

@@ -1,0 +1,690 @@
+namespace vmm
+
+/// Cursor-based little-endian binary reader with bounds checks.
+pub struct SnapReader {
+    pub data: Vec<u8>
+    pub pos: u64 = 0
+}
+
+pub fn SnapReader.from_slice(src: [u8]) -> SnapReader {
+    let v = Vec.with_capacity<u8>(src.len())
+    for i in 0..src.len() { v.push(src[i]) }
+    SnapReader { data: v, pos: 0 }
+}
+
+pub fn SnapReader.need(r: SnapReader, n: u64) fails { arch.VmmError } {
+    if n > r.data.len() - r.pos {
+        fail arch.VmmError.new("snapshot truncated at pos=${r.pos} (need ${n}, have ${r.data.len() - r.pos})")
+    }
+}
+
+pub fn SnapReader.read_u8(mut r: SnapReader) -> u8 fails { arch.VmmError } {
+    r.need(1)?
+    let v = r.data[r.pos]
+    r.pos += 1
+    v
+}
+
+pub fn SnapReader.read_bool(mut r: SnapReader) -> bool fails { arch.VmmError } {
+    r.read_u8()? != 0
+}
+
+pub fn SnapReader.read_u16(mut r: SnapReader) -> u16 fails { arch.VmmError } {
+    r.need(2)?
+    let p = r.pos
+    let v = r.data[p].to_u16() | (r.data[p + 1].to_u16() << 8)
+    r.pos += 2
+    v
+}
+
+pub fn SnapReader.read_u32(mut r: SnapReader) -> u32 fails { arch.VmmError } {
+    r.need(4)?
+    let p = r.pos
+    let v = r.data[p].to_u32() |
+            (r.data[p + 1].to_u32() << 8) |
+            (r.data[p + 2].to_u32() << 16) |
+            (r.data[p + 3].to_u32() << 24)
+    r.pos += 4
+    v
+}
+
+pub fn SnapReader.read_u64(mut r: SnapReader) -> u64 fails { arch.VmmError } {
+    let lo = r.read_u32()?.to_u64()
+    let hi = r.read_u32()?.to_u64()
+    lo | (hi << 32)
+}
+
+pub fn SnapReader.read_bytes(mut r: SnapReader) -> Vec<u8> fails { arch.VmmError } {
+    let n = r.read_u64()?
+    r.need(n)?
+    let out = Vec.with_capacity<u8>(n)
+    let p = r.pos
+    for i in 0..n { out.push(r.data[p + i]) }
+    r.pos += n
+    out
+}
+
+pub fn SnapReader.read_str(mut r: SnapReader) -> str fails { arch.VmmError } {
+    let b = r.read_bytes()?
+    std.text.from_utf8(b) catch {
+        std.Malformed { .. } => fail arch.VmmError.new("snapshot contains invalid UTF-8 string")
+    }
+}
+
+pub fn SnapReader.read_opt_u16(mut r: SnapReader) -> Option<u16> fails { arch.VmmError } {
+    let tag = r.read_u8()?
+    if tag == 0 { return .None }
+    .Some(r.read_u16()?)
+}
+
+priv fn push_bytes(mut w: std.bytes.Bytes, b: [u8]) {
+    w.push_u64_le(b.len())
+    w.push_bytes(b)
+}
+
+priv fn push_str(mut w: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    w.push_u64_le(b.len())
+    w.push_bytes(b.view_of())
+}
+
+priv fn push_opt_u16(mut w: std.bytes.Bytes, o: Option<u16>) {
+    if o is .Some(v) {
+        w.push_byte(1)
+        w.push_u16_le(v)
+    } else {
+        w.push_byte(0)
+    }
+}
+
+priv fn write_legacy_transport(mut w: std.bytes.Bytes, t: virtio.LegacyPciTransport) {
+    w.push_u32_le(t.host_features)
+    w.push_u32_le(t.guest_features)
+    w.push_u16_le(t.queue_sel)
+    w.push_byte(t.status)
+    w.push_byte(t.isr)
+    push_opt_u16(mut w, t.notify_pending)
+    w.push_u64_le(t.queues.len())
+    for i in 0..t.queues.len() {
+        let q = t.queues[i]
+        w.push_u32_le(q.num)
+        w.push_u32_le(q.pfn)
+        w.push_u64_le(q.desc_addr)
+        w.push_u64_le(q.avail_addr)
+        w.push_u64_le(q.used_addr)
+        w.push_u16_le(q.last_avail_idx)
+    }
+    push_bytes(mut w, t.config.view_of())
+}
+
+priv fn read_legacy_transport(mut r: SnapReader, mut t: virtio.LegacyPciTransport) fails { arch.VmmError } {
+    t.host_features = r.read_u32()?
+    t.guest_features = r.read_u32()?
+    t.queue_sel = r.read_u16()?
+    t.status = r.read_u8()?
+    t.isr = r.read_u8()?
+    t.notify_pending = r.read_opt_u16()?
+    let qn = r.read_u64()?
+    let qs: Vec<virtio.LegacyQueue> = Vec.with_capacity(qn)
+    for _i in 0..qn {
+        qs.push(virtio.LegacyQueue {
+            num: r.read_u32()?
+            pfn: r.read_u32()?
+            desc_addr: r.read_u64()?
+            avail_addr: r.read_u64()?
+            used_addr: r.read_u64()?
+            last_avail_idx: r.read_u16()?
+        })
+    }
+    t.queues = qs
+    t.config = r.read_bytes()?
+}
+
+priv fn write_modern_transport(mut w: std.bytes.Bytes, t: virtio.ModernPciTransport) {
+    w.push_u32_le(t.dev_features_lo)
+    w.push_u32_le(t.dev_features_hi)
+    w.push_u32_le(t.dev_feature_sel)
+    w.push_u32_le(t.drv_feature_sel)
+    w.push_u32_le(t.drv_features_lo)
+    w.push_u32_le(t.drv_features_hi)
+    w.push_byte(t.status)
+    w.push_byte(t.config_gen)
+    w.push_u16_le(t.queue_sel)
+    w.push_byte(t.isr)
+    push_opt_u16(mut w, t.notify_pending)
+    w.push_u64_le(t.queues.len())
+    for i in 0..t.queues.len() {
+        let q = t.queues[i]
+        w.push_u16_le(q.size)
+        w.push_u64_le(q.desc_addr)
+        w.push_u64_le(q.avail_addr)
+        w.push_u64_le(q.used_addr)
+        w.push_u16_le(q.enabled)
+        w.push_u16_le(q.last_avail_idx)
+    }
+    push_bytes(mut w, t.config.view_of())
+    w.push_byte(if t.config_dirty { 1 } else { 0 })
+}
+
+priv fn read_modern_transport(mut r: SnapReader, mut t: virtio.ModernPciTransport) fails { arch.VmmError } {
+    t.dev_features_lo = r.read_u32()?
+    t.dev_features_hi = r.read_u32()?
+    t.dev_feature_sel = r.read_u32()?
+    t.drv_feature_sel = r.read_u32()?
+    t.drv_features_lo = r.read_u32()?
+    t.drv_features_hi = r.read_u32()?
+    t.status = r.read_u8()?
+    t.config_gen = r.read_u8()?
+    t.queue_sel = r.read_u16()?
+    t.isr = r.read_u8()?
+    t.notify_pending = r.read_opt_u16()?
+    let qn = r.read_u64()?
+    let qs: Vec<virtio.ModernQueue> = Vec.with_capacity(qn)
+    for _i in 0..qn {
+        qs.push(virtio.ModernQueue {
+            size: r.read_u16()?
+            desc_addr: r.read_u64()?
+            avail_addr: r.read_u64()?
+            used_addr: r.read_u64()?
+            enabled: r.read_u16()?
+            last_avail_idx: r.read_u16()?
+        })
+    }
+    t.queues = qs
+    t.config = r.read_bytes()?
+    t.config_dirty = r.read_bool()?
+}
+
+/// Encode the complete live `IoBus` device state into a portable binary snapshot blob.
+pub fn encode_bus_snapshot(bus: hw.IoBus) -> Vec<u8> {
+    let w = std.bytes.Bytes.with_capacity(65536)
+    w.push_str("BLDDEV01")
+    w.push_u32_le(1) // version
+
+    // 1. Platform / IOAPIC / PIC / PIT / CMOS
+    w.push_byte(bus.platform.port61_state)
+    w.push_byte(bus.platform.cmos_index)
+    w.push_u32_le(bus.platform.pci_addr)
+    w.push_u32_le(bus.platform.ioapic_sel)
+    w.push_u32_le(bus.platform.ioapic_id)
+    for i in 0..24u64 { w.push_u32_le(bus.platform.ioapic_lo[i]) }
+    for i in 0..24u64 { w.push_u32_le(bus.platform.ioapic_hi[i]) }
+    w.push_byte(bus.platform.pic1_mask)
+    w.push_byte(bus.platform.pic2_mask)
+    w.push_u16_le(bus.platform.pit_counter)
+    w.push_u32_le(bus.platform.pm_timer)
+
+    // 2. UART 16550A
+    w.push_byte(bus.uart.ier)
+    w.push_byte(bus.uart.fcr)
+    w.push_byte(bus.uart.lcr)
+    w.push_byte(bus.uart.mcr)
+    w.push_byte(bus.uart.scr)
+    w.push_byte(bus.uart.dll)
+    w.push_byte(bus.uart.dlm)
+    push_bytes(mut w, bus.uart.rx_fifo.view_of())
+
+    // 3. PCI bus
+    w.push_u32_le(bus.pci.config_addr)
+    w.push_u64_le(bus.pci.devices.len())
+    for i in 0..bus.pci.devices.len() {
+        let d = bus.pci.devices[i]
+        push_bytes(mut w, d.config.view_of())
+        for b in 0..6u64 { w.push_u32_le(d.bar_sizes[b]) }
+        for b in 0..6u64 { w.push_u32_le(d.bar_bases[b]) }
+        for b in 0..6u64 { w.push_byte(if d.bar_is_io[b] { 1 } else { 0 }) }
+        for b in 0..6u64 { w.push_byte(if d.bar_probing[b] { 1 } else { 0 }) }
+    }
+
+    // 4. Legacy VirtIO-PCI devices (8 transports + RNG state)
+    write_legacy_transport(mut w, bus.pci_blk0.transport)
+    write_legacy_transport(mut w, bus.pci_blk1.transport)
+    write_legacy_transport(mut w, bus.pci_blk2.transport)
+    write_legacy_transport(mut w, bus.pci_blk3.transport)
+    write_legacy_transport(mut w, bus.pci_con.transport)
+    write_legacy_transport(mut w, bus.pci_rng.transport)
+    w.push_u64_le(bus.pci_rng.state)
+    write_legacy_transport(mut w, bus.pci_net.transport)
+    write_legacy_transport(mut w, bus.pci_con1.transport)
+
+    // 5. Modern VirtIO-PCI devices (`gpu`, `input`, `vsock`)
+    write_modern_transport(mut w, bus.pci_gpu.transport)
+    w.push_u32_le(bus.pci_gpu.scanout_res_id)
+    let rkeys = bus.pci_gpu.resources.keys_view()
+    w.push_u64_le(rkeys.len())
+    for i in 0..rkeys.len() {
+        let k = rkeys[i]
+        if bus.pci_gpu.resources.get_view(k) is .Some(res) {
+            w.push_u32_le(res.id)
+            w.push_u32_le(res.format)
+            w.push_u32_le(res.width)
+            w.push_u32_le(res.height)
+            w.push_u64_le(res.backing_addrs.len())
+            for j in 0..res.backing_addrs.len() { w.push_u64_le(res.backing_addrs[j]) }
+            w.push_u64_le(res.backing_lens.len())
+            for j in 0..res.backing_lens.len() { w.push_u32_le(res.backing_lens[j]) }
+            push_bytes(mut w, res.pixels.view_of())
+        }
+    }
+
+    write_modern_transport(mut w, bus.pci_input.transport)
+
+    write_modern_transport(mut w, bus.pci_vsock.transport)
+    w.push_u32_le(bus.pci_vsock.next_adb_host_port)
+    let non_adb_conns: u64 = 0
+    for i in 0..bus.pci_vsock.conns.len() {
+        if !bus.pci_vsock.conns[i].is_adb_bridge { non_adb_conns += 1 }
+    }
+    w.push_u64_le(non_adb_conns)
+    for i in 0..bus.pci_vsock.conns.len() {
+        let c = bus.pci_vsock.conns[i]
+        if !c.is_adb_bridge {
+            w.push_u32_le(c.guest_port)
+            w.push_u32_le(c.host_port)
+            push_str(mut w, c.service)
+            w.push_byte(if c.opened { 1 } else { 0 })
+            w.push_u32_le(c.rx_cnt)
+            w.push_u32_le(c.tx_cnt)
+            w.push_u32_le(c.peer_buf_alloc)
+            w.push_u32_le(c.peer_fwd_cnt)
+        }
+    }
+    // Only persist non-ADB rx_queue packets (ADB restarts fresh on host reconnect).
+    let non_adb_pkts: u64 = 0
+    for i in 0..bus.pci_vsock.rx_queue.len() {
+        let p = bus.pci_vsock.rx_queue[i]
+        if p.src_port < 15555 || p.dst_port != virtio.VSOCK_ADB_PORT { non_adb_pkts += 1 }
+    }
+    w.push_u64_le(non_adb_pkts)
+    for i in 0..bus.pci_vsock.rx_queue.len() {
+        let p = bus.pci_vsock.rx_queue[i]
+        if p.src_port < 15555 || p.dst_port != virtio.VSOCK_ADB_PORT {
+            w.push_u64_le(p.src_cid)
+            w.push_u64_le(p.dst_cid)
+            w.push_u32_le(p.src_port)
+            w.push_u32_le(p.dst_port)
+            w.push_u16_le(p.op)
+            w.push_u32_le(p.flags)
+            w.push_u32_le(p.buf_alloc)
+            w.push_u32_le(p.fwd_cnt)
+            push_bytes(mut w, p.payload.view_of())
+        }
+    }
+
+    // 6. Goldfish address space
+    w.push_u64_le(bus.addr_space.handles.len())
+    for i in 0..bus.addr_space.handles.len() {
+        let h = bus.addr_space.handles[i]
+        w.push_u32_le(h.id)
+        w.push_u64_le(h.ping_gpa)
+        w.push_byte(if h.subdevice_init { 1 } else { 0 })
+        w.push_u64_le(h.subdevice_type)
+    }
+    w.push_u32_le(bus.addr_space.next_handle)
+    w.push_u64_le(bus.addr_space.next_offset)
+    w.push_u32_le(bus.addr_space.page_size)
+    w.push_u32_le(bus.addr_space.status)
+    w.push_u64_le(bus.addr_space.block_size)
+    w.push_u64_le(bus.addr_space.block_offset)
+    w.push_u64_le(bus.addr_space.ping_gpa)
+    w.push_u32_le(bus.addr_space.reg_handle)
+    w.push_u64_le(bus.addr_space.phys_start)
+    w.push_byte(if bus.addr_space.ping_pending { 1 } else { 0 })
+    w.push_u32_le(bus.addr_space.ping_handle)
+
+    // 7. Goldfish pipe v2
+    w.push_u64_le(bus.gpipe.channels.len())
+    for i in 0..bus.gpipe.channels.len() {
+        let c = bus.gpipe.channels[i]
+        w.push_u32_le(c.id)
+        push_str(mut w, c.service_name)
+        w.push_u64_le(c.cmd_gpa)
+        w.push_byte(if c.opened { 1 } else { 0 })
+        w.push_byte(if c.wake_on_read { 1 } else { 0 })
+        w.push_byte(if c.closed { 1 } else { 0 })
+        push_bytes(mut w, c.handshake_buf.view_of())
+        push_bytes(mut w, c.rx_bytes.view_of())
+        w.push_u64_le(c.tx_count)
+    }
+    w.push_u32_le(bus.gpipe.next_id)
+    w.push_u64_le(bus.gpipe.signal_buf_gpa)
+    w.push_u32_le(bus.gpipe.signal_count)
+    w.push_u64_le(bus.gpipe.open_buf_gpa)
+    w.push_u32_le(bus.gpipe.last_cmd)
+    w.push_byte(if bus.gpipe.cmd_pending { 1 } else { 0 })
+    w.push_u32_le(bus.gpipe.active_signal_count)
+    w.push_u64_le(bus.gpipe.pending_signals_id.len())
+    for i in 0..bus.gpipe.pending_signals_id.len() { w.push_u32_le(bus.gpipe.pending_signals_id[i]) }
+    w.push_u64_le(bus.gpipe.pending_signals_flags.len())
+    for i in 0..bus.gpipe.pending_signals_flags.len() { w.push_u32_le(bus.gpipe.pending_signals_flags[i]) }
+
+    // 8. Goldfish GLES host metadata (actual GPU pixels/objects live in gl_journal.bin)
+    w.push_u32_le(bus.gles.fb_width)
+    w.push_u32_le(bus.gles.fb_height)
+    w.push_u32_le(bus.gles.fb_dpi)
+    w.push_u64_le(bus.gles.next_puid)
+    w.push_u32_le(bus.gles.next_handle)
+    w.push_u32_le(bus.gles.active_ctx_id)
+    w.push_u32_le(bus.gles.display0_cb)
+    w.push_u32_le(bus.gles.next_display_id)
+    let cbkeys = bus.gles.color_buffers.keys_view()
+    w.push_u64_le(cbkeys.len())
+    for i in 0..cbkeys.len() {
+        let k = cbkeys[i]
+        if bus.gles.color_buffers.get_view(k) is .Some(cb) {
+            w.push_u32_le(cb.id)
+            w.push_u32_le(cb.width)
+            w.push_u32_le(cb.height)
+            w.push_u32_le(cb.internal_format)
+            w.push_u32_le(cb.open_count)
+        }
+    }
+    let skeys = bus.gles.surfaces.keys_view()
+    w.push_u64_le(skeys.len())
+    for i in 0..skeys.len() {
+        let k = skeys[i]
+        if bus.gles.surfaces.get_view(k) is .Some(sf) {
+            w.push_u32_le(sf.id)
+            w.push_u32_le(sf.width)
+            w.push_u32_le(sf.height)
+            w.push_u32_le(sf.color_buffer_id)
+        }
+    }
+    w.push_u64_le(bus.gles.streams.len())
+    for i in 0..bus.gles.streams.len() {
+        let st = bus.gles.streams[i]
+        w.push_u32_le(st.conn_id)
+        w.push_u32_le(st.ctx_id)
+        w.push_byte(if st.got_flags { 1 } else { 0 })
+        let tail = if st.rx_pos < st.rx_buf.len() { st.rx_buf.slice(st.rx_pos, st.rx_buf.len()) } else { [] }
+        push_bytes(mut w, tail.view_of())
+    }
+
+    std.bytes.Bytes.into_vec(move w)
+}
+
+/// Restore `IoBus` device state from a binary blob produced by `encode_bus_snapshot`.
+pub fn decode_bus_snapshot(data: [u8], mut bus: hw.IoBus) fails { arch.VmmError } {
+    let r = SnapReader.from_slice(data)
+    r.need(8)?
+    let magic = [
+        r.data[0], r.data[1], r.data[2], r.data[3],
+        r.data[4], r.data[5], r.data[6], r.data[7]
+    ]
+    let expect = std.bytes.of_str("BLDDEV01")
+    for i in 0..8u64 {
+        if magic[i] != expect[i] {
+            fail arch.VmmError.new("invalid device snapshot magic")
+        }
+    }
+    r.pos = 8
+    let ver = r.read_u32()?
+    if ver != 1 {
+        fail arch.VmmError.new("unsupported device snapshot version: ${ver}")
+    }
+
+    // 1. Platform / IOAPIC / PIC / PIT / CMOS
+    bus.platform.port61_state = r.read_u8()?
+    bus.platform.cmos_index = r.read_u8()?
+    bus.platform.pci_addr = r.read_u32()?
+    bus.platform.ioapic_sel = r.read_u32()?
+    bus.platform.ioapic_id = r.read_u32()?
+    for i in 0..24u64 { bus.platform.ioapic_lo[i] = r.read_u32()? }
+    for i in 0..24u64 { bus.platform.ioapic_hi[i] = r.read_u32()? }
+    bus.platform.pic1_mask = r.read_u8()?
+    bus.platform.pic2_mask = r.read_u8()?
+    bus.platform.pit_counter = r.read_u16()?
+    bus.platform.pm_timer = r.read_u32()?
+
+    // 2. UART 16550A
+    bus.uart.ier = r.read_u8()?
+    bus.uart.fcr = r.read_u8()?
+    bus.uart.lcr = r.read_u8()?
+    bus.uart.mcr = r.read_u8()?
+    bus.uart.scr = r.read_u8()?
+    bus.uart.dll = r.read_u8()?
+    bus.uart.dlm = r.read_u8()?
+    bus.uart.rx_fifo = r.read_bytes()?
+
+    // 3. PCI bus
+    bus.pci.config_addr = r.read_u32()?
+    let dn = r.read_u64()?
+    let devs: Vec<hw.PciDevice> = Vec.with_capacity(dn)
+    for _i in 0..dn {
+        let cfg = r.read_bytes()?
+        let bsizes: [u32; 6] = [0, 0, 0, 0, 0, 0]
+        let bbases: [u32; 6] = [0, 0, 0, 0, 0, 0]
+        let bio: [bool; 6] = [false, false, false, false, false, false]
+        let bprob: [bool; 6] = [false, false, false, false, false, false]
+        for b in 0..6u64 { bsizes[b] = r.read_u32()? }
+        for b in 0..6u64 { bbases[b] = r.read_u32()? }
+        for b in 0..6u64 { bio[b] = r.read_bool()? }
+        for b in 0..6u64 { bprob[b] = r.read_bool()? }
+        devs.push(hw.PciDevice {
+            config: cfg
+            bar_sizes: bsizes
+            bar_bases: bbases
+            bar_is_io: bio
+            bar_probing: bprob
+        })
+    }
+    bus.pci.devices = devs
+
+    // 4. Legacy VirtIO-PCI devices
+    read_legacy_transport(mut r, mut bus.pci_blk0.transport)?
+    read_legacy_transport(mut r, mut bus.pci_blk1.transport)?
+    read_legacy_transport(mut r, mut bus.pci_blk2.transport)?
+    read_legacy_transport(mut r, mut bus.pci_blk3.transport)?
+    read_legacy_transport(mut r, mut bus.pci_con.transport)?
+    read_legacy_transport(mut r, mut bus.pci_rng.transport)?
+    bus.pci_rng.state = r.read_u64()?
+    read_legacy_transport(mut r, mut bus.pci_net.transport)?
+    read_legacy_transport(mut r, mut bus.pci_con1.transport)?
+
+    // 5. Modern VirtIO-PCI devices
+    read_modern_transport(mut r, mut bus.pci_gpu.transport)?
+    bus.pci_gpu.scanout_res_id = r.read_u32()?
+    let rn = r.read_u64()?
+    let rmap: Map<u32, virtio.GpuRes2dHost> = Map.new()
+    for _i in 0..rn {
+        let id = r.read_u32()?
+        let fmt = r.read_u32()?
+        let rw = r.read_u32()?
+        let rh = r.read_u32()?
+        let ban = r.read_u64()?
+        let ba: Vec<u64> = Vec.with_capacity(ban)
+        for _j in 0..ban { ba.push(r.read_u64()?) }
+        let bln = r.read_u64()?
+        let bl: Vec<u32> = Vec.with_capacity(bln)
+        for _j in 0..bln { bl.push(r.read_u32()?) }
+        let px = r.read_bytes()?
+        rmap.insert(id, virtio.GpuRes2dHost {
+            id, format: fmt, width: rw, height: rh,
+            backing_addrs: ba, backing_lens: bl, pixels: px
+        })
+    }
+    bus.pci_gpu.resources = rmap
+
+    read_modern_transport(mut r, mut bus.pci_input.transport)?
+
+    read_modern_transport(mut r, mut bus.pci_vsock.transport)?
+    bus.pci_vsock.next_adb_host_port = r.read_u32()?
+    let cn = r.read_u64()?
+    let conns: Vec<virtio.VsockConn> = Vec.with_capacity(cn)
+    for _i in 0..cn {
+        conns.push(virtio.VsockConn {
+            guest_port: r.read_u32()?
+            host_port: r.read_u32()?
+            service: r.read_str()?
+            opened: r.read_bool()?
+            rx_cnt: r.read_u32()?
+            tx_cnt: r.read_u32()?
+            peer_buf_alloc: r.read_u32()?
+            peer_fwd_cnt: r.read_u32()?
+            is_adb_bridge: false
+        })
+    }
+    bus.pci_vsock.conns = conns
+    let pn = r.read_u64()?
+    let pkts: Vec<virtio.VsockPacket> = Vec.with_capacity(pn)
+    for _i in 0..pn {
+        pkts.push(virtio.VsockPacket {
+            src_cid: r.read_u64()?
+            dst_cid: r.read_u64()?
+            src_port: r.read_u32()?
+            dst_port: r.read_u32()?
+            op: r.read_u16()?
+            flags: r.read_u32()?
+            buf_alloc: r.read_u32()?
+            fwd_cnt: r.read_u32()?
+            payload: r.read_bytes()?
+        })
+    }
+    bus.pci_vsock.rx_queue = pkts
+    // Clear host-side ADB socket state so a fresh `adb connect` works cleanly after restore.
+    bus.pci_vsock.adb_tcp_client = 0
+    bus.pci_vsock.adb_connected = false
+    bus.pci_vsock.adb_credit_requested = false
+    bus.pci_vsock.adb_tx_queue = []
+
+    // 6. Goldfish address space
+    let ahn = r.read_u64()?
+    let ahs: Vec<hw.AsHandle> = Vec.with_capacity(ahn)
+    for _i in 0..ahn {
+        ahs.push(hw.AsHandle {
+            id: r.read_u32()?
+            ping_gpa: r.read_u64()?
+            subdevice_init: r.read_bool()?
+            subdevice_type: r.read_u64()?
+        })
+    }
+    bus.addr_space.handles = ahs
+    bus.addr_space.next_handle = r.read_u32()?
+    bus.addr_space.next_offset = r.read_u64()?
+    bus.addr_space.page_size = r.read_u32()?
+    bus.addr_space.status = r.read_u32()?
+    bus.addr_space.block_size = r.read_u64()?
+    bus.addr_space.block_offset = r.read_u64()?
+    bus.addr_space.ping_gpa = r.read_u64()?
+    bus.addr_space.reg_handle = r.read_u32()?
+    bus.addr_space.phys_start = r.read_u64()?
+    bus.addr_space.ping_pending = r.read_bool()?
+    bus.addr_space.ping_handle = r.read_u32()?
+
+    // 7. Goldfish pipe v2
+    let chn = r.read_u64()?
+    let chs: Vec<hw.PipeChannel> = Vec.with_capacity(chn)
+    for _i in 0..chn {
+        chs.push(hw.PipeChannel {
+            id: r.read_u32()?
+            service_name: r.read_str()?
+            cmd_gpa: r.read_u64()?
+            opened: r.read_bool()?
+            wake_on_read: r.read_bool()?
+            closed: r.read_bool()?
+            handshake_buf: r.read_bytes()?
+            rx_bytes: r.read_bytes()?
+            tx_count: r.read_u64()?
+        })
+    }
+    bus.gpipe.channels = chs
+    bus.gpipe.next_id = r.read_u32()?
+    bus.gpipe.signal_buf_gpa = r.read_u64()?
+    bus.gpipe.signal_count = r.read_u32()?
+    bus.gpipe.open_buf_gpa = r.read_u64()?
+    bus.gpipe.last_cmd = r.read_u32()?
+    bus.gpipe.cmd_pending = r.read_bool()?
+    bus.gpipe.active_signal_count = r.read_u32()?
+    let pin = r.read_u64()?
+    let pids: Vec<u32> = Vec.with_capacity(pin)
+    for _i in 0..pin { pids.push(r.read_u32()?) }
+    bus.gpipe.pending_signals_id = pids
+    let pfn = r.read_u64()?
+    let pflags: Vec<u32> = Vec.with_capacity(pfn)
+    for _i in 0..pfn { pflags.push(r.read_u32()?) }
+    bus.gpipe.pending_signals_flags = pflags
+
+    // 8. Goldfish GLES host metadata
+    bus.gles.fb_width = r.read_u32()?
+    bus.gles.fb_height = r.read_u32()?
+    bus.gles.fb_dpi = r.read_u32()?
+    bus.gles.next_puid = r.read_u64()?
+    bus.gles.next_handle = r.read_u32()?
+    bus.gles.active_ctx_id = r.read_u32()?
+    bus.gles.display0_cb = r.read_u32()?
+    bus.gles.next_display_id = r.read_u32()?
+    let cbn = r.read_u64()?
+    let cbs: Map<u32, gfx.ColorBuffer> = Map.new()
+    for _i in 0..cbn {
+        let id = r.read_u32()?
+        let w = r.read_u32()?
+        let h = r.read_u32()?
+        let fmt = r.read_u32()?
+        let oc = r.read_u32()?
+        let px_sz = w.to_u64() * h.to_u64() * 4
+        let safe_sz = if px_sz > 16 * 1024 * 1024 { 0u64 } else { px_sz }
+        cbs.insert(id, gfx.ColorBuffer {
+            id, width: w, height: h, internal_format: fmt, open_count: oc,
+            pixels: Vec.filled<u8>(safe_sz, 0)
+        })
+    }
+    bus.gles.color_buffers = cbs
+    let sfn = r.read_u64()?
+    let sfs: Map<u32, gfx.WindowSurface> = Map.new()
+    for _i in 0..sfn {
+        let id = r.read_u32()?
+        sfs.insert(id, gfx.WindowSurface {
+            id
+            width: r.read_u32()?
+            height: r.read_u32()?
+            color_buffer_id: r.read_u32()?
+        })
+    }
+    bus.gles.surfaces = sfs
+    let stn = r.read_u64()?
+    let sts: Vec<gfx.GlesStreamState> = Vec.with_capacity(stn)
+    for _i in 0..stn {
+        sts.push(gfx.GlesStreamState {
+            conn_id: r.read_u32()?
+            ctx_id: r.read_u32()?
+            got_flags: r.read_bool()?
+            rx_buf: r.read_bytes()?
+            rx_pos: 0
+        })
+    }
+    bus.gles.streams = sts
+}
+
+/// Encode `vcpus.bin`: header + per-vCPU opaque WHPX state blobs.
+pub fn encode_vcpus_header(vcpu_count: u32, ram_size: u64, as_ram_size: u64, blobs: [Vec<u8>]) -> Vec<u8> {
+    let w = std.bytes.Bytes.with_capacity(65536 * blobs.len() + 64)
+    w.push_str("BLDSNAP1")
+    w.push_u32_le(vcpu_count)
+    w.push_u64_le(ram_size)
+    w.push_u64_le(as_ram_size)
+    for i in 0..blobs.len() {
+        push_bytes(mut w, blobs[i].view_of())
+    }
+    std.bytes.Bytes.into_vec(move w)
+}
+
+/// Decode `vcpus.bin` into `(vcpu_count, ram_size, as_ram_size, blobs)`.
+pub fn decode_vcpus_header(data: [u8]) -> (u32, u64, u64, Vec<Vec<u8>>) fails { arch.VmmError } {
+    let r = SnapReader.from_slice(data)
+    r.need(8)?
+    let expect = std.bytes.of_str("BLDSNAP1")
+    for i in 0..8u64 {
+        if r.data[i] != expect[i] {
+            fail arch.VmmError.new("invalid vCPU snapshot magic")
+        }
+    }
+    r.pos = 8
+    let vcpu_count = r.read_u32()?
+    let ram_size = r.read_u64()?
+    let as_ram_size = r.read_u64()?
+    let blobs: Vec<Vec<u8>> = Vec.with_capacity(vcpu_count.to_u64())
+    for _i in 0..vcpu_count {
+        blobs.push(r.read_bytes()?)
+    }
+    (vcpu_count, ram_size, as_ram_size, blobs)
+}

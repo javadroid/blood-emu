@@ -26,6 +26,10 @@ pub shareable extern service WhpxSys {
     fn vcpu_create(part: u64, vp: u32) -> i32 = "whpx_vcpu_create";
     fn vcpu_set_wait_for_sipi(part: u64, vp: u32) -> i32 = "whpx_vcpu_set_wait_for_sipi";
     fn vcpu_cancel(part: u64, vp: u32) -> i32 = "whpx_vcpu_cancel";
+    fn vcpu_save_state(part: u64, vp: u32, @ptr mut dst: [u8], dst_cap: u32) -> i32 = "whpx_vcpu_save_state";
+    fn vcpu_load_state(part: u64, vp: u32, @ptr src: [u8], src_len: u32) -> i32 = "whpx_vcpu_load_state";
+    fn ram_save_sparse(ram_ptr: u64, ram_size: u64, as_ptr: u64, as_size: u64, @ptr path: [u8]) -> i32 = "whpx_ram_save_sparse";
+    fn ram_load_sparse(ram_ptr: u64, ram_size: u64, as_ptr: u64, as_size: u64, @ptr path: [u8]) -> i32 = "whpx_ram_load_sparse";
     fn vcpu_set_regs(part: u64, vp: u32, regs: arch.X64Regs) -> i32 = "whpx_vcpu_set_regs";
     fn vcpu_get_regs(part: u64, vp: u32, mut regs: arch.X64Regs) -> i32 = "whpx_vcpu_get_regs";
     fn vcpu_run(part: u64, vp: u32, mut out_exit: arch.WhpxExitRaw) -> i32 = "whpx_vcpu_run";

@@ -733,3 +733,298 @@ void whpx_watchdog_stop(uint64_t handle) {
     }
     free(wd);
 }
+
+/* ---- VM Snapshot Save / Restore (vCPU full state + sparse guest RAM) ---- */
+
+static const WHV_REGISTER_NAME g_snap_regs[52] = {
+    WHvX64RegisterRax, WHvX64RegisterRbx, WHvX64RegisterRcx, WHvX64RegisterRdx,
+    WHvX64RegisterRsi, WHvX64RegisterRdi, WHvX64RegisterRsp, WHvX64RegisterRbp,
+    WHvX64RegisterR8,  WHvX64RegisterR9,  WHvX64RegisterR10, WHvX64RegisterR11,
+    WHvX64RegisterR12, WHvX64RegisterR13, WHvX64RegisterR14, WHvX64RegisterR15,
+    WHvX64RegisterRip, WHvX64RegisterRflags,
+    WHvX64RegisterCr0, WHvX64RegisterCr2, WHvX64RegisterCr3, WHvX64RegisterCr4, WHvX64RegisterCr8,
+    WHvX64RegisterDr0, WHvX64RegisterDr1, WHvX64RegisterDr2, WHvX64RegisterDr3,
+    WHvX64RegisterDr6, WHvX64RegisterDr7,
+    WHvX64RegisterXCr0,
+    WHvX64RegisterCs, WHvX64RegisterDs, WHvX64RegisterEs, WHvX64RegisterFs,
+    WHvX64RegisterGs, WHvX64RegisterSs, WHvX64RegisterTr, WHvX64RegisterLdtr,
+    WHvX64RegisterGdtr, WHvX64RegisterIdtr,
+    WHvX64RegisterTsc, WHvX64RegisterEfer, WHvX64RegisterKernelGsBase, WHvX64RegisterApicBase,
+    WHvX64RegisterPat, WHvX64RegisterSysenterCs, WHvX64RegisterSysenterEip, WHvX64RegisterSysenterEsp,
+    WHvX64RegisterStar, WHvX64RegisterLstar, WHvX64RegisterCstar, WHvX64RegisterSfmask
+};
+
+static const WHV_REGISTER_NAME g_snap_opt_regs[5] = {
+    WHvX64RegisterTscAux,
+    WHvX64RegisterMsrIa32MiscEnable,
+    WHvRegisterInternalActivityState,
+    WHvRegisterInterruptState,
+    WHvRegisterPendingInterruption
+};
+
+#define SNAP_VP_MAGIC 0x50565342u /* "BSVP" */
+
+int32_t whpx_vcpu_save_state(uint64_t part, uint32_t vp, uint8_t* dst, uint32_t dst_cap) {
+    if (part == 0 || !dst) return -1;
+    WHV_PARTITION_HANDLE ph = (WHV_PARTITION_HANDLE)(uintptr_t)part;
+
+    WHV_REGISTER_VALUE vals[52];
+    memset(vals, 0, sizeof(vals));
+    HRESULT hr = WHvGetVirtualProcessorRegisters(ph, vp, g_snap_regs, 52, vals);
+    g_last_hr = (int32_t)hr;
+    if (FAILED(hr)) return (int32_t)hr;
+
+    WHV_REGISTER_VALUE opt_vals[5];
+    memset(opt_vals, 0, sizeof(opt_vals));
+    uint32_t opt_mask = 0;
+    for (uint32_t i = 0; i < 5; ++i) {
+        if (SUCCEEDED(WHvGetVirtualProcessorRegisters(ph, vp, &g_snap_opt_regs[i], 1, &opt_vals[i]))) {
+            opt_mask |= (1u << i);
+        }
+    }
+
+    uint8_t* xsave_buf = (uint8_t*)calloc(1, 16384);
+    uint8_t* lapic_buf = (uint8_t*)calloc(1, 16384);
+    if (!xsave_buf || !lapic_buf) {
+        free(xsave_buf);
+        free(lapic_buf);
+        return -2;
+    }
+    UINT32 xsave_len = 0;
+    if (FAILED(WHvGetVirtualProcessorState(ph, vp, WHvVirtualProcessorStateTypeXsaveState, xsave_buf, 16384, &xsave_len))) {
+        xsave_len = 0;
+        WHvGetVirtualProcessorXsaveState(ph, vp, xsave_buf, 16384, &xsave_len);
+    }
+    UINT32 lapic_len = 0;
+    if (FAILED(WHvGetVirtualProcessorState(ph, vp, WHvVirtualProcessorStateTypeInterruptControllerState2, lapic_buf, 16384, &lapic_len))) {
+        lapic_len = 0;
+        WHvGetVirtualProcessorInterruptControllerState2(ph, vp, lapic_buf, 16384, &lapic_len);
+    }
+
+    uint64_t need = 4u + 4u + sizeof(vals) + 4u + sizeof(opt_vals) + 4u + xsave_len + 4u + lapic_len;
+    if (need > (uint64_t)dst_cap) {
+        free(xsave_buf);
+        free(lapic_buf);
+        return -3;
+    }
+
+    uint32_t off = 0;
+    uint32_t magic = SNAP_VP_MAGIC;
+    uint32_t reg_count = 52;
+    memcpy(dst + off, &magic, 4); off += 4;
+    memcpy(dst + off, &reg_count, 4); off += 4;
+    memcpy(dst + off, vals, sizeof(vals)); off += (uint32_t)sizeof(vals);
+    memcpy(dst + off, &opt_mask, 4); off += 4;
+    memcpy(dst + off, opt_vals, sizeof(opt_vals)); off += (uint32_t)sizeof(opt_vals);
+    memcpy(dst + off, &xsave_len, 4); off += 4;
+    if (xsave_len > 0) { memcpy(dst + off, xsave_buf, xsave_len); off += xsave_len; }
+    memcpy(dst + off, &lapic_len, 4); off += 4;
+    if (lapic_len > 0) { memcpy(dst + off, lapic_buf, lapic_len); off += lapic_len; }
+
+    free(xsave_buf);
+    free(lapic_buf);
+    return (int32_t)off;
+}
+
+int32_t whpx_vcpu_load_state(uint64_t part, uint32_t vp, const uint8_t* src, uint32_t src_len) {
+    if (part == 0 || !src || src_len < 16) return -1;
+    WHV_PARTITION_HANDLE ph = (WHV_PARTITION_HANDLE)(uintptr_t)part;
+
+    uint32_t off = 0;
+    uint32_t magic = 0, reg_count = 0;
+    memcpy(&magic, src + off, 4); off += 4;
+    memcpy(&reg_count, src + off, 4); off += 4;
+    if (magic != SNAP_VP_MAGIC || reg_count != 52) return -2;
+
+    WHV_REGISTER_VALUE vals[52];
+    if (off + sizeof(vals) + 4u + 5u * sizeof(WHV_REGISTER_VALUE) + 8u > src_len) return -3;
+    memcpy(vals, src + off, sizeof(vals)); off += (uint32_t)sizeof(vals);
+
+    uint32_t opt_mask = 0;
+    WHV_REGISTER_VALUE opt_vals[5];
+    memcpy(&opt_mask, src + off, 4); off += 4;
+    memcpy(opt_vals, src + off, sizeof(opt_vals)); off += (uint32_t)sizeof(opt_vals);
+
+    uint32_t xsave_len = 0;
+    memcpy(&xsave_len, src + off, 4); off += 4;
+    if (off + xsave_len + 4u > src_len) return -4;
+    const uint8_t* xsave_ptr = src + off; off += xsave_len;
+
+    uint32_t lapic_len = 0;
+    memcpy(&lapic_len, src + off, 4); off += 4;
+    if (off + lapic_len > src_len) return -5;
+    const uint8_t* lapic_ptr = src + off; off += lapic_len;
+
+    // 1) Pre-restore mode & paging & XCR0 registers so segments and XSAVE accept valid state.
+    WHV_REGISTER_NAME pre_names[5] = {
+        WHvX64RegisterCr0, WHvX64RegisterCr4, WHvX64RegisterEfer, WHvX64RegisterCr3, WHvX64RegisterXCr0
+    };
+    WHV_REGISTER_VALUE pre_vals[5] = { vals[18], vals[21], vals[41], vals[20], vals[29] };
+    WHvSetVirtualProcessorRegisters(ph, vp, pre_names, 5, pre_vals);
+
+    // 2) Restore full architectural register batch.
+    HRESULT hr = WHvSetVirtualProcessorRegisters(ph, vp, g_snap_regs, 52, vals);
+    g_last_hr = (int32_t)hr;
+    if (FAILED(hr)) return (int32_t)hr;
+
+    // 3) Optional MSRs (TscAux, MsrIa32MiscEnable) best-effort.
+    for (uint32_t i = 0; i < 2; ++i) {
+        if (opt_mask & (1u << i)) {
+            WHvSetVirtualProcessorRegisters(ph, vp, &g_snap_opt_regs[i], 1, &opt_vals[i]);
+        }
+    }
+
+    // 4) XSAVE state.
+    if (xsave_len > 0) {
+        if (FAILED(WHvSetVirtualProcessorState(ph, vp, WHvVirtualProcessorStateTypeXsaveState, xsave_ptr, xsave_len))) {
+            WHvSetVirtualProcessorXsaveState(ph, vp, xsave_ptr, xsave_len);
+        }
+    }
+
+    // 5) Local APIC state.
+    if (lapic_len > 0) {
+        if (FAILED(WHvSetVirtualProcessorState(ph, vp, WHvVirtualProcessorStateTypeInterruptControllerState2, lapic_ptr, lapic_len))) {
+            WHvSetVirtualProcessorInterruptControllerState2(ph, vp, lapic_ptr, lapic_len);
+        }
+    }
+
+    // 6) Activity / interrupt shadow / pending interruption LAST.
+    for (uint32_t i = 2; i < 5; ++i) {
+        if (opt_mask & (1u << i)) {
+            WHvSetVirtualProcessorRegisters(ph, vp, &g_snap_opt_regs[i], 1, &opt_vals[i]);
+        }
+    }
+    return 0;
+}
+
+#define SNAP_RAM_BUF_CAP (4u * 1024u * 1024u)
+
+static int32_t ram_write_all(HANDLE h, const uint8_t* data, uint32_t len) {
+    uint32_t done = 0;
+    while (done < len) {
+        DWORD put = 0;
+        if (!WriteFile(h, data + done, len - done, &put, NULL) || put == 0) return -1;
+        done += (uint32_t)put;
+    }
+    return 0;
+}
+
+static int32_t ram_read_all(HANDLE h, uint8_t* data, uint32_t len) {
+    uint32_t done = 0;
+    while (done < len) {
+        DWORD got = 0;
+        if (!ReadFile(h, data + done, len - done, &got, NULL) || got == 0) return -1;
+        done += (uint32_t)got;
+    }
+    return 0;
+}
+
+static int page_is_nonzero(const uint8_t* p) {
+    const uint64_t* p64 = (const uint64_t*)p;
+    for (int k = 0; k < 512; ++k) {
+        if (p64[k] != 0) return 1;
+    }
+    return 0;
+}
+
+static int32_t save_ram_stream(HANDLE h, const uint8_t* base, uint64_t size, uint8_t* io_buf) {
+    LARGE_INTEGER count_pos, cur_pos;
+    LARGE_INTEGER zero; zero.QuadPart = 0;
+    if (!SetFilePointerEx(h, zero, &count_pos, FILE_CURRENT)) return -1;
+    uint64_t count = 0;
+    if (ram_write_all(h, (const uint8_t*)&count, 8) != 0) return -2;
+
+    uint32_t pages = (uint32_t)(size / 4096ull);
+    uint32_t used = 0;
+    for (uint32_t pg = 0; pg < pages; ++pg) {
+        const uint8_t* p = base + (uint64_t)pg * 4096ull;
+        if (!page_is_nonzero(p)) continue;
+        if (used + 4100u > SNAP_RAM_BUF_CAP) {
+            if (ram_write_all(h, io_buf, used) != 0) return -3;
+            used = 0;
+        }
+        memcpy(io_buf + used, &pg, 4);
+        memcpy(io_buf + used + 4, p, 4096);
+        used += 4100u;
+        count++;
+    }
+    if (used > 0 && ram_write_all(h, io_buf, used) != 0) return -4;
+
+    if (!SetFilePointerEx(h, zero, &cur_pos, FILE_CURRENT)) return -5;
+    if (!SetFilePointerEx(h, count_pos, NULL, FILE_BEGIN)) return -6;
+    if (ram_write_all(h, (const uint8_t*)&count, 8) != 0) return -7;
+    if (!SetFilePointerEx(h, cur_pos, NULL, FILE_BEGIN)) return -8;
+    return 0;
+}
+
+static int32_t load_ram_stream(HANDLE h, uint8_t* base, uint64_t size, uint8_t* io_buf) {
+    memset(base, 0, (size_t)size);
+    uint64_t count = 0;
+    if (ram_read_all(h, (uint8_t*)&count, 8) != 0) return -1;
+    uint32_t pages = (uint32_t)(size / 4096ull);
+    uint32_t batch_cap = SNAP_RAM_BUF_CAP / 4100u;
+    uint64_t rem = count;
+    while (rem > 0) {
+        uint32_t take = (rem > (uint64_t)batch_cap) ? batch_cap : (uint32_t)rem;
+        uint32_t bytes = take * 4100u;
+        if (ram_read_all(h, io_buf, bytes) != 0) return -2;
+        for (uint32_t i = 0; i < take; ++i) {
+            const uint8_t* rec = io_buf + i * 4100u;
+            uint32_t pg = 0;
+            memcpy(&pg, rec, 4);
+            if (pg >= pages) return -3;
+            memcpy(base + (uint64_t)pg * 4096ull, rec + 4, 4096);
+        }
+        rem -= take;
+    }
+    return 0;
+}
+
+int32_t whpx_ram_save_sparse(uint64_t ram_ptr, uint64_t ram_size, uint64_t as_ptr, uint64_t as_size, const char* path) {
+    if (!ram_ptr || !path) return -1;
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -2;
+    uint8_t* io_buf = (uint8_t*)malloc(SNAP_RAM_BUF_CAP);
+    if (!io_buf) { CloseHandle(h); return -3; }
+
+    int32_t rc = 0;
+    const char magic[8] = "BLDRAM01";
+    if (ram_write_all(h, (const uint8_t*)magic, 8) != 0 ||
+        ram_write_all(h, (const uint8_t*)&ram_size, 8) != 0 ||
+        ram_write_all(h, (const uint8_t*)&as_size, 8) != 0) {
+        rc = -4;
+    } else if (save_ram_stream(h, (const uint8_t*)(uintptr_t)ram_ptr, ram_size, io_buf) != 0) {
+        rc = -5;
+    } else if (as_ptr && as_size > 0 && save_ram_stream(h, (const uint8_t*)(uintptr_t)as_ptr, as_size, io_buf) != 0) {
+        rc = -6;
+    }
+    if (rc == 0) FlushFileBuffers(h);
+    free(io_buf);
+    CloseHandle(h);
+    return rc;
+}
+
+int32_t whpx_ram_load_sparse(uint64_t ram_ptr, uint64_t ram_size, uint64_t as_ptr, uint64_t as_size, const char* path) {
+    if (!ram_ptr || !path) return -1;
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -2;
+    uint8_t* io_buf = (uint8_t*)malloc(SNAP_RAM_BUF_CAP);
+    if (!io_buf) { CloseHandle(h); return -3; }
+
+    int32_t rc = 0;
+    char magic[8];
+    uint64_t file_ram_sz = 0, file_as_sz = 0;
+    if (ram_read_all(h, (uint8_t*)magic, 8) != 0 || memcmp(magic, "BLDRAM01", 8) != 0 ||
+        ram_read_all(h, (uint8_t*)&file_ram_sz, 8) != 0 ||
+        ram_read_all(h, (uint8_t*)&file_as_sz, 8) != 0 ||
+        file_ram_sz != ram_size || file_as_sz != as_size) {
+        rc = -4;
+    } else if (load_ram_stream(h, (uint8_t*)(uintptr_t)ram_ptr, ram_size, io_buf) != 0) {
+        rc = -5;
+    } else if (as_ptr && as_size > 0 && load_ram_stream(h, (uint8_t*)(uintptr_t)as_ptr, as_size, io_buf) != 0) {
+        rc = -6;
+    }
+    free(io_buf);
+    CloseHandle(h);
+    return rc;
+}

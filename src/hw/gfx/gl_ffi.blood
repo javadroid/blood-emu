@@ -24,6 +24,9 @@ pub shareable extern service GlSys {
     fn attach_window(hwnd: u64) = "gl_shim_attach_window";
     fn release_thread() = "gl_shim_release_thread";
     fn present_cb(cb_id: u32) -> i32 = "gl_shim_present_cb";
+    fn journal_enable(enable: i32) = "gl_shim_journal_enable";
+    fn save_journal(@ptr path: [u8]) -> i32 = "gl_shim_save_journal";
+    fn load_journal(@ptr path: [u8]) -> i32 = "gl_shim_load_journal";
     fn exec_packet(
         ctx_id: u32, op: u32,
         @ptr args: [u8], args_len: u32,

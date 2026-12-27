@@ -102,6 +102,121 @@ pub fn IoBus.new_with_disks(
     }
 }
 
+/// Independent VirtIO-blk device group extracted from `IoBus` during SMP execution
+/// so disk I/O runs concurrently with OpenGL ES / WGL rendering and IOAPIC/vsock.
+pub struct BlkBus {
+    pub pci_blk0: virtio.VirtioPciBlk
+    pub pci_blk1: virtio.VirtioPciBlk
+    pub pci_blk2: virtio.VirtioPciBlk
+    pub pci_blk3: virtio.VirtioPciBlk
+}
+
+pub fn BlkBus.owns_port(port: u32) -> bool {
+    (port >= 0xC000 && port < 0xC300) || (port >= 0xC500 && port < 0xC600)
+}
+
+pub fn BlkBus.pio_in(mut blk: BlkBus, port: u32, size: u32) -> u32 {
+    let slot = (port - 0xC000) / 0x100
+    let off = (port - 0xC000) % 0x100
+    if slot == 0 { return blk.pci_blk0.transport.read_port(off, size) }
+    if slot == 1 { return blk.pci_blk1.transport.read_port(off, size) }
+    if slot == 2 { return blk.pci_blk2.transport.read_port(off, size) }
+    if slot == 5 { return blk.pci_blk3.transport.read_port(off, size) }
+    0xFFFF_FFFF
+}
+
+pub fn BlkBus.pio_out(mut blk: BlkBus, port: u32, size: u32, val: u64) {
+    let v32 = (val & 0xFFFF_FFFF).to_u32()
+    let slot = (port - 0xC000) / 0x100
+    let off = (port - 0xC000) % 0x100
+    if slot == 0 { blk.pci_blk0.transport.write_port(off, size, v32); return }
+    if slot == 1 { blk.pci_blk1.transport.write_port(off, size, v32); return }
+    if slot == 2 { blk.pci_blk2.transport.write_port(off, size, v32); return }
+    if slot == 5 { blk.pci_blk3.transport.write_port(off, size, v32); return }
+}
+
+/// Service notified VirtIO-blk queues and return a 4-bit IRQ mask:
+/// bit 0 = GSI 16 (`vda`), bit 1 = GSI 17 (`vdb`), bit 2 = GSI 18 (`vdc`), bit 3 = GSI 21 (`vdd`).
+pub fn BlkBus.service_virtio_blk(
+    mut blk: BlkBus,
+    mut mem: vmm.GuestMemory
+) -> u32 needs { vmm.WhpxSys, img.DiskSys } {
+    let mask: u32 = 0
+    if blk.pci_blk0.transport.notify_pending is .Some(_) {
+        if blk.pci_blk0.process_host(mut mem) { mask |= 1 }
+    }
+    if blk.pci_blk1.transport.notify_pending is .Some(_) {
+        if blk.pci_blk1.process_host(mut mem) { mask |= 2 }
+    }
+    if blk.pci_blk2.transport.notify_pending is .Some(_) {
+        if blk.pci_blk2.process_host(mut mem) { mask |= 4 }
+    }
+    if blk.pci_blk3.transport.notify_pending is .Some(_) {
+        if blk.pci_blk3.process_host(mut mem) { mask |= 8 }
+    }
+    mask
+}
+
+/// Independent graphics & goldfish_pipe group extracted from `IoBus` during SMP execution
+/// so OpenGL ES / WGL rendering never blocks VirtIO-blk I/O.
+pub struct GfxBus {
+    pub gpipe: GoldfishPipe
+    pub gles: gfx.GoldfishGlesHost
+    pub fb: display.Framebuffer
+}
+
+pub fn GfxBus.owns_mmio(gpa: u64) -> bool {
+    gpa >= 0xD000_5000 && gpa < 0xD000_7000
+}
+
+pub fn GfxBus.mmio_read(mut g: GfxBus, gpa: u64) -> u64 {
+    g.gpipe.read_reg(gpa - 0xD000_5000).to_u64()
+}
+
+pub fn GfxBus.mmio_write(mut g: GfxBus, gpa: u64, val: u64) {
+    g.gpipe.write_reg(gpa - 0xD000_5000, (val & 0xFFFF_FFFF).to_u32())
+}
+
+pub fn GfxBus.service_goldfish_pipe(
+    mut g: GfxBus,
+    mut mem: vmm.GuestMemory
+) -> bool needs { vmm.WhpxSys, gfx.GlSys } {
+    if g.gpipe.cmd_pending {
+        return g.gpipe.service_cmd_host(mut mem, mut g.gles, mut g.fb)
+    }
+    false
+}
+
+pub fn IoBus.take_blk_bus(mut bus: IoBus) -> BlkBus {
+    let b0 = std.mem.replace(mut bus.pci_blk0, virtio.VirtioPciBlk.new(img.FileCowDisk.empty(0, ""), 16))
+    let b1 = std.mem.replace(mut bus.pci_blk1, virtio.VirtioPciBlk.new(img.FileCowDisk.empty(0, ""), 17))
+    let b2 = std.mem.replace(mut bus.pci_blk2, virtio.VirtioPciBlk.new(img.FileCowDisk.empty(0, ""), 18))
+    let b3 = std.mem.replace(mut bus.pci_blk3, virtio.VirtioPciBlk.new(img.FileCowDisk.empty(0, ""), 21))
+    BlkBus { pci_blk0: move b0, pci_blk1: move b1, pci_blk2: move b2, pci_blk3: move b3 }
+}
+
+pub fn IoBus.put_blk_bus(mut bus: IoBus, move blk: BlkBus) {
+    let BlkBus { pci_blk0, pci_blk1, pci_blk2, pci_blk3 } = move blk
+    bus.pci_blk0 = move pci_blk0
+    bus.pci_blk1 = move pci_blk1
+    bus.pci_blk2 = move pci_blk2
+    bus.pci_blk3 = move pci_blk3
+}
+
+pub fn IoBus.take_gfx_bus(mut bus: IoBus) -> GfxBus {
+    let gp = std.mem.replace(mut bus.gpipe, GoldfishPipe.new())
+    let gl = std.mem.replace(mut bus.gles, gfx.GoldfishGlesHost.new(1, 1))
+    let fb = std.mem.replace(mut bus.fb, display.Framebuffer.new(1, 1, 0))
+    GfxBus { gpipe: move gp, gles: move gl, fb: move fb }
+}
+
+pub fn IoBus.put_gfx_bus(mut bus: IoBus, move g: GfxBus) {
+    let GfxBus { gpipe, gles, fb } = move g
+    bus.gpipe = move gpipe
+    bus.gles = move gles
+    bus.fb = move fb
+}
+
 pub fn IoBus.close_disks(mut bus: IoBus) needs { img.DiskSys } {
     // Persistent (write-through) disks: flush host file buffers before closing
     bus.pci_blk2.disk.sync()
@@ -168,6 +283,10 @@ pub fn IoBus.pio_out(mut bus: IoBus, port: u32, size: u32, val: u64) {
     }
 }
 
+pub fn IoBus.inject_gsi(mut bus: IoBus, part: u64, gsi: u32) needs { vmm.WhpxSys } {
+    inject_gsi(mut bus, part, gsi)
+}
+
 priv fn inject_gsi(mut bus: IoBus, part: u64, gsi: u32) needs { vmm.WhpxSys } {
     let target = bus.platform.ioapic_entry_for_gsi(gsi) ?? (0x20 + gsi, 0u32, false, false)
     let (vec, dest, is_logical, is_level) = target
@@ -212,7 +331,29 @@ pub fn IoBus.service_virtio_pci(
     }
 }
 
-/// Service notified VirtIO-PCI Modern 1.0 devices (`virtio-gpu` & `virtio-input`).
+/// Service non-block VirtIO-PCI Legacy devices (used in SMP mode while `blk_mx` owns `pci_blk0..3`).
+pub fn IoBus.service_virtio_pci_non_blk(
+    mut bus: IoBus,
+    mut mem: vmm.GuestMemory,
+    part: u64
+) needs { vmm.WhpxSys, std.sys.Stdio } {
+    if bus.pci_con.transport.notify_pending is .Some(_) {
+        if bus.pci_con.process_tx_host(mut mem) { inject_gsi(mut bus, part, bus.pci_con.irq_gsi) }
+    }
+    if bus.pci_rng.transport.notify_pending is .Some(_) {
+        if bus.pci_rng.process_host(mut mem) { inject_gsi(mut bus, part, bus.pci_rng.irq_gsi) }
+    }
+    if bus.pci_net.transport.notify_pending is .Some(_) {
+        let tx_fired = bus.pci_net.process_tx_host(mut mem)
+        let rx_fired = bus.pci_net.flush_rx_host(mut mem)
+        if tx_fired || rx_fired { inject_gsi(mut bus, part, bus.pci_net.irq_gsi) }
+    }
+    if bus.pci_con1.transport.notify_pending is .Some(_) {
+        if bus.pci_con1.process_tx_host(mut mem) { inject_gsi(mut bus, part, bus.pci_con1.irq_gsi) }
+    }
+}
+
+/// Service notified VirtIO-PCI Modern 1.0 devices (`virtio-gpu`, `virtio-input`, `virtio-vsock`).
 pub fn IoBus.service_virtio_modern(
     mut bus: IoBus,
     mut mem: vmm.GuestMemory,
@@ -228,6 +369,34 @@ pub fn IoBus.service_virtio_modern(
     }
     if bus.pci_vsock.transport.notify_pending is .Some(_) {
         let tx_fired = bus.pci_vsock.process_tx_host(mut mem, mut bus.gles, mut bus.fb)
+        let rx_fired = bus.pci_vsock.flush_rx_host(mut mem)
+        if tx_fired || rx_fired {
+            inject_gsi(mut bus, part, bus.pci_vsock.irq_gsi)
+        }
+        if bus.pci_vsock.adb_tcp_client != 0 {
+            bus.poll_adb_bridge(mut mem, part)
+        }
+    }
+}
+
+/// SMP variant of `service_virtio_modern` operating on an already-locked `GfxBus`
+/// (canonical lock order: `bus_mx -> gfx_mx`).
+pub fn IoBus.service_virtio_modern_smp(
+    mut bus: IoBus,
+    mut gfx_bus: GfxBus,
+    mut mem: vmm.GuestMemory,
+    part: u64
+) needs { vmm.WhpxSys, gfx.GlSys, NetSys } {
+    if bus.pci_gpu.transport.notify_pending is .Some(_) {
+        if bus.pci_gpu.process_ctrl_host(mut mem, mut gfx_bus.fb) {
+            inject_gsi(mut bus, part, bus.pci_gpu.irq_gsi)
+        }
+    }
+    if bus.pci_input.transport.notify_pending is .Some(_) {
+        bus.pci_input.transport.notify_pending = .None
+    }
+    if bus.pci_vsock.transport.notify_pending is .Some(_) {
+        let tx_fired = bus.pci_vsock.process_tx_host(mut mem, mut gfx_bus.gles, mut gfx_bus.fb)
         let rx_fired = bus.pci_vsock.flush_rx_host(mut mem)
         if tx_fired || rx_fired {
             inject_gsi(mut bus, part, bus.pci_vsock.irq_gsi)

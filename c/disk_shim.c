@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
+#include <stdlib.h>
 #include <string.h>
 
 static uint64_t open_common(const char* path, DWORD access, DWORD disposition, uint64_t* out_size) {
@@ -121,4 +122,115 @@ void disk_close(uint64_t handle) {
     if (handle != 0) {
         CloseHandle((HANDLE)(uintptr_t)handle);
     }
+}
+
+static int32_t copy_range(HANDLE hsrc, HANDLE hdst, uint64_t offset, uint64_t len, uint8_t* buf, uint32_t buf_cap) {
+    uint64_t done = 0;
+    while (done < len) {
+        uint64_t rem = len - done;
+        DWORD chunk = (rem > (uint64_t)buf_cap) ? buf_cap : (DWORD)rem;
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        uint64_t at = offset + done;
+        ov.Offset = (DWORD)(at & 0xFFFFFFFFull);
+        ov.OffsetHigh = (DWORD)(at >> 32);
+        DWORD got = 0;
+        if (!ReadFile(hsrc, buf, chunk, &got, &ov)) {
+            if (GetLastError() == ERROR_HANDLE_EOF) break;
+            return -1;
+        }
+        if (got == 0) break;
+        memset(&ov, 0, sizeof(ov));
+        ov.Offset = (DWORD)(at & 0xFFFFFFFFull);
+        ov.OffsetHigh = (DWORD)(at >> 32);
+        DWORD put = 0;
+        if (!WriteFile(hdst, buf, got, &put, &ov) || put != got) return -2;
+        done += (uint64_t)got;
+    }
+    return 0;
+}
+
+int32_t disk_copy_sparse(const char* src_path, const char* dst_path) {
+    if (!src_path || !dst_path) return -1;
+    uint64_t sz = 0;
+    uint64_t src_h = disk_open_ro(src_path, &sz);
+    if (src_h == 0) return -2;
+    uint64_t dst_h = disk_create_sparse(dst_path, sz);
+    if (dst_h == 0) { disk_close(src_h); return -3; }
+
+    HANDLE hsrc = (HANDLE)(uintptr_t)src_h;
+    HANDLE hdst = (HANDLE)(uintptr_t)dst_h;
+    const uint32_t buf_cap = 1024u * 1024u;
+    uint8_t* buf = (uint8_t*)malloc(buf_cap);
+    if (!buf) { disk_close(dst_h); disk_close(src_h); return -4; }
+
+    int32_t rc = 0;
+    FILE_ALLOCATED_RANGE_BUFFER query;
+    FILE_ALLOCATED_RANGE_BUFFER ranges[256];
+    uint64_t cur = 0;
+    int use_fallback = 0;
+
+    while (cur < sz) {
+        query.FileOffset.QuadPart = (LONGLONG)cur;
+        query.Length.QuadPart = (LONGLONG)(sz - cur);
+        DWORD bytes_ret = 0;
+        BOOL ok = DeviceIoControl(
+            hsrc,
+            FSCTL_QUERY_ALLOCATED_RANGES,
+            &query, sizeof(query),
+            ranges, sizeof(ranges),
+            &bytes_ret,
+            NULL
+        );
+        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        if (!ok && err != ERROR_MORE_DATA) {
+            use_fallback = 1;
+            break;
+        }
+        uint32_t count = bytes_ret / (uint32_t)sizeof(FILE_ALLOCATED_RANGE_BUFFER);
+        if (count == 0) break;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t off = (uint64_t)ranges[i].FileOffset.QuadPart;
+            uint64_t len = (uint64_t)ranges[i].Length.QuadPart;
+            if (copy_range(hsrc, hdst, off, len, buf, buf_cap) != 0) { rc = -5; break; }
+            cur = off + len;
+        }
+        if (rc != 0 || err != ERROR_MORE_DATA) break;
+    }
+
+    if (use_fallback && rc == 0) {
+        cur = 0;
+        while (cur < sz) {
+            uint64_t rem = sz - cur;
+            DWORD chunk = (rem > (uint64_t)buf_cap) ? buf_cap : (DWORD)rem;
+            OVERLAPPED ov;
+            memset(&ov, 0, sizeof(ov));
+            ov.Offset = (DWORD)(cur & 0xFFFFFFFFull);
+            ov.OffsetHigh = (DWORD)(cur >> 32);
+            DWORD got = 0;
+            if (!ReadFile(hsrc, buf, chunk, &got, &ov)) break;
+            if (got == 0) break;
+            int nonzero = 0;
+            const uint64_t* p64 = (const uint64_t*)buf;
+            uint32_t n64 = got / 8u;
+            for (uint32_t k = 0; k < n64; ++k) { if (p64[k] != 0) { nonzero = 1; break; } }
+            if (!nonzero) {
+                for (uint32_t k = n64 * 8u; k < got; ++k) { if (buf[k] != 0) { nonzero = 1; break; } }
+            }
+            if (nonzero) {
+                memset(&ov, 0, sizeof(ov));
+                ov.Offset = (DWORD)(cur & 0xFFFFFFFFull);
+                ov.OffsetHigh = (DWORD)(cur >> 32);
+                DWORD put = 0;
+                if (!WriteFile(hdst, buf, got, &put, &ov) || put != got) { rc = -6; break; }
+            }
+            cur += (uint64_t)got;
+        }
+    }
+
+    if (rc == 0) FlushFileBuffers(hdst);
+    free(buf);
+    disk_close(dst_h);
+    disk_close(src_h);
+    return rc;
 }

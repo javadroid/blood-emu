@@ -1,0 +1,83 @@
+namespace vmm
+
+test "device snapshot round-trips platform, pci, virtio, goldfish, gles and resets ADB" {
+    let bus = hw.IoBus.new(480, 856, img.CowBlockStore.empty(16, 4096))
+
+    // Mutate representative state across every subsystem
+    bus.platform.ioapic_id = 8 << 24
+    bus.platform.ioapic_lo[16] = 0x0000_0030
+    bus.platform.ioapic_hi[16] = 0x0200_0000
+    bus.platform.pic1_mask = 0x55
+    bus.pci.config_addr = 0x8000_1004
+    bus.pci_blk2.transport.status = 0x07
+    bus.pci_blk2.transport.queues[0].pfn = 0x1234
+    bus.pci_blk2.transport.queues[0].last_avail_idx = 42
+    bus.pci_rng.state = 0xDEAD_BEEF_CAFE_BABE
+    bus.pci_vsock.next_adb_host_port = 15599
+    bus.pci_vsock.adb_tcp_client = 999
+    bus.pci_vsock.adb_connected = true
+    bus.pci_vsock.conns.push(virtio.VsockConn {
+        guest_port: 5555, host_port: 15555, service: "adb-vsock", opened: true, is_adb_bridge: true
+    })
+    bus.pci_vsock.conns.push(virtio.VsockConn {
+        guest_port: 7777, host_port: 7777, service: "qemu-props", opened: true, is_adb_bridge: false
+    })
+    bus.addr_space.next_handle = 9
+    bus.addr_space.handles.push(hw.AsHandle { id: 3, ping_gpa: 0x2000_0000, subdevice_init: true, subdevice_type: 1 })
+    bus.gpipe.next_id = 12
+    bus.gpipe.channels.push(hw.PipeChannel { id: 5, service_name: "opengles", cmd_gpa: 0x3000_0000, opened: true })
+    bus.gles.next_puid = 19
+    bus.gles.display0_cb = 7
+    bus.gles.color_buffers.insert(7, gfx.ColorBuffer {
+        id: 7, width: 4, height: 4, internal_format: 0x1908, open_count: 2, pixels: Vec.filled<u8>(64, 0)
+    })
+    bus.gles.surfaces.insert(3, gfx.WindowSurface { id: 3, width: 480, height: 856, color_buffer_id: 7 })
+    bus.gles.streams.push(gfx.GlesStreamState { conn_id: 5, ctx_id: 2, got_flags: true, rx_buf: [1u8, 2, 3, 4, 5], rx_pos: 2 })
+
+    let blob = encode_bus_snapshot(bus)
+    let dst = hw.IoBus.new(1, 1, img.CowBlockStore.empty(16, 4096))
+    decode_bus_snapshot(blob.view_of(), mut dst)?
+
+    assert dst.platform.ioapic_id == (8 << 24)
+    assert dst.platform.ioapic_lo[16] == 0x0000_0030
+    assert dst.platform.ioapic_hi[16] == 0x0200_0000
+    assert dst.platform.pic1_mask == 0x55
+    assert dst.pci.config_addr == 0x8000_1004
+    assert dst.pci_blk2.transport.status == 0x07
+    assert dst.pci_blk2.transport.queues[0].pfn == 0x1234
+    assert dst.pci_blk2.transport.queues[0].last_avail_idx == 42
+    assert dst.pci_rng.state == 0xDEAD_BEEF_CAFE_BABE
+
+    // Host ADB socket state must be cleared; non-ADB vsock conn preserved
+    assert dst.pci_vsock.next_adb_host_port == 15599
+    assert dst.pci_vsock.adb_tcp_client == 0
+    assert !dst.pci_vsock.adb_connected
+    assert dst.pci_vsock.conns.len() == 1
+    assert dst.pci_vsock.conns[0].service == "qemu-props"
+
+    assert dst.addr_space.next_handle == 9
+    assert dst.addr_space.handles.len() == 1 && dst.addr_space.handles[0].id == 3
+    assert dst.gpipe.next_id == 12
+    assert dst.gpipe.channels.len() == 1 && dst.gpipe.channels[0].service_name == "opengles"
+    assert dst.gles.next_puid == 19
+    assert dst.gles.display0_cb == 7
+    assert dst.gles.color_buffers.contains(7)
+    assert dst.gles.surfaces.contains(3)
+    assert dst.gles.streams.len() == 1
+    assert dst.gles.streams[0].rx_pos == 0
+    assert dst.gles.streams[0].rx_buf.len() == 3 && dst.gles.streams[0].rx_buf[0] == 3
+}
+
+test "vcpus header round-trips vcpu count, ram sizes, and per-vp blobs" {
+    let b0: Vec<u8> = [10u8, 20, 30]
+    let b1: Vec<u8> = [40u8, 50]
+    let blobs: Vec<Vec<u8>> = [b0, b1]
+    let raw = encode_vcpus_header(2, 2048 * 1024 * 1024, 64 * 1024 * 1024, blobs.view_of())
+    let (n, rsz, asz, out) = decode_vcpus_header(raw.view_of())?
+    assert n == 2
+    assert rsz == 2048 * 1024 * 1024
+    assert asz == 64 * 1024 * 1024
+    assert out.len() == 2
+    assert out[0].len() == 3 && out[0][2] == 30
+    assert out[1].len() == 2 && out[1][0] == 40
+}

@@ -112,6 +112,10 @@ int32_t whpx_map_gpa(uint64_t part, uint64_t host_ptr, uint64_t gpa, uint64_t si
 int32_t whpx_vcpu_create(uint64_t part, uint32_t vp);
 int32_t whpx_vcpu_set_wait_for_sipi(uint64_t part, uint32_t vp);
 int32_t whpx_vcpu_cancel(uint64_t part, uint32_t vp);
+int32_t whpx_vcpu_save_state(uint64_t part, uint32_t vp, uint8_t* dst, uint32_t dst_cap);
+int32_t whpx_vcpu_load_state(uint64_t part, uint32_t vp, const uint8_t* src, uint32_t src_len);
+int32_t whpx_ram_save_sparse(uint64_t ram_ptr, uint64_t ram_size, uint64_t as_ptr, uint64_t as_size, const char* path);
+int32_t whpx_ram_load_sparse(uint64_t ram_ptr, uint64_t ram_size, uint64_t as_ptr, uint64_t as_size, const char* path);
 int32_t whpx_vcpu_set_regs(uint64_t part, uint32_t vp, const WhpxRegs* regs);
 int32_t whpx_vcpu_get_regs(uint64_t part, uint32_t vp, WhpxRegs* regs);
 int32_t whpx_vcpu_run(uint64_t part, uint32_t vp, WhpxExit* out_exit);

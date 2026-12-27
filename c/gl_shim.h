@@ -32,6 +32,11 @@ void    gl_shim_attach_window(uint64_t hwnd);
 void    gl_shim_release_thread(void);
 int32_t gl_shim_present_cb(uint32_t cb_id);
 
+/* GL state command journal for VM snapshot save/restore. */
+void    gl_shim_journal_enable(int32_t enable);
+int32_t gl_shim_save_journal(const char* path);
+int32_t gl_shim_load_journal(const char* path);
+
 /* Execute a single Goldfish GLESv2/v3 emugen packet.
  * Returns reply byte length (>= 0), or -1 if opcode is unhandled. */
 int32_t gl_shim_exec_packet(
